@@ -1,0 +1,135 @@
+# Agent Collab Kit：让多个 AI Agent 在同一个项目里协作
+
+一个放在项目根目录的 `.collab/` 文件夹，加一套约定和一个小脚本。让 Codex、Claude Code、云端 Claude、opencode、Antigravity 等不同平台的 Agent 共用同一块「工作台」：谁在做什么、做到哪、卡在哪、谁占着环境、用户拍过什么板，都写在固定的位置。
+
+不依赖任何服务，只要各 Agent 能读写同一个文件夹。
+
+## 核心思路
+
+- **一个协调者**：负责拆任务、派活、对账、记录决定。协调者是角色，可以是任何 Agent，也可以是用户自己，随时可换。
+- **一个文件一个写入人**：总表只由协调者写；每个 Agent 只写自己的进度文件；留言、锁、对外沟通都是一人一文件。不会出现两个 Agent 同时改一张表。
+- **两种派活方式**：能用命令行非交互启动的平台由协调者自动拉起；其他的生成一段开工指令，用户复制粘贴给客户端会话。
+- **防过期**：进度带时间戳和追加式日志，看板脚本自动标出超过 4 小时没更新的任务；共享事实写明核实时间和失效条件。
+- **完成由脚本判定**：任务可以带验收合约，交付后由脚本跑检查，结果分 verified / refuted / unverified；Agent 自己说「做完了」不算。
+- **每次运行都有账**：launch 记下模型、CLI 版本、起止时间、退出码和结果；可以后台跑，结束自动给协调者写信。
+
+## 安装
+
+1. 把本包里的 `.collab/` 复制到项目根目录（或在已有项目里运行 `python .collab/scripts/collab.py init <项目路径>`）。
+2. 把 `root-snippets/` 里的 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md` 放到项目根目录（已有同名文件就把那一句话追加进去）。这样 Codex、Claude Code、Antigravity / Gemini 新开会话时会自动读规则。
+3. 指定协调者，填 `.collab/COORDINATOR.md` 顶部表格。
+4. 协调者填 `.collab/PROJECT.md`：目标、**共同约束**（如密钥目录不得读取、对外沟通规则）、Agent 名册（每个 Agent 的 ID、平台、启动方式、能用的资源）。
+5. 实测每个平台能否非交互启动，把命令填进名册的「启动方式」列（参考下表）。
+
+## 日常使用
+
+| 想做的事 | 怎么做 |
+| --- | --- |
+| 看全局 | `python .collab/scripts/collab.py status` |
+| 派一个任务 | 协调者在 `TASKS.md` 加一行，然后 `python .collab/scripts/collab.py launch T-001 codex --platform codex` 自动拉起，或 `python .collab/scripts/collab.py prompt T-001 codex` 生成开工指令给用户粘贴 |
+| 后台派活，结束自动来信 | `launch ... --background`，结束时 `inbox/coordinator/` 会收到「完成 / 失败 / 超时 / 没拉起来」通知 |
+| 定验收标准并检查 | 协调者写 `checks/<任务ID>.json`，派活加 `--verify` 或事后 `python .collab/scripts/collab.py verify T-001` |
+| 看跑过什么 | `python .collab/scripts/collab.py runs --since 24h` |
+| 超时后续跑 | `python .collab/scripts/collab.py retry <运行ID>`：有新进度发「继续」，没进度才整段重发 |
+| 并行改同一个仓库 | `launch ... --worktree`，每个会话一个独立分支和目录；只读任务加 `--readonly` 不占锁 |
+| 占用共享环境 | `python .collab/scripts/collab.py lock <资源> --agent <ID> --task <任务> --hours 2`，用完 `unlock` |
+| 给某个 Agent 留言 | 在 `inbox/<ID>/` 新建一个文件，模板见 `templates/MESSAGE.md` |
+| 换人接手任务 | 协调者改 `TASKS.md` 负责人；新负责人沿用任务 ID，在自己进度里写「接自 X」 |
+| 换协调者 | 按 `COORDINATOR.md`「切换协调者」五步走 |
+
+## 验收、账本、后台运行、续跑、并行写（v3）
+
+这五个机制借鉴自 [claw-orchestrator](https://github.com/Enderfga/claw-orchestrator)、[agentrove](https://github.com/Mng-dev-ai/agentrove) 和 [claude_codex_bridge](https://github.com/SeemSeam/claude_codex_bridge)，仍然只用文件和 `collab.py`，不需要常驻服务。
+
+1. **验收合约**：协调者在 `.collab/checks/<任务ID>.json` 写检查（命令、HTTP、文件内容、git 改动范围、受保护文件），写法见 `.collab/checks/README.md`。`verify` 执行后结果写到 `results/<任务ID>/verify/`，看板显示。合约只来自协调者，执行 Agent 改了合约或受保护的测试会被判 `refuted`。最终是否接受仍由用户拍板。
+2. **运行账本**：每次 launch / retry / verify 追加到 `.collab/runs/YYYY-MM-DD.jsonl`，平台输出存 `runs/logs/`。`runs` 子命令按任务、时间筛选。
+3. **后台运行和完成通知**：`--background` 让 launch 立即返回，由一个脱离终端的监督进程跑平台命令，结束时自动写 `inbox/coordinator/` 并记账。协调者派完就可以结束本轮，不用轮询。
+4. **超时先检查再续跑**：超时记为「未完成，待检查」，不算失败。`retry <运行ID>` 先看负责人进度文件：上次运行后有新进度就发「继续」，launchers 配了续接参数且取到会话 ID 时续接原会话；没有进度才整段重发。拉不起来会立刻记为「没拉起来」。
+5. **工作区锁和 worktree**：可写的 launch 自动给工作目录拿锁，结束释放，同一目录同一时间只有一个可写会话；`--readonly` 不拿锁，`--wait-lock` 排队，`--worktree` 在独立 git worktree 里并行改。
+
+`runs/` 和 `dispatch/` 里有开工指令全文，项目要发给别人时不要带上这两个目录；`collab.py init` 装新项目时不会复制它们。
+
+## 平台启动方式参考
+
+以各自版本的 `--help` 为准，装好后先实测一次。把 `.collab/launchers.example.json` 复制为 `.collab/launchers.json`，改好 exe 路径，然后：
+
+```
+python .collab/scripts/collab.py launch T-001 codex --platform codex [--model X] [--effort low] [--write | --readonly] [--background] [--verify] [--worktree] [--dry-run]
+```
+
+`launch` 复用 `prompt` 生成开工指令，按 launchers.json 拼命令并在项目根目录运行；没给 `--model` / `--effort` 时对应参数不出现。先用 `--dry-run` 看命令。`--write` 只对配置里写了 `write` 条件的平台生效（示例里是 Antigravity CLI，从只读的 plan 模式切到 accept-edits），其他平台忽略并提示。
+
+**默认持久化**：正式派活的会话会保存，能续接（客户端里能不能看到因平台而异，见「会话可见性」）。只有「只回复 OK」这类探测测试才加 `--ephemeral`：Codex 加 `--ephemeral`，opencode 映射为 `--archived`（仍保存，只是不进列表），Claude Code 加 `--no-session-persistence`；平台没有对应参数时忽略并提示。
+
+**会话可见性**（Windows 实测）：
+
+| 平台 | 命令行拉起的会话在桌面客户端里 | 怎么找 |
+| --- | --- | --- |
+| opencode | 直接显示 | 客户端会话列表 |
+| Codex | 存进本机 Codex 的 SQLite 状态库 | 让 Codex 只读查询状态库，筛出本项目目录下来源为 codex exec 的会话，列出创建时间、标题、归档状态和桌面直达链接 |
+| Claude Code | 能显示 | 桌面端会话列表，本机会话可直接点开 |
+| Antigravity（agy） | 不显示。桌面端只读 `%USERPROFILE%\.gemini\antigravity\`，agy 用独立的 `%USERPROFILE%\.gemini\antigravity-cli\` | `agy conversations list`，`-r <ID>` 续接；只能在 CLI 里从桌面端单向导入（`/resume` 按 Tab 切到 Other），不能导回桌面端 |
+
+| 平台 | 非交互启动 | 模型参数 | 强度参数 | 注意事项 |
+| --- | --- | --- | --- | --- |
+| Codex CLI | `codex exec "<开工指令>"` | `-m <模型>` | `-c model_reasoning_effort=<low…>` | `--sandbox read-only` 挡不住 MCP 工具（如 node_repl 能读写文件），只读任务要在指令里写明禁止写并事后核对；`-o <文件>` 存最终回复；Windows Store 版 exe 在 WindowsApps 包内且路径带版本号，launchers 里用 `appx:` 解析 |
+| opencode | `opencode run "<开工指令>"` | `-m provider/model`（`opencode models` 列表） | 没有单独参数，写成 variant：`-m provider/model#<variant>` | 默认 `build` agent 能改文件，只读用 `--agent plan`，慎用 `--auto`；桌面版装的 CLI 依赖其后台服务 |
+| Claude Code | `claude -p "<开工指令>"` | `--model <别名或完整名>` | `--effort low\|medium\|high\|xhigh\|max` | `-p` 下需授权的工具会被拒，按需设 `--permission-mode`；也可由 claude.ai 云端会话通过 Remote Control 在用户电脑上启动 |
+| Antigravity CLI | `agy -p "<开工指令>"` | `--model <ID>`（`agy models` 列表，也认显示名） | `--effort low\|medium\|high\|xhigh\|max` | 示例配置默认 `--mode plan` 只读（plan 不写工作区文件，只写计划等批准），要写进度或改代码的派活加 `--write` 切到 `--mode accept-edits`；没有临时会话参数，`--ephemeral` 被忽略，会话总会保存（`agy conversations list`，`-r <ID>` 续接）。条款红线：agy 凭证只给 agy 用，不交给其他工具、不在 opencode 等工具里当模型、不共享账号；项目根目录放 `GEMINI.md` / `AGENTS.md` 让它读规则 |
+| 其他 IDE 型 Agent | 通常没有 | — | — | 走手动粘贴（launchers 里写 `auto: false`，`launch` 会提示改用 `prompt`） |
+
+## 当成 skill 用：让 Agent 自己当协调者、自己建目录
+
+`skills/collab-coordinator/` 是一个自带全部文件的 skill，结构如下：
+
+| 文件 | 内容 |
+| --- | --- |
+| `SKILL.md` | skill 说明 |
+| `scripts/bootstrap.py` | 安装脚本 |
+| `kit/` | 本包的 `.collab` 和 `root-snippets` |
+
+把整个 `collab-coordinator` 文件夹复制到对应 Agent 的 skill 目录：
+
+| Agent | 个人级（所有项目可用） | 项目级 | 怎么触发 |
+| --- | --- | --- | --- |
+| Claude Code | `~/.claude/skills/collab-coordinator/` | `<项目>/.claude/skills/collab-coordinator/` | 说「你来当协调者」，或输入 `/collab-coordinator` |
+| Codex | `~/.agents/skills/collab-coordinator/` | `<仓库>/.agents/skills/collab-coordinator/` | 说「你来当协调者」，或输入 `$collab-coordinator`（`/skills` 可查看） |
+| 其他 Agent | 以各自文档为准 | 很多支持 `.agents/skills/` 或 `.claude/skills/` | 不支持 skill 的，直接说「读 <路径>/SKILL.md 并照做」 |
+
+装好后对 Agent 说一句「你来当这个项目的协调者」。它会做这些事：
+
+- 运行 `bootstrap.py`：装好 `.collab`，在项目根目录的 AGENTS.md / CLAUDE.md / GEMINI.md 里加规则指引，生成 `launchers.json`
+- 问你目标和红线
+- 核对各平台路径
+- 按 COORDINATOR.md 开始拆任务、派活、对账
+
+项目里已经有 `.collab` 时，它不会重装或覆盖。
+
+不用 skill 也可以手动装：
+
+```
+python skills/collab-coordinator/scripts/bootstrap.py <项目目录>
+```
+
+## 限制
+
+- Agent 不会自己醒来看信。后台运行结束会自动给协调者写信，但协调者本身也要被唤醒（用户发话或定时任务）才会去看；手动会话需要用户转告。
+- 后台运行靠一个脱离终端的监督进程。有的环境会在命令结束时清理所有子进程，这时看板会标「疑似中断」，改用前台运行。
+- 协调者只能启动新会话或留言，无法往一个已经打开的客户端窗口里插话。
+- 自动拉起的会话都是冷启动，所以总表和 MEMORY 要保持简短。
+- 两个 Agent 改同一个代码仓库时，用 git worktree 分开，或先拿锁。
+- 不可撤销的操作永远由用户批准，协调者和其他 Agent 的话不算数。
+
+## 目录
+
+```
+.collab/
+  README.md  AGENTS.md  COORDINATOR.md  PROJECT.md  TASKS.md  DECISIONS.md  MEMORY.md
+  progress/   inbox/coordinator/  inbox/user/   locks/   comms/   dispatch/   results/
+  checks/（验收合约，README + example）   runs/（运行账本和日志，脚本写）
+  templates/  PROGRESS.md  LOCK.md  MESSAGE.md  DISPATCH.md
+  launchers.example.json（launch 用的平台命令模板）
+  scripts/    collab.py（Python 3.7+，仅标准库）  blank/（init 用的空白总表）
+root-snippets/  AGENTS.md  CLAUDE.md  GEMINI.md
+skills/collab-coordinator/  SKILL.md  scripts/bootstrap.py  kit/（.collab 和 root-snippets 的副本）
+```

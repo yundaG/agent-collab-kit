@@ -1,0 +1,24 @@
+# .collab 多 Agent 共享工作台（v3）
+
+所有 Agent 开工前读 [AGENTS.md](AGENTS.md)。当前协调者见 [COORDINATOR.md](COORDINATOR.md)。
+
+| 文件或目录 | 用途 | 谁写 |
+| --- | --- | --- |
+| [AGENTS.md](AGENTS.md) | 协作规则 | 协调者（用户批准后） |
+| [COORDINATOR.md](COORDINATOR.md) | 当前协调者、职责、派活方式、切换流程 | 协调者 |
+| [PROJECT.md](PROJECT.md) | 目标、共同约束、Agent 名册 | 协调者 |
+| [TASKS.md](TASKS.md) | 任务总表 | 协调者 |
+| [DECISIONS.md](DECISIONS.md) | 用户已确认的决定 | 协调者 |
+| [MEMORY.md](MEMORY.md) | 稳定、可复用的已验证事实 | 协调者 |
+| [progress/](progress/) | 各 Agent 的进度和日志 | 各 Agent 只写自己的 |
+| [inbox/](inbox/README.md) | 留言，含 `coordinator/` 和 `user/` | 发件方 |
+| [locks/](locks/README.md) | 共享资源占用 | 持有者 |
+| [comms/](comms/README.md) | 对外沟通流水 | 渠道发送人 |
+| [dispatch/](dispatch/README.md) | 可粘贴的开工指令 | 协调者 |
+| [results/](results/) | 产物，按 `<任务ID>/<AgentID>/` 放 | 对应 Agent |
+| [launchers.example.json](launchers.example.json) | 各平台拉起命令模板（复制为 launchers.json 后按本机修改），`collab.py launch` 读取 | 协调者 |
+| [checks/](checks/README.md) | 验收合约，`collab.py verify` 执行 | 协调者 |
+| [runs/](runs/README.md) | 运行账本、日志（launch / retry / verify 自动写） | collab.py |
+| [templates/](templates/) | 进度、锁、消息、开工指令模板 | — |
+
+一眼看全局：`python .collab/scripts/collab.py status`。看最近的运行：`python .collab/scripts/collab.py runs --since 24h`。

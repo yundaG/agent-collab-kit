@@ -1,0 +1,1355 @@
+#!/usr/bin/env python3
+"""collab.py: .collab 多 Agent 工作台的小工具（只用 Python 标准库，3.8+）。
+
+用法（在项目根目录执行，或任意目录用 --collab 指定 .collab 路径）：
+  python .collab/scripts/collab.py status                 看板：任务、验收、运行、进度、停滞、收件箱、锁
+  python .collab/scripts/collab.py prompt T-001 codex     生成可粘贴的开工指令到 dispatch/
+  python .collab/scripts/collab.py launch T-001 codex --platform codex [--model X] [--effort low]
+         [--write | --readonly] [--background] [--verify] [--worktree] [--wait-lock 30] [--dry-run]
+                                                          按 launchers.json 拉起非交互会话，记入运行账本
+  python .collab/scripts/collab.py runs [--task T-001] [--since 24h] [--last 20]   看运行账本
+  python .collab/scripts/collab.py retry <运行ID> [--session <会话ID>]              超时/中断后续跑
+  python .collab/scripts/collab.py verify T-001 [--run <运行ID>]                    跑验收合约 checks/T-001.json
+  python .collab/scripts/collab.py lock test-env --agent codex --task T-001 --hours 2 --note "跑基线"
+  python .collab/scripts/collab.py unlock test-env --agent codex
+  python .collab/scripts/collab.py init D:/other-project  把一套干净的 .collab 装到别的项目
+"""
+import argparse
+import datetime as dt
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+STALE_HOURS = 4
+ACTIVE_STATES = ("进行中", "阻塞")
+LOCK_MARGIN_MIN = 15          # 工作区锁的有效期 = 超时 + 这么多分钟
+DEFAULT_TIMEOUT = 3600
+OUT_TAIL = 2000               # 证据里保留的输出尾部字符数
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+
+# ---------- 时间 ----------
+
+def now():
+    return dt.datetime.now().astimezone()
+
+
+def fmt(t):
+    s = t.strftime("%Y-%m-%d %H:%M %z")
+    return s[:-2] + ":" + s[-2:]
+
+
+def iso(t):
+    return t.isoformat(timespec="seconds")
+
+
+def from_iso(s):
+    try:
+        return dt.datetime.fromisoformat(s)
+    except (TypeError, ValueError):
+        return None
+
+
+TIME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[ T](\d{1,2}:\d{2})(?::\d{2})?\s*(?:([+-])(\d{2}):?(\d{2}))?")
+
+
+def parse_time(s):
+    m = TIME_RE.search(s or "")
+    if not m:
+        return None
+    d, hm, sign, oh, om = m.groups()
+    t = dt.datetime.strptime(d + " " + hm, "%Y-%m-%d %H:%M")
+    if sign:
+        off = dt.timedelta(hours=int(oh), minutes=int(om))
+        tz = dt.timezone(off if sign == "+" else -off)
+    else:
+        tz = now().tzinfo
+    return t.replace(tzinfo=tz)
+
+
+def age_text(t):
+    if not t:
+        return "未知"
+    h = (now() - t).total_seconds() / 3600
+    return "%.1f 小时前" % h if h >= 1 else "%d 分钟前" % max(0, int(h * 60))
+
+
+def parse_since(s):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([mhd])", (s or "").strip())
+    if not m:
+        sys.exit("--since 写成 30m、24h、7d 这样")
+    n, u = float(m.group(1)), m.group(2)
+    return now() - dt.timedelta(minutes=n) if u == "m" else now() - dt.timedelta(hours=n if u == "h" else n * 24)
+
+
+# ---------- 读文件 ----------
+
+def read(p):
+    try:
+        return Path(p).read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return ""
+
+
+def md_table(text):
+    """返回文本里第一张 Markdown 表格的行，每行是 {表头: 值}。"""
+    rows, header = [], None
+    for line in text.splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            if header is not None and rows:
+                break
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if header is None:
+            header = cells
+            continue
+        if all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
+            continue
+        rows.append(dict(zip(header, cells + [""] * (len(header) - len(cells)))))
+    return rows
+
+
+def first_state(text):
+    return re.split(r"[，,。；;\s(（]", (text or "").strip(), maxsplit=1)[0]
+
+
+FIELD_RE = re.compile(r"^\s*[-*]\s*\**\s*(状态|更新时间|持有者|任务|到期|开始|要做什么|运行ID)\s*\**\s*[：:]?\s*(.*)$")
+
+
+def fields(block):
+    out = {}
+    for line in block.splitlines():
+        m = FIELD_RE.match(line)
+        if m and m.group(1) not in out:
+            out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+# 任务 ID：正式编号 T-<数字>，或临时编号 <AgentID>-YYYYMMDD-HHMM[SS]；遇到括号、空格、标点即截断
+TASK_ID_RE = re.compile(r"(T-[0-9]+|[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*?-[0-9]{8}-[0-9]{4}(?:[0-9]{2})?)(?![A-Za-z0-9])")
+
+
+def progress_sections(text):
+    parts = re.split(r"^## +", text, flags=re.M)[1:]
+    for part in parts:
+        title, _, body = part.partition("\n")
+        title = title.strip()
+        if title.startswith("日志") or title.startswith("<"):
+            continue
+        m = TASK_ID_RE.match(title)
+        task_id = m.group(1) if m else (title.split()[0] if title else "")
+        yield task_id, title, fields(body)
+
+
+def find_collab(arg):
+    if arg:
+        return Path(arg).resolve()
+    here = Path(__file__).resolve().parent.parent
+    if (here / "AGENTS.md").exists():
+        return here
+    for d in [Path.cwd()] + list(Path.cwd().parents):
+        if (d / ".collab" / "AGENTS.md").exists():
+            return d / ".collab"
+    sys.exit("找不到 .collab 目录，请用 --collab 指定")
+
+
+def write_json(p, obj):
+    p = Path(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def tail(s, n=OUT_TAIL):
+    s = s or ""
+    return s if len(s) <= n else "…" + s[-n:]
+
+
+# ---------- 运行账本：.collab/runs/YYYY-MM-DD.jsonl ----------
+# 一次运行先写一行 status=running，结束再写一行同 run_id 的终态；读的时候按 run_id 合并，后写的字段覆盖先写的。
+# 写失败只告警，不影响任务本身。
+
+def runs_dir(c):
+    return c / "runs"
+
+
+def new_run_id(task, agent):
+    return "%s-%s-%s-%s" % (task, agent, now().strftime("%Y%m%d-%H%M%S"), os.urandom(2).hex())
+
+
+def ledger_append(c, row):
+    row = dict(row)
+    row.setdefault("ts", iso(now()))
+    try:
+        d = runs_dir(c)
+        d.mkdir(parents=True, exist_ok=True)
+        with open(d / (now().strftime("%Y-%m-%d") + ".jsonl"), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError as e:
+        print("警告：运行账本写入失败（不影响任务）：%s" % e, file=sys.stderr)
+
+
+def ledger_runs(c, since=None):
+    """返回按 run_id 合并后的运行记录列表（按开始时间排序）。"""
+    merged = {}
+    for f in sorted(runs_dir(c).glob("*.jsonl")) if runs_dir(c).exists() else []:
+        for line in read(f).splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            rid = row.get("run_id")
+            if not rid:
+                continue
+            merged.setdefault(rid, {}).update(row)
+    out = list(merged.values())
+    if since:
+        out = [r for r in out if (from_iso(r.get("start") or r.get("ts")) or now()) >= since]
+    out.sort(key=lambda r: r.get("start") or r.get("ts") or "")
+    return out
+
+
+def find_run(c, run_id):
+    for r in ledger_runs(c):
+        if r.get("run_id") == run_id:
+            return r
+    sys.exit("运行账本里没有 %s（用 runs 子命令查看）" % run_id)
+
+
+OUTCOME_TEXT = {"running": "运行中", "ok": "正常结束", "failed": "非零退出", "timeout": "超时（未完成，待检查）",
+                "launch_failed": "没拉起来", "interrupted": "被中断"}
+
+
+# ---------- 状态看板 ----------
+
+def latest_verdict(c, task):
+    p = c / "results" / task / "verify" / "latest.json"
+    if not p.exists():
+        return None
+    try:
+        return json.loads(read(p))
+    except ValueError:
+        return None
+
+
+def cmd_status(c, args):
+    print("# 协作看板  %s\n" % fmt(now()))
+    coord = {r.get("项目", ""): r.get("内容", "") for r in md_table(read(c / "COORDINATOR.md"))}
+    print("当前协调者：%s（%s）\n" % (coord.get("当前协调者 ID", "?"), coord.get("平台与位置", "?")))
+
+    tasks = md_table(read(c / "TASKS.md"))
+    owner_of = {}
+    verdicts = {}
+    print("## 任务总表")
+    if not tasks:
+        print("（空）")
+    alias = {}
+    for r in tasks:
+        tid = r.get("任务 ID", "")
+        owner_of[tid] = r.get("负责人", "").strip("` ")
+        alias[tid] = tid
+        # 行内提到的临时编号（如 codex-20261202-103830）视为该任务的别名
+        for a in re.findall(r"[A-Za-z][\w.]*(?:-[\w.]+)*-\d{8}-\d{4,6}", " ".join(r.values())):
+            alias.setdefault(a, tid)
+        v = latest_verdict(c, tid)
+        verdicts[tid] = v
+        vtext = ""
+        if v:
+            vtext = " | 验收 %s（%s）" % (v.get("verdict"), fmt(from_iso(v.get("time")) or now()))
+        elif (c / "checks" / (tid + ".json")).exists():
+            vtext = " | 验收合约已定，未跑"
+        print("- %s %s | 负责人 %s | %s | 最近更新 %s%s" % (
+            tid, r.get("标题", ""), r.get("负责人", ""), r.get("状态", ""), r.get("最近更新", ""), vtext))
+
+    warnings = []
+    runs = ledger_runs(c)
+    print("\n## 运行（runs/ 账本）")
+    running = [r for r in runs if r.get("status") == "running"]
+    for r in running:
+        start = from_iso(r.get("start"))
+        limit = (r.get("timeout") or DEFAULT_TIMEOUT) + LOCK_MARGIN_MIN * 60
+        flag = ""
+        if start and (now() - start).total_seconds() > limit:
+            flag = "  [疑似中断：超过超时仍无终态]"
+            warnings.append("运行 %s 超过超时仍没有终态，后台监督进程可能被杀，去看日志 %s" % (r["run_id"], r.get("log", "")))
+        print("- 运行中 %s | %s | %s%s" % (r["run_id"], r.get("platform", ""), age_text(start), flag))
+    recent = [r for r in runs if r.get("status") != "running" and r.get("kind") == "launch"][-5:]
+    for r in recent:
+        print("- %s %s | %s | 退出码 %s | %s%s" % (
+            OUTCOME_TEXT.get(r.get("outcome"), r.get("outcome", "?")), r["run_id"], r.get("platform", r.get("kind", "")),
+            "-" if r.get("exit_code") is None else r.get("exit_code"), age_text(from_iso(r.get("end") or r.get("ts"))),
+            "" if not r.get("verdict") else " | 验收 %s" % r["verdict"]))
+        if r.get("outcome") == "timeout" and not any(
+                x.get("retry_of") == r["run_id"] for x in runs):
+            warnings.append("运行 %s 超时：先看 progress/%s.md 再决定 `retry %s`" % (r["run_id"], r.get("agent", "?"), r["run_id"]))
+    if not running and not recent:
+        print("（无）")
+
+    print("\n## 各 Agent 进度")
+    latest_update = {}
+    for f in sorted((c / "progress").glob("*.md")):
+        if f.name.lower() == "readme.md":
+            continue
+        agent = f.stem
+        for tid, title, fl in progress_sections(read(f)):
+            st = first_state(fl.get("状态", ""))
+            t = parse_time(fl.get("更新时间", ""))
+            real = alias.get(tid)
+            if real and t:
+                latest_update[real] = max(latest_update.get(real, t), t)
+            flag = ""
+            if st in ACTIVE_STATES and t and (now() - t).total_seconds() > STALE_HOURS * 3600:
+                flag = "  [疑似停滞]"
+                warnings.append("%s 的 %s 已 %.1f 小时未更新" % (agent, tid, (now() - t).total_seconds() / 3600))
+            print("- %s | %s | %s | %s%s" % (agent, title[:40], st or "?", age_text(t), flag))
+            if st in ACTIVE_STATES and tasks:
+                if not real:
+                    warnings.append("%s 的 %s 不在 TASKS.md，需协调者登记" % (agent, tid))
+                elif owner_of[real] and owner_of[real] != agent:
+                    warnings.append("%s 的 %s（属 %s）仍是「%s」，但负责人已是 %s，应标「已移交」" % (agent, tid, real, st, owner_of[real]))
+    for tid, v in verdicts.items():
+        vt = from_iso((v or {}).get("time"))
+        if vt and tid in latest_update and latest_update[tid] > vt:
+            warnings.append("%s 验收之后进度又有更新，建议重跑 `verify %s`" % (tid, tid))
+
+    print("\n## 收件箱（未处理）")
+    any_mail = False
+    for box in sorted(p for p in (c / "inbox").iterdir() if p.is_dir()) if (c / "inbox").exists() else []:
+        msgs = sorted(m.name for m in box.glob("*.md") if m.name.lower() != "readme.md")
+        if msgs:
+            any_mail = True
+            print("- %s：%d 条  %s" % (box.name, len(msgs), "，".join(msgs[:5])))
+    if not any_mail:
+        print("（无）")
+
+    print("\n## 资源锁")
+    any_lock = False
+    for f in sorted((c / "locks").glob("*.md")) if (c / "locks").exists() else []:
+        if f.name.lower() == "readme.md":
+            continue
+        fl = fields(read(f))
+        if first_state(fl.get("状态", "")) == "已释放":
+            continue
+        any_lock = True
+        exp = parse_time(fl.get("到期", ""))
+        flag = "  [已过期]" if exp and exp < now() else ""
+        print("- %s | %s | %s | 到期 %s%s" % (f.stem, fl.get("持有者", "?"), fl.get("任务", "?"), fl.get("到期", "?"), flag))
+    if not any_lock:
+        print("（无）")
+
+    print("\n## 提醒")
+    print("\n".join("- " + w for w in warnings) if warnings else "（无）")
+
+
+# ---------- 开工指令 ----------
+
+class _Keep(dict):
+    """模板里有不认识的 {占位符} 时原样保留，避免旧模板或新模板缺字段时报错。"""
+    def __missing__(self, k):
+        return "{" + k + "}"
+
+
+def build_prompt(c, task, agent, root, write=True, workdir=None, suffix=""):
+    """按 TASKS.md 和 templates/DISPATCH.md 生成开工指令，写入 dispatch/（write=False 时不写），返回 (文本, 文件路径)。"""
+    rows = {r.get("任务 ID", ""): r for r in md_table(read(c / "TASKS.md"))}
+    r = rows.get(task)
+    if not r:
+        sys.exit("TASKS.md 里没有任务 %s" % task)
+    tpl = read(c / "templates" / "DISPATCH.md")
+    checks = c / "checks" / (task + ".json")
+    if workdir and str(workdir) != str(root):
+        wnote = "改代码在独立 worktree `%s` 里做（分支见运行记录），`.collab` 记账仍写主目录 `%s/.collab`。" % (workdir, root)
+    else:
+        wnote = ""
+    cnote = ("本任务有验收合约 `.collab/checks/%s.json`，交付后由脚本执行；不要修改它和其中列为受保护的文件。" % task
+             if checks.exists() else "")
+    text = tpl.format_map(_Keep(
+        agent=agent, root=root, task_id=task, workdir=workdir or root,
+        title=r.get("标题", ""), goal=r.get("目标与交付物", ""), scope=r.get("范围与资源", ""),
+        comms=r.get("对外渠道发送人", "") or "无", notes=r.get("备注", "") or "无",
+        workdir_note=wnote, checks_note=cnote))
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    out = c / "dispatch" / ("%s-%s%s.md" % (task, agent, suffix))
+    if write:
+        out.parent.mkdir(exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+    return text, out
+
+
+def cmd_prompt(c, args):
+    text, out = build_prompt(c, args.task, args.agent, args.root or str(c.parent))
+    print(text)
+    print("\n（已写入 %s，可整段复制给客户端会话）" % out)
+
+
+# ---------- launchers.json ----------
+
+PLACEHOLDER_RE = re.compile(r"\{(prompt|model|effort|root|task|agent|workdir|collab|session|run_id)\}")
+
+
+def load_launchers(c):
+    for name in ("launchers.json", "launchers.example.json"):
+        p = c / name
+        if p.exists():
+            try:
+                return json.loads(read(p)), p
+            except ValueError as e:
+                sys.exit("%s 不是合法 JSON：%s" % (p, e))
+    sys.exit("找不到 %s 或 %s" % (c / "launchers.json", c / "launchers.example.json"))
+
+
+def natural_key(s):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
+
+
+def resolve_exe(candidates):
+    """依次尝试候选路径，返回 (路径, 是否找到)。
+
+    候选写法：普通路径（可含 %VAR% / ~）；含 * 的通配（取版本号最大的）；
+    appx:<包名>:<包内相对路径>（Windows Store 应用，用 Get-AppxPackage 取安装目录，WindowsApps 不能通配）。
+    """
+    if isinstance(candidates, str):
+        candidates = [candidates]
+    for cand in candidates:
+        if cand.startswith("appx:"):
+            _, pkg, rel = cand.split(":", 2)
+            try:
+                loc = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", "(Get-AppxPackage %s).InstallLocation" % pkg],
+                    capture_output=True, text=True, timeout=30).stdout.strip().splitlines()
+            except (OSError, subprocess.SubprocessError):
+                loc = []
+            if loc:
+                p = os.path.join(loc[-1].strip(), rel)
+                if os.path.isfile(p):
+                    return p, True
+            continue
+        p = os.path.expanduser(os.path.expandvars(cand))
+        if any(ch in p for ch in "*?["):
+            hits = sorted(glob.glob(p), key=natural_key)
+            if hits:
+                return hits[-1], True
+        elif os.path.isfile(p) or shutil.which(p):
+            return p, True
+    first = candidates[0] if candidates else ""
+    return os.path.expanduser(os.path.expandvars(first)), False
+
+
+def expand_args(items, values):
+    """items 是字符串或 {"if": [...], "unless": [...], "args": [...]}；条件按 values 里哪些键有值判断。"""
+    out = []
+    for it in items:
+        if isinstance(it, dict):
+            need = it.get("if", [])
+            avoid = it.get("unless", [])
+            if all(values.get(k) for k in need) and not any(values.get(k) for k in avoid):
+                out.extend(expand_args(it.get("args", []), values))
+            continue
+        out.append(PLACEHOLDER_RE.sub(lambda m: values.get(m.group(1)) or "", it))
+    return out
+
+
+def uses_key(items, key):
+    return any(isinstance(it, dict) and (key in it.get("if", []) or key in it.get("unless", [])
+                                         or uses_key(it.get("args", []), key))
+               for it in items)
+
+
+def mentions(items, placeholder):
+    for it in items:
+        if isinstance(it, dict):
+            if mentions(it.get("args", []), placeholder):
+                return True
+        elif "{%s}" % placeholder in it:
+            return True
+    return False
+
+
+def show_cmd(argv, prompt):
+    short = prompt if len(prompt) <= 60 else prompt[:60].replace("\n", " ") + "…（共 %d 字）" % len(prompt)
+    shown = [short if a == prompt else a for a in argv]
+    return subprocess.list2cmdline(shown)
+
+
+def cli_version(exe, spec):
+    """尽力取平台 CLI 版本，失败返回空串。"""
+    vargs = spec.get("version_args", ["--version"])
+    if not vargs:
+        return ""
+    try:
+        r = subprocess.run([exe] + vargs, capture_output=True, text=True, timeout=20,
+                           stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace")
+        out = (r.stdout or r.stderr or "").strip().splitlines()
+        return out[0][:120] if out else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+# ---------- 锁（手动锁和工作区锁共用） ----------
+
+def lock_path(c, res):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", res):
+        sys.exit("资源名只用小写字母、数字、点、短横线、下划线")
+    return c / "locks" / (res + ".md")
+
+
+def acquire_lock(c, res, agent, task, hours, note="", steal=False, run_id=""):
+    """拿锁或续期。返回 (成功, 说明)。"""
+    p = lock_path(c, res)
+    start = now()
+    body = read(c / "templates" / "LOCK.md") or "# 锁：<资源名>\n\n- 状态：持有\n- 持有者：<Agent ID>\n- 任务：<任务ID>\n- 开始：<>\n- 到期：<>\n- 要做什么：<一句话>\n"
+    content = (body.replace("<资源名>", res)
+               .replace("<Agent ID>", agent)
+               .replace("<任务ID>", task)
+               .replace("<一句话>", note or ""))
+    content = re.sub(r"(开始：).*", lambda m: m.group(1) + fmt(start), content)
+    content = re.sub(r"(到期：).*", lambda m: m.group(1) + fmt(start + dt.timedelta(hours=hours)), content)
+    if run_id:
+        content = content.rstrip("\n") + "\n- 运行ID：%s\n" % run_id
+    if p.exists():
+        fl = fields(read(p))
+        holder = fl.get("持有者", "")
+        exp = parse_time(fl.get("到期", ""))
+        released = first_state(fl.get("状态", "")) == "已释放"
+        expired = bool(exp and exp < now())
+        if not (released or holder == agent or (steal and expired)):
+            return False, "锁 %s 被 %s 持有（任务 %s，到期 %s）。%s" % (
+                res, holder, fl.get("任务", "?"), fl.get("到期", "?"),
+                "已过期，可加 --steal 接管（先通知持有者和协调者）" if expired else "请等待或写信给持有者")
+        p.write_text(content, encoding="utf-8")
+        return True, "已%s锁 %s" % ("续期" if holder == agent else "接管", p)
+    p.parent.mkdir(exist_ok=True)
+    try:
+        with open(p, "x", encoding="utf-8") as fh:
+            fh.write(content)
+    except FileExistsError:
+        return False, "锁 %s 刚被别人拿走，请重新查看" % res
+    return True, "已拿锁 %s，到期 %s" % (p, fmt(start + dt.timedelta(hours=hours)))
+
+
+def release_lock(c, res, agent, force=False):
+    p = lock_path(c, res)
+    if not p.exists():
+        return False, "没有这个锁"
+    holder = fields(read(p)).get("持有者", "")
+    if holder != agent and not force:
+        return False, "锁由 %s 持有，不是你；确需释放请加 --force 并通知对方" % holder
+    try:
+        p.unlink()
+        return True, "已释放（删除）%s" % p
+    except OSError:
+        text = re.sub(r"(状态：).*", r"\g<1>已释放 " + fmt(now()), read(p))
+        p.write_text(text, encoding="utf-8")
+        return True, "无法删除，已标记为已释放：%s" % p
+
+
+def cmd_lock(c, args):
+    ok, msg = acquire_lock(c, args.resource, args.agent, args.task, args.hours, args.note, args.steal)
+    if not ok:
+        sys.exit(msg)
+    print(msg)
+
+
+def cmd_unlock(c, args):
+    ok, msg = release_lock(c, args.resource, args.agent, args.force)
+    if not ok:
+        sys.exit(msg)
+    print(msg)
+
+
+def workspace_lock_name(path):
+    p = str(Path(path).resolve())
+    slug = re.sub(r"[^a-z0-9]+", "-", Path(p).name.lower()).strip("-")[:30] or "root"
+    return "workspace-%s-%s" % (slug, hashlib.sha1(p.lower().encode("utf-8")).hexdigest()[:6])
+
+
+# ---------- git / worktree ----------
+
+def git(cwd, *a):
+    try:
+        r = subprocess.run(["git"] + list(a), cwd=str(cwd), capture_output=True, text=True, timeout=60,
+                           encoding="utf-8", errors="replace")
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, "", str(e)
+
+
+def git_top(path):
+    rc, out, _ = git(path, "rev-parse", "--show-toplevel")
+    return out if rc == 0 and out else None
+
+
+def make_worktree(root, task, agent):
+    top = git_top(root)
+    if not top:
+        sys.exit("--worktree 需要项目根目录是 git 仓库：%s 不是" % root)
+    rc, head, _ = git(top, "rev-parse", "HEAD")
+    if rc != 0:
+        sys.exit("仓库还没有提交，开不了 worktree")
+    branch = "collab/%s-%s" % (task, agent)
+    wt = Path(top).parent / (Path(top).name + "-worktrees") / ("%s-%s" % (task, agent))
+    if wt.exists():
+        print("沿用已有 worktree %s" % wt)
+        return str(wt), branch
+    rc, _, _ = git(top, "rev-parse", "--verify", "--quiet", branch)
+    a = ["worktree", "add", str(wt), branch] if rc == 0 else ["worktree", "add", "-b", branch, str(wt), "HEAD"]
+    rc, out, err = git(top, *a)
+    if rc != 0:
+        sys.exit("git worktree 失败：%s" % (err or out))
+    print("已建 worktree %s（分支 %s，基于 %s）" % (wt, branch, head[:10]))
+    return str(wt), branch
+
+
+# ---------- 验收合约：.collab/checks/<任务ID>.json ----------
+# 合约只由协调者写，执行 Agent 不得改；结果只认脚本跑出来的，Agent 的自述不算。
+
+def load_checks(c, task):
+    p = c / "checks" / (task + ".json")
+    if not p.exists():
+        return None, p
+    try:
+        return json.loads(read(p)), p
+    except ValueError as e:
+        sys.exit("%s 不是合法 JSON：%s" % (p, e))
+
+
+def file_hash(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def protected_files(base, contract, contract_path):
+    """受保护文件 = 合约本身 + protect 列表（路径前缀，可以是文件或目录）。返回 {相对路径或绝对路径: 实际路径}。"""
+    out = {}
+    if contract_path and Path(contract_path).exists():
+        out[".collab/checks/" + Path(contract_path).name] = Path(contract_path)
+    for rel in (contract or {}).get("protect", []):
+        p = Path(base) / rel
+        if p.is_file():
+            out[rel] = p
+        elif p.is_dir():
+            for f in sorted(p.rglob("*")):
+                if f.is_file() and "__pycache__" not in f.parts:
+                    out[f.relative_to(base).as_posix()] = f
+    return out
+
+
+def snapshot_protected(c, run_id, workdir, task):
+    contract, cpath = load_checks(c, task)
+    if not contract:
+        return None
+    snap = {}
+    for k, p in protected_files(workdir, contract, cpath).items():
+        try:
+            snap[k] = file_hash(p)
+        except OSError:
+            pass
+    sp = runs_dir(c) / "snapshots" / (run_id + ".json")
+    try:
+        write_json(sp, {"run_id": run_id, "time": iso(now()), "workdir": str(workdir), "files": snap})
+    except OSError as e:
+        print("警告：受保护文件快照写入失败：%s" % e, file=sys.stderr)
+        return None
+    return str(sp)
+
+
+def run_command_check(chk, base):
+    cmd = chk.get("cmd")
+    if isinstance(cmd, str):
+        return "fail", "cmd 必须是数组（argv），不接受 shell 字符串"
+    cmd = list(cmd or []) + list(chk.get("args", []))
+    if not cmd:
+        return "fail", "缺 cmd"
+    cwd = Path(base) / chk.get("cwd", ".")
+    try:
+        r = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                           timeout=chk.get("timeout", 600), encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        return "fail", "超时 %s 秒" % chk.get("timeout", 600)
+    except OSError as e:
+        return "fail", "启动失败：%s" % e
+    want = chk.get("expect_exit", 0)
+    detail = "退出码 %s（期望 %s）\n%s" % (r.returncode, want, tail((r.stdout or "") + (r.stderr or "")))
+    if r.returncode != want:
+        return "fail", detail
+    pat = chk.get("stdout_matches")
+    if pat and not re.search(pat, r.stdout or "", re.M):
+        return "fail", "输出不含 /%s/\n%s" % (pat, detail)
+    return "pass", detail
+
+
+def run_http_check(chk):
+    url, want = chk.get("url"), chk.get("expect_status", 200)
+    deadline = time.time() + chk.get("timeout", 30)
+    last = ""
+    while True:
+        try:
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                code = resp.status
+        except urllib.error.HTTPError as e:
+            code = e.code
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            code, last = None, str(e)
+        if code == want:
+            return "pass", "HTTP %s" % code
+        last = "HTTP %s" % code if code else last
+        if time.time() >= deadline:
+            return "fail", "%s（期望 %s）" % (last, want)
+        time.sleep(chk.get("interval", 2))
+
+
+def run_file_check(chk, base):
+    p = Path(base) / chk.get("path", "")
+    want_exists = chk.get("exists", True)
+    if p.exists() != want_exists:
+        return "fail", "%s %s" % (p, "不存在" if want_exists else "不该存在但存在")
+    pat = chk.get("matches")
+    if pat and want_exists:
+        if not re.search(pat, read(p), re.M):
+            return "fail", "%s 内容不含 /%s/" % (p, pat)
+    return "pass", str(p)
+
+
+def changed_files(workdir, base_commit):
+    top = git_top(workdir)
+    if not top:
+        return None, "不是 git 仓库，无法比较改动"
+    rc, out, err = git(top, "diff", "--name-only", base_commit or "HEAD")
+    if rc != 0:
+        return None, err or out
+    rc2, untracked, _ = git(top, "ls-files", "--others", "--exclude-standard")
+    files = sorted(set(out.splitlines()) | set(untracked.splitlines() if rc2 == 0 else []))
+    return [f for f in files if f], "基于 %s" % (base_commit or "HEAD")[:10]
+
+
+def prefix_hit(path, prefixes):
+    for pre in prefixes:
+        pre = pre.strip("/")
+        if path == pre or path.startswith(pre + "/"):
+            return pre
+    return None
+
+
+def run_diff_check(chk, workdir, base_commit):
+    files, how = changed_files(workdir, base_commit)
+    if files is None:
+        return "skip", how
+    if not chk.get("include_collab"):
+        files = [f for f in files if not prefix_hit(f, [".collab"])]  # 记账文件不算改动
+    bad = [f for f in files if prefix_hit(f, chk.get("forbid", []))]
+    if bad:
+        return "fail", "改了禁改路径：%s" % "、".join(bad[:10])
+    if chk.get("max_files") is not None and len(files) > chk["max_files"]:
+        return "fail", "改了 %d 个文件，超过上限 %d" % (len(files), chk["max_files"])
+    req = chk.get("require", [])
+    if req and not any(prefix_hit(f, req) for f in files):
+        return "fail", "必改路径 %s 下没有改动" % "、".join(req)
+    return "pass", "%s，改动 %d 个文件" % (how, len(files))
+
+
+def verify_task(c, task, run=None, no_baseline=False, quiet=False):
+    """跑合约，写 results/<任务>/verify/，返回结果字典。"""
+    contract, cpath = load_checks(c, task)
+    root = c.parent
+    workdir = Path((run or {}).get("workdir") or root)
+    res = {"task": task, "time": iso(now()), "run_id": (run or {}).get("run_id", ""), "workdir": str(workdir),
+           "contract": str(cpath), "checks": []}
+    if not contract:
+        res.update(verdict="unverified", reason="没有验收合约 %s" % cpath)
+    else:
+        for i, chk in enumerate(contract.get("checks", []), 1):
+            typ = chk.get("type", "command")
+            cid = chk.get("id", "%s-%d" % (typ, i))
+            base = workdir if chk.get("in", "workdir") == "workdir" else root
+            if typ == "command":
+                st, detail = run_command_check(chk, base)
+            elif typ == "http":
+                st, detail = run_http_check(chk)
+            elif typ == "file":
+                st, detail = run_file_check(chk, base)
+            elif typ == "diff_policy":
+                st, detail = run_diff_check(chk, workdir, (run or {}).get("base_commit"))
+            else:
+                st, detail = "skip", "不认识的检查类型 %s" % typ
+            res["checks"].append({"id": cid, "type": typ, "required": chk.get("required", True),
+                                  "status": st, "detail": detail})
+        # 受保护文件：和 launch 时的快照比
+        snap_path = (run or {}).get("snapshot")
+        if snap_path and not no_baseline and Path(snap_path).exists():
+            snap = json.loads(read(snap_path)).get("files", {})
+            now_files = protected_files(workdir, contract, cpath)
+            changed = [k for k, h in snap.items()
+                       if k not in now_files or file_hash(now_files[k]) != h]
+            added = [k for k in now_files if k not in snap]
+            st = "fail" if changed or added else "pass"
+            detail = ("被改或删除：%s；新增：%s" % ("、".join(changed) or "无", "、".join(added) or "无")
+                      if st == "fail" else "%d 个受保护文件未变" % len(snap))
+            res["checks"].append({"id": "protected", "type": "protect", "required": True, "status": st, "detail": detail})
+        elif contract.get("protect"):
+            res["checks"].append({"id": "protected", "type": "protect", "required": False, "status": "skip",
+                                  "detail": "没有 launch 时的快照可比（%s）" % ("--no-baseline" if no_baseline else "未指定运行或运行没有快照")})
+        req = [x for x in res["checks"] if x["required"]]
+        if any(x["status"] == "fail" for x in req):
+            res["verdict"] = "refuted"
+        elif req and all(x["status"] == "pass" for x in req):
+            res["verdict"] = "verified"
+        else:
+            res["verdict"] = "unverified"
+            res["reason"] = "必需检查有跳过或没有必需检查"
+    outd = c / "results" / task / "verify"
+    try:
+        write_json(outd / ("%s.json" % now().strftime("%Y%m%d-%H%M%S")), res)
+        write_json(outd / "latest.json", res)
+    except OSError as e:
+        print("警告：验收结果写入失败：%s" % e, file=sys.stderr)
+    ledger_append(c, {"run_id": new_run_id("verify", task), "kind": "verify",
+                      "task": task, "status": "done", "outcome": res["verdict"], "verdict": res["verdict"],
+                      "of_run": res["run_id"], "start": res["time"], "end": iso(now())})
+    if not quiet:
+        print("验收 %s：%s" % (task, res["verdict"]) + ("（%s）" % res["reason"] if res.get("reason") else ""))
+        for x in res["checks"]:
+            print("- [%s] %s%s：%s" % (x["status"], x["id"], "" if x["required"] else "（可选）",
+                                      x["detail"].splitlines()[0] if x["detail"] else ""))
+        print("详情：%s" % (outd / "latest.json"))
+    return res
+
+
+def cmd_verify(c, args):
+    run = find_run(c, args.run) if args.run else None
+    if not run:
+        launches = [r for r in ledger_runs(c) if r.get("task") == args.task and r.get("kind") == "launch"
+                    and r.get("outcome") not in ("launch_failed",)]
+        run = launches[-1] if launches else None
+        if run:
+            print("对照最近一次运行 %s" % run["run_id"])
+    res = verify_task(c, args.task, run, no_baseline=args.no_baseline)
+    sys.exit(0 if res["verdict"] == "verified" else (1 if res["verdict"] == "refuted" else 2))
+
+
+# ---------- launch ----------
+
+def prepare(c, args, prompt_override=None, suffix="", retry_of=""):
+    """拼好一次运行需要的全部信息；不运行、不拿锁。"""
+    cfg, cfg_path = load_launchers(c)
+    plats = cfg.get("platforms", {})
+    spec = plats.get(args.platform)
+    if not spec:
+        sys.exit("%s 里没有平台 %s（有：%s）" % (cfg_path.name, args.platform, "、".join(plats)))
+    root = str(Path(args.root).resolve()) if args.root else str(c.parent)
+    run_id = new_run_id(args.task, args.agent)
+    workdir, branch = root, ""
+    if getattr(args, "worktree", False) and not args.dry_run:
+        workdir, branch = make_worktree(root, args.task, args.agent)
+    if prompt_override is None:
+        prompt, prompt_file = build_prompt(c, args.task, args.agent, root, write=not args.dry_run, workdir=workdir)
+    else:
+        prompt, prompt_file = prompt_override, c / "dispatch" / ("%s-%s%s.md" % (args.task, args.agent, suffix))
+        if not args.dry_run:
+            prompt_file.parent.mkdir(exist_ok=True)
+            prompt_file.write_text(prompt, encoding="utf-8")
+    model = args.model or spec.get("default_model") or ""
+    effort = args.effort or spec.get("default_effort") or ""
+    notes = []
+    if effort and spec.get("effort_requires_model") and not model:
+        notes.append("警告：%s 的推理强度要和模型一起写，未指定 --model，已忽略 --effort %s" % (args.platform, effort))
+        effort = ""
+    readonly = bool(getattr(args, "readonly", False))
+    writing = bool(args.write) or (spec.get("writes_by_default", True) and not readonly)
+    session = getattr(args, "session", "") or ""
+    values = {"prompt": prompt, "model": model, "effort": effort, "root": root, "workdir": workdir,
+              "collab": str(c), "task": args.task, "agent": args.agent, "run_id": run_id,
+              "ephemeral": "1" if args.ephemeral else "", "write": "1" if args.write else "",
+              "readonly": "1" if readonly else "", "session": session}
+    items = spec.get("args", [])
+    if args.ephemeral and not uses_key(items, "ephemeral"):
+        notes.append("提示：%s 没有临时会话参数，--ephemeral 已忽略，会话照常保存" % args.platform)
+    if args.write and not uses_key(items, "write"):
+        notes.append("提示：%s 的配置不区分只读/可写，--write 只影响工作区锁，平台按配置里的固定权限运行" % args.platform)
+    if readonly and args.write:
+        sys.exit("--readonly 和 --write 不能同时用")
+    if readonly and not uses_key(items, "readonly") and spec.get("writes_by_default", True):
+        notes.append("提示：%s 的配置没有只读参数，--readonly 只表示不拿工作区锁，平台本身仍可能写文件，指令里要写明禁止写" % args.platform)
+    if session and not uses_key(items, "session"):
+        notes.append("提示：%s 的配置没有续接参数（if: [\"session\"]），--session 已忽略，会新开会话" % args.platform)
+    if workdir != root and not mentions(items, "workdir"):
+        notes.append("警告：launchers.json 里 %s 的 args 没用 {workdir}，平台可能仍在主目录工作；工作目录（cwd）已设为 worktree" % args.platform)
+    exe, found = resolve_exe(spec.get("exe", []))
+    argv = [exe] + expand_args(items, values)
+    used = ["%s=%s（launchers.json 默认）" % (k, v) for k, v, a in (("模型", model, args.model), ("强度", effort, args.effort))
+            if v and not a]
+    timeout = args.timeout or spec.get("timeout_seconds") or DEFAULT_TIMEOUT
+    return {
+        "run_id": run_id, "task": args.task, "agent": args.agent, "platform": args.platform,
+        "model": model, "effort": effort, "writing": writing, "write_flag": bool(args.write), "readonly": readonly, "root": root, "workdir": workdir,
+        "branch": branch, "argv": argv, "exe": exe, "found": found, "spec": spec, "cfg_path": str(cfg_path),
+        "prompt": prompt, "prompt_file": str(prompt_file), "timeout": timeout, "notes": notes, "used": used,
+        "verify": bool(getattr(args, "verify", False)), "retry_of": retry_of, "session": session,
+        "background": bool(getattr(args, "background", False)), "wait_lock": getattr(args, "wait_lock", 0) or 0,
+        "mkdirs": expand_args(spec.get("mkdirs", []), values),
+        "session_regex": spec.get("session_regex", ""),
+    }
+
+
+def print_plan(plan, dry):
+    print("配置：%s\n开工指令：%s%s" % (plan["cfg_path"], plan["prompt_file"], "（--dry-run，未写入）" if dry else ""))
+    if not plan["cfg_path"].endswith("launchers.json"):
+        print("提示：正在用示例配置，请复制为 launchers.json 并按本机路径修改")
+    for n in plan["notes"]:
+        print(n)
+    if plan["used"]:
+        print("未传参数，用配置默认：%s" % "，".join(plan["used"]))
+    print("运行ID：%s" % plan["run_id"])
+    print("工作目录：%s%s" % (plan["workdir"], "（worktree，分支 %s）" % plan["branch"] if plan["branch"] else ""))
+    print("写入：%s" % ("是，会拿工作区锁" if plan["writing"] else "否（只读，不拿工作区锁）"))
+    print("命令：%s" % show_cmd(plan["argv"], plan["prompt"]))
+    if not plan["found"]:
+        print("警告：没找到可执行文件，请检查 launchers.json 里 %s 的 exe" % plan["platform"])
+    if plan["spec"].get("note"):
+        print("注意：%s" % plan["spec"]["note"])
+
+
+def start_row(c, plan, extra=None):
+    row = {k: plan.get(k) for k in ("run_id", "task", "agent", "platform", "model", "effort", "writing", "write_flag", "readonly",
+                                 "root", "workdir", "branch", "prompt_file", "timeout", "retry_of", "session",
+                                 "background")}
+    row.update(kind="launch", status="running", start=iso(now()))
+    row.update(extra or {})
+    ledger_append(c, row)
+    return row
+
+
+def take_workspace_lock(c, plan):
+    if not plan["writing"]:
+        return ""
+    res = workspace_lock_name(plan["workdir"])
+    hours = (plan["timeout"] + LOCK_MARGIN_MIN * 60) / 3600.0
+    deadline = time.time() + plan["wait_lock"] * 60
+    while True:
+        ok, msg = acquire_lock(c, res, plan["agent"], plan["task"], hours,
+                               "launch 自动拿的工作区锁：%s" % plan["workdir"], run_id=plan["run_id"])
+        if ok:
+            print(msg)
+            return res
+        if time.time() >= deadline:
+            return "!" + msg
+        print("等工作区锁：%s" % msg)
+        time.sleep(15)
+
+
+def find_session(plan, log_text):
+    pat = plan.get("session_regex")
+    if not pat or not log_text:
+        return ""
+    m = None
+    for m in re.finditer(pat, log_text):
+        pass
+    return m.group(1) if m and m.groups() else ""
+
+
+def write_notice(c, plan, row):
+    """后台运行结束时给协调者投一封信。"""
+    outcome = row.get("outcome", "?")
+    label = {"ok": "完成", "failed": "失败", "timeout": "超时", "launch_failed": "没拉起来",
+             "interrupted": "中断"}.get(outcome, outcome)
+    name = "%s-collab-%s-%s-%s.md" % (now().strftime("%Y%m%d-%H%M%S"), plan["task"], plan["agent"], label)
+    nxt = {
+        "ok": "看 progress/%s.md 的交付段落%s，再决定验收。" % (plan["agent"], "和验收结果" if row.get("verdict") else ""),
+        "failed": "看日志尾部和 progress/%s.md，判断是任务本身失败还是平台问题。" % plan["agent"],
+        "timeout": "超时不等于失败，会话可能还做了一半。先看 progress/%s.md：有进度就 `collab.py retry %s` 续跑（发「继续」），没进度才重发整段指令。" % (plan["agent"], plan["run_id"]),
+        "launch_failed": "平台没拉起来（路径、登录或参数问题），任务没开始，修好后重新 launch。",
+        "interrupted": "监督进程被中断，先看日志和进度再决定。",
+    }.get(outcome, "看日志。")
+    body = "\n".join([
+        "# %s %s %s" % (plan["task"], plan["agent"], label),
+        "",
+        "> 由 collab.py 在后台运行结束时自动写入，不是 Agent 或用户写的。",
+        "",
+        "- 发件人：collab.py",
+        "- 收件人：coordinator",
+        "- 时间：%s" % fmt(now()),
+        "- 任务：%s" % plan["task"],
+        "- 运行ID：%s" % plan["run_id"],
+        "- 结果：%s，退出码 %s，用时 %s 秒" % (OUTCOME_TEXT.get(outcome, outcome), "-" if row.get("exit_code") is None else row["exit_code"], row.get("duration_s", "-")),
+        "- 验收：%s" % (row.get("verdict") or "未跑"),
+        "- 会话：%s" % (row.get("session") or "未取到（需要续接时用平台自己的会话列表查）"),
+        "- 日志：%s" % row.get("log", ""),
+        "- 需要对方做什么：%s" % nxt,
+        "",
+        "日志末尾：",
+        "",
+        "```",
+        tail(row.get("_tail", ""), 1500),
+        "```",
+        "",
+    ])
+    try:
+        d = c / "inbox" / "coordinator"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text(body, encoding="utf-8")
+        return str(d / name)
+    except OSError as e:
+        print("警告：完成通知写入失败：%s" % e, file=sys.stderr)
+        return ""
+
+
+def finish(c, plan, outcome, rc, started, log_path, lock_res, notify):
+    end = now()
+    log_text = read(log_path) if log_path else ""
+    row = {"run_id": plan["run_id"], "status": "done", "outcome": outcome, "exit_code": rc,
+           "end": iso(end), "duration_s": int((end - started).total_seconds()), "log": str(log_path or "")}
+    sess = find_session(plan, log_text)
+    if sess:
+        row["session"] = sess
+    if lock_res:
+        ok, msg = release_lock(c, lock_res, plan["agent"])
+        print(msg)
+    if plan["verify"] and outcome == "ok":
+        run = dict(find_run(c, plan["run_id"]))
+        res = verify_task(c, plan["task"], run, quiet=not sys.stdout.isatty() and plan["background"])
+        row["verdict"] = res["verdict"]
+    ledger_append(c, row)
+    if notify:
+        row["_tail"] = log_text
+        p = write_notice(c, plan, row)
+        if p:
+            print("已通知协调者：%s" % p)
+    return row
+
+
+def run_streaming(argv, cwd, timeout, log_path, echo):
+    """运行并把输出写进日志（echo 时同时打印）。返回 (结果, 退出码)。"""
+    with open(log_path, "ab") as log:
+        try:
+            proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT)
+        except OSError as e:
+            log.write(("启动失败：%s\n" % e).encode("utf-8"))
+            return "launch_failed", None
+        deadline = time.time() + timeout if timeout else None
+        import threading
+
+        def pump():
+            for chunk in iter(lambda: proc.stdout.readline(), b""):
+                log.write(chunk)
+                log.flush()
+                if echo:
+                    try:
+                        sys.stdout.write(chunk.decode("utf-8", errors="replace"))
+                        sys.stdout.flush()
+                    except Exception:
+                        pass
+
+        t = threading.Thread(target=pump, daemon=True)
+        t.start()
+        try:
+            while proc.poll() is None:
+                if deadline and time.time() > deadline:
+                    proc.kill()
+                    proc.wait()
+                    t.join(5)
+                    return "timeout", None
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            proc.kill()
+            proc.wait()
+            return "interrupted", None
+        t.join(10)
+        return ("ok" if proc.returncode == 0 else "failed"), proc.returncode
+
+
+def execute(c, plan, notify, echo=True):
+    """在当前进程里跑完一次运行：拿锁、记账、运行、收尾。返回终态行。"""
+    log_dir = runs_dir(c) / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / (plan["run_id"] + ".log")
+    started = now()
+    if not plan["found"]:
+        start_row(c, plan, {"log": str(log_path)})
+        log_path.write_text("没找到可执行文件：%s\n" % plan["exe"], encoding="utf-8")
+        return finish(c, plan, "launch_failed", None, started, log_path, "", notify)
+    lock_res = take_workspace_lock(c, plan)
+    if lock_res.startswith("!"):
+        start_row(c, plan, {"log": str(log_path)})
+        log_path.write_text(lock_res[1:] + "\n", encoding="utf-8")
+        print(lock_res[1:])
+        return finish(c, plan, "launch_failed", None, started, log_path, "", notify)
+    for d in plan["mkdirs"]:
+        Path(d).mkdir(parents=True, exist_ok=True)
+    base = ""
+    if git_top(plan["workdir"]):
+        rc, base, _ = git(plan["workdir"], "rev-parse", "HEAD")
+        base = base if rc == 0 else ""
+    snap = snapshot_protected(c, plan["run_id"], plan["workdir"], plan["task"])
+    ver = cli_version(plan["exe"], plan["spec"])
+    start_row(c, plan, {"log": str(log_path), "base_commit": base, "snapshot": snap or "", "cli_version": ver,
+                        "lock": lock_res, "pid": os.getpid()})
+    print("开始运行（超时 %s 秒，日志 %s）……\n" % (plan["timeout"], log_path))
+    outcome, rc = run_streaming(plan["argv"], plan["workdir"], plan["timeout"], log_path, echo)
+    if outcome == "timeout":
+        print("\n超时 %s 秒，已停止。超时不等于失败：会话可能已部分执行，先看它的进度文件，再决定 retry。" % plan["timeout"])
+    elif outcome == "launch_failed":
+        print("\n没拉起来，见日志 %s" % log_path)
+    else:
+        print("\n退出码 %s" % rc)
+    return finish(c, plan, outcome, rc, started, log_path, lock_res, notify)
+
+
+def spawn_background(c, plan):
+    """把运行交给一个脱离当前终端的监督进程，立即返回。"""
+    pdir = runs_dir(c) / "plans"
+    pdir.mkdir(parents=True, exist_ok=True)
+    plan_path = pdir / (plan["run_id"] + ".json")
+    write_json(plan_path, plan)
+    sup_log = runs_dir(c) / "logs" / (plan["run_id"] + ".supervisor.log")
+    sup_log.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--collab", str(c), "_supervise", str(plan_path)]
+    kw = {"cwd": plan["root"], "stdin": subprocess.DEVNULL, "close_fds": True}
+    out = open(sup_log, "ab")
+    kw["stdout"] = out
+    kw["stderr"] = subprocess.STDOUT
+    if os.name == "nt":
+        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        try:
+            proc = subprocess.Popen(cmd, creationflags=flags | 0x01000000, **kw)  # + CREATE_BREAKAWAY_FROM_JOB
+        except OSError:
+            proc = subprocess.Popen(cmd, creationflags=flags, **kw)
+    else:
+        proc = subprocess.Popen(cmd, start_new_session=True, **kw)
+    out.close()
+    print("已转入后台，监督进程 PID %s。结束后会写 inbox/coordinator/ 并记入 runs/ 账本；现在可以结束本轮，不要轮询。" % proc.pid)
+    print("查看：python .collab/scripts/collab.py runs --last 5")
+
+
+def cmd_supervise(c, args):
+    plan = json.loads(read(args.plan))
+    plan["background"] = True
+    execute(c, plan, notify=True, echo=False)
+
+
+def cmd_launch(c, args):
+    plan = prepare(c, args)
+    print_plan(plan, args.dry_run)
+    spec = plan["spec"]
+    if not spec.get("auto", True):
+        print("\n%s 不能自动拉起：%s" % (args.platform, spec.get("note", "")))
+        if args.dry_run:
+            print("去掉 --dry-run（或用 prompt 子命令）会生成 %s，再整段粘贴到 %s 的会话里。" % (plan["prompt_file"], args.platform))
+        else:
+            print("请把 %s 的内容整段粘贴到 %s 的会话里（等同 prompt 子命令）。" % (plan["prompt_file"], args.platform))
+        return
+    if args.dry_run:
+        print("（--dry-run，未运行）")
+        return
+    if args.background:
+        spawn_background(c, plan)
+        return
+    row = execute(c, plan, notify=args.notify)
+    sys.exit(row.get("exit_code") if isinstance(row.get("exit_code"), int) else 1)
+
+
+# ---------- runs / retry ----------
+
+def cmd_runs(c, args):
+    rows = ledger_runs(c, parse_since(args.since) if args.since else None)
+    if args.task:
+        rows = [r for r in rows if r.get("task") == args.task]
+    rows = rows[-args.last:]
+    if not rows:
+        print("（账本里没有记录）")
+        return
+    for r in rows:
+        start = from_iso(r.get("start") or r.get("ts"))
+        if r.get("kind") == "verify":
+            print("- %s | verify | %s | %s | 对照 %s" % (r["run_id"], r.get("verdict"), fmt(start) if start else "?",
+                                                       r.get("of_run") or "无"))
+            continue
+        print("- %s | %s | %s | %s | %s/%s | 退出码 %s | %s 秒 | %s%s%s" % (
+            r["run_id"], r.get("kind", ""), OUTCOME_TEXT.get(r.get("outcome"), r.get("outcome") or r.get("status", "")),
+            fmt(start) if start else "?", r.get("platform", ""), r.get("model") or "默认",
+            "-" if r.get("exit_code") is None else r.get("exit_code"), r.get("duration_s", "-"), r.get("cli_version", ""),
+            " | 验收 %s" % r["verdict"] if r.get("verdict") else "",
+            " | 续自 %s" % r["retry_of"] if r.get("retry_of") else ""))
+
+
+CONTINUE_PROMPT = """你的 Agent ID 是 `{agent}`。工作目录是 `{workdir}`。
+
+这是任务 {task} 的续跑：上一次运行 {prev}（{outcome}）没有正常结束，但你已经在 `.collab/progress/{agent}.md` 留下了 {when} 的进度。
+
+先读 `.collab/AGENTS.md` 和你自己进度文件里 {task} 的最新段落，从断点继续，不要重做已完成的步骤，也不要改动别人已经做完的部分。原任务要求见 `{prompt_file}`。继续按规则更新进度、在文件末尾日志追加一行，交付或需要决定时给 `.collab/inbox/coordinator/` 留言。"""
+
+
+def cmd_retry(c, args):
+    prev = find_run(c, args.run_id)
+    if prev.get("kind") != "launch":
+        sys.exit("%s 不是 launch 运行" % args.run_id)
+    if prev.get("status") == "running":
+        sys.exit("%s 还在运行（或监督进程已死但没写终态）；确认它已停止后再 retry" % args.run_id)
+    start = from_iso(prev.get("start"))
+    agent, task = prev["agent"], prev["task"]
+    latest = None
+    for tid, title, fl in progress_sections(read(c / "progress" / (agent + ".md"))):
+        t = parse_time(fl.get("更新时间", ""))
+        if tid == task and t and start and t >= start - dt.timedelta(minutes=1):
+            latest = t if not latest or t > latest else latest
+    ns = argparse.Namespace(task=task, agent=agent, platform=args.platform or prev["platform"],
+                            model=args.model or prev.get("model") or None, effort=args.effort or prev.get("effort") or None,
+                            ephemeral=False, write=bool(prev.get("write_flag")) and not args.readonly,
+                            readonly=args.readonly or bool(prev.get("readonly")), timeout=args.timeout or prev.get("timeout"),
+                            root=prev.get("root"), dry_run=args.dry_run, background=args.background,
+                            verify=args.verify, worktree=False, wait_lock=args.wait_lock,
+                            session=args.session or prev.get("session") or "")
+    if latest and not args.full:
+        print("对方在上次运行后有进度（%s），发「继续」而不是整段重发。" % fmt(latest))
+        prompt = CONTINUE_PROMPT.format(agent=agent, workdir=prev.get("workdir") or prev.get("root"), task=task,
+                                        prev=args.run_id, outcome=OUTCOME_TEXT.get(prev.get("outcome"), prev.get("outcome")),
+                                        when=fmt(latest), prompt_file=prev.get("prompt_file", ""))
+        plan = prepare(c, ns, prompt_override=prompt, suffix="-continue", retry_of=args.run_id)
+    else:
+        print("上次运行后没有找到 %s 的新进度，%s整段重发原指令。" % (task, "按 --full " if args.full else ""))
+        ns.session = args.session or ""
+        plan = prepare(c, ns, retry_of=args.run_id)
+    if prev.get("workdir") and prev.get("workdir") != plan["workdir"]:
+        plan["workdir"] = prev["workdir"]
+        plan["branch"] = prev.get("branch", "")
+    print_plan(plan, args.dry_run)
+    if args.dry_run:
+        print("（--dry-run，未运行）")
+        return
+    if args.background:
+        spawn_background(c, plan)
+        return
+    row = execute(c, plan, notify=args.notify)
+    sys.exit(row.get("exit_code") if isinstance(row.get("exit_code"), int) else 1)
+
+
+# ---------- init ----------
+
+KEEP_EMPTY = {"progress", "locks", "comms", "dispatch", "results", "inbox", "runs", "checks"}
+
+
+def cmd_init(c, args):
+    target = Path(args.target).resolve() / ".collab"
+    if target.exists() and any(target.iterdir()):
+        sys.exit("%s 已存在且非空，未改动" % target)
+
+    def ignore(d, names):
+        rel = Path(d).resolve().relative_to(c)
+        top = rel.parts[0] if rel.parts else ""
+        skip = {n for n in names if n == "__pycache__"}
+        if not rel.parts:
+            skip |= {n for n in names if n in ("launchers.json", "knowledge", "skills", "worktrees")}
+        if top in KEEP_EMPTY:
+            # 只带走 README 和 example，丢掉项目数据
+            skip |= {n for n in names if (Path(d) / n).is_file() and n.lower() != "readme.md"
+                     and not n.lower().startswith("example")}
+            if top == "inbox":
+                skip |= {n for n in names if (Path(d) / n).is_dir() and n not in ("coordinator", "user")}
+            elif top in ("runs", "results", "progress", "dispatch", "comms", "locks", "checks"):
+                skip |= {n for n in names if (Path(d) / n).is_dir()}
+        return skip
+
+    shutil.copytree(c, target, ignore=ignore)
+    for core in ("PROJECT.md", "TASKS.md", "DECISIONS.md", "MEMORY.md", "COORDINATOR.md"):
+        tpl = Path(__file__).resolve().parent / "blank" / core
+        if tpl.exists():
+            shutil.copyfile(tpl, target / core)
+    for d in KEEP_EMPTY:
+        (target / d).mkdir(parents=True, exist_ok=True)
+    for box in ("coordinator", "user"):
+        (target / "inbox" / box).mkdir(parents=True, exist_ok=True)
+        (target / "inbox" / box / ".keep").write_text("", encoding="utf-8")
+    print("已安装到 %s。下一步：填 PROJECT.md 和 COORDINATOR.md，把 launchers.example.json 复制为 launchers.json 按本机修改，并在项目根目录的 AGENTS.md / CLAUDE.md / GEMINI.md 加一句「工作前读取并遵照 .collab/AGENTS.md」。" % target)
+
+
+# ---------- main ----------
+
+def add_run_opts(p):
+    p.add_argument("--model", help="模型；不给就用 launchers.json 的 default_model，再没有就不带模型参数，用平台默认")
+    p.add_argument("--effort", help="推理强度；不给就用 launchers.json 的 default_effort，再没有就不带强度参数")
+    p.add_argument("--readonly", action="store_true",
+                   help="只读任务：不拿工作区锁；平台配置里有 if: [\"readonly\"] 的项时切到只读参数")
+    p.add_argument("--timeout", type=float, help="超时秒数（默认用配置里的 timeout_seconds，再没有是 3600）")
+    p.add_argument("--background", action="store_true",
+                   help="后台运行：立即返回，结束时自动写 inbox/coordinator/ 并记账")
+    p.add_argument("--notify", action="store_true", help="前台运行结束时也写 inbox/coordinator/ 通知（后台总会写）")
+    p.add_argument("--verify", action="store_true", help="正常结束后自动跑 checks/<任务>.json 验收合约")
+    p.add_argument("--wait-lock", type=float, default=0, help="工作区锁被占时最多等几分钟（默认不等，直接报出谁占着）")
+    p.add_argument("--session", help="续接的会话 ID（平台配置里有 if: [\"session\"] 的项时生效）")
+    p.add_argument("--dry-run", action="store_true", help="只打印命令，不运行")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=".collab 多 Agent 工作台工具")
+    ap.add_argument("--collab", help=".collab 目录路径（默认自动查找）")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status", help="看板")
+    p = sub.add_parser("prompt", help="生成可粘贴的开工指令")
+    p.add_argument("task")
+    p.add_argument("agent")
+    p.add_argument("--root", help="写进指令的项目根目录（默认 .collab 的上级目录）")
+    p = sub.add_parser("launch", help="按 launchers.json 拉起非交互会话并记账（不能自动拉起的平台提示改用 prompt）")
+    p.add_argument("task")
+    p.add_argument("agent")
+    p.add_argument("--platform", required=True, help="launchers.json 里的平台名，如 codex、opencode、claude、antigravity")
+    p.add_argument("--ephemeral", action="store_true",
+                   help="临时会话（只用于探测测试）。默认持久化，会话能在客户端里看到和续接")
+    p.add_argument("--write", action="store_true",
+                   help="允许改文件（对应配置里 if: [\"write\"] 的项，如 Antigravity 从默认 --mode plan 切到 accept-edits），并拿工作区锁")
+    p.add_argument("--worktree", action="store_true",
+                   help="在 <仓库>-worktrees/<任务>-<ID> 开独立 git worktree（分支 collab/<任务>-<ID>）里运行，适合并行写")
+    p.add_argument("--root", help="项目根目录（默认 .collab 的上级目录）")
+    add_run_opts(p)
+    p = sub.add_parser("runs", help="看运行账本")
+    p.add_argument("--task")
+    p.add_argument("--since", help="只看最近一段，如 30m、24h、7d")
+    p.add_argument("--last", type=int, default=20)
+    p = sub.add_parser("retry", help="超时或中断后续跑：有新进度就发「继续」，没有才整段重发")
+    p.add_argument("run_id")
+    p.add_argument("--platform", help="换平台续跑（默认同上次）")
+    p.add_argument("--full", action="store_true", help="不管有没有进度都整段重发原指令")
+    add_run_opts(p)
+    p = sub.add_parser("verify", help="跑验收合约 checks/<任务>.json，结果 verified / refuted / unverified")
+    p.add_argument("task")
+    p.add_argument("--run", help="对照哪次运行（默认该任务最近一次 launch），用于受保护文件和 diff_policy 的基线")
+    p.add_argument("--no-baseline", action="store_true", help="不比受保护文件快照（协调者自己改过合约后用）")
+    p = sub.add_parser("lock", help="拿锁或续期")
+    p.add_argument("resource")
+    p.add_argument("--agent", required=True)
+    p.add_argument("--task", required=True)
+    p.add_argument("--hours", type=float, default=2)
+    p.add_argument("--note", default="")
+    p.add_argument("--steal", action="store_true", help="接管已过期的锁")
+    p = sub.add_parser("unlock", help="释放锁")
+    p.add_argument("resource")
+    p.add_argument("--agent", required=True)
+    p.add_argument("--force", action="store_true")
+    p = sub.add_parser("init", help="把干净的 .collab 装到别的项目")
+    p.add_argument("target")
+    p = sub.add_parser("_supervise", help=argparse.SUPPRESS)
+    p.add_argument("plan")
+    args = ap.parse_args()
+    c = find_collab(args.collab)
+    {"status": cmd_status, "prompt": cmd_prompt, "launch": cmd_launch, "runs": cmd_runs, "retry": cmd_retry,
+     "verify": cmd_verify, "lock": cmd_lock, "unlock": cmd_unlock, "init": cmd_init,
+     "_supervise": cmd_supervise}[args.cmd](c, args)
+
+
+if __name__ == "__main__":
+    main()

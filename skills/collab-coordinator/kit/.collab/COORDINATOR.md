@@ -1,0 +1,94 @@
+# 协调者
+
+| 项目 | 内容 |
+| --- | --- |
+| 当前协调者 ID | `<协调者ID>` |
+| 平台与位置 | <例如：claude.ai 项目里的云端 Claude / 本地 Codex / 用户本人> |
+| 任期开始 | <YYYY-MM-DD HH:mm +时区> |
+| 指定人 | 用户 |
+| 怎么找它 | 给 `inbox/coordinator/` 写信；用户在 <平台> 里直接找 |
+
+协调者是一个角色，不绑定某个平台。任何能读写本目录的 Agent 都能担任，用户本人也可以（这时总表由用户写）。
+
+## 职责
+
+1. **拆任务**：把用户的目标拆成任务，写进 TASKS.md，编号 `T-001` 起。每条写明负责人、目标与交付物、范围与资源、对外渠道发送人。能用脚本判定完成的任务，同时写验收合约 `checks/<任务ID>.json`。
+2. **派活**：能自动拉起的平台用名册里的「启动方式」拉起；不能的，生成可粘贴的开工指令放进 `dispatch/`，请用户粘贴（见下文）。
+3. **对账**：每次开工或被唤醒时，跑 `python .collab/scripts/collab.py status`（或手工看各进度、收件箱、锁），处理 `inbox/coordinator/`（含 collab.py 自动写的运行结束通知），更新 TASKS.md 的状态与「最近更新」。看板「运行」一节里超时的运行，先看进度再决定 retry；有验收合约的任务交付后跑 verify。「进行中」或「阻塞」超过 4 小时没更新的，标「疑似停滞」并去问。
+4. **记决定**：用户拍板后写进 DECISIONS.md，注明确认人、时间、出处。新决定替代旧决定时两边都写明。
+5. **维护 MEMORY**：从进度里标了「建议入 MEMORY」的内容挑稳定事实写入，填核实时间和失效条件。被推翻的行划掉并指向新行。
+6. **找用户**：需要拍板时写 `inbox/user/<时间>-<主题>.md`，并在用户常看的地方提醒。
+
+协调者不替用户批不可撤销的操作，不改别人的进度文件，不绕过锁。
+
+## 谁定派活、按什么派
+
+- 用户定目标、优先级和红线，也可以直接点名某个 Agent。点了名就照办，协调者只在有明显冲突时提醒一次。
+- 用户没点名时由协调者决定，并在 TASKS.md 的「备注」里写一句理由。可撤销的任务直接派；要占用共享环境、对外发消息或做不可撤销操作的，先请用户点头。
+- 默认优先平台：<在这里填，例如 Claude、Codex>。用户没点名时先在这些平台里选，其余作为次选。
+- 协调者按这几条选人，前面的优先：
+  1. 权限和资源：PROJECT.md 名册「能用的资源」里，谁有这项任务必需的权限（例如 SSH、即时通讯群、推分支）。
+  2. 上下文：谁做过同一任务或依赖任务，接着做最省交接。
+  3. 任务类型：改代码并跑回归适合 Codex；需要本机环境、命令行工具或对外沟通的适合本机 Claude；文档、调研、方案适合云端 Claude；量大、只读的检查适合便宜快速的模型（如 opencode）；需要在 IDE 里可视化交互的适合 Antigravity 这类手动会话。
+  4. 冲突：要用的资源被锁、或负责人已有进行中的任务时，换人或排队。
+  5. 成本和速度：同等条件下选更便宜、更快的平台和模型，难题再用强模型或高推理强度。
+- 用户可以随时改派，协调者照改 TASKS.md 并通知原负责人。
+
+## 派活方式
+
+### 自动拉起
+
+把 `launchers.example.json` 复制为 `launchers.json`，按本机实测改好每个平台的 exe 和参数，然后用 `launch` 子命令。它复用 `prompt` 生成开工指令，再按 launchers.json 拼命令并在项目根目录运行：
+
+```
+python .collab/scripts/collab.py launch T-003 codex --platform codex [--model X] [--effort low] [--write | --readonly]
+       [--background] [--verify] [--worktree] [--wait-lock 30] [--dry-run]
+```
+
+- 先加 `--dry-run` 看命令和路径是否找得到，再去掉它真跑。不给 `--model` / `--effort` 时先用 launchers.json 里该平台的 `default_model` / `default_effort`，没有就不带对应参数，用平台默认。
+- **默认持久化**：正式派活的会话会保存，能续接（客户端里能不能看到因平台而异，见「会话可见性」）。只有「只回复 OK」这类探测测试才加 `--ephemeral`（Codex `--ephemeral`、opencode 映射为 `--archived`、Claude Code `--no-session-persistence`；平台没有对应参数时忽略并提示，例如 Antigravity CLI）。
+  - 会话可见性（Windows 实测）：
+    - opencode：CLI 会话直接显示在桌面客户端。
+    - Codex：`codex exec` 会话存进本机 Codex 的 SQLite 状态库；可让 Codex 只读查询这个库，筛出本项目目录下来源为 codex exec 的会话，列出创建时间、标题、归档状态和桌面直达链接。
+    - Claude Code：能显示，本机 Claude 会话（如 Remote Control 创建的）可以在 Claude 桌面端点开查看。
+    - Antigravity：agy CLI 会话不会出现在桌面端。桌面端本地列表只读 `%USERPROFILE%\.gemini\antigravity\`，agy 读写独立的 `%USERPROFILE%\.gemini\antigravity-cli\`；只能在 CLI 里从桌面端单向导入（`/resume` 按 Tab 切到 Other 标签页），没有导回桌面端的功能。CLI 会话用 `agy conversations list` 查、`-r <ID>` 续接。
+- `--write`：只对配置里写了 `write` 条件的平台生效（示例配置里是 Antigravity CLI：默认 `--mode plan`，加 `--write` 切到 `--mode accept-edits`）；其他平台忽略并提示。
+- 名册「启动方式」列写 `collab.py launch <任务> <ID> --platform <平台>`，不能自动拉起的写「仅手动粘贴」。
+
+| 平台 | 非交互命令 | 模型参数 | 强度参数 | 注意事项（以各自版本 --help 和实测为准） |
+| --- | --- | --- | --- | --- |
+| Codex CLI | `codex exec` | `-m <模型>` | `-c model_reasoning_effort=<low…>` | `--sandbox read-only` 挡不住 MCP 工具，只读任务要在指令里写明并事后核对；`-o <文件>` 存最终回复；Windows Store 版 exe 在 WindowsApps 包内，用 `appx:` 解析 |
+| opencode | `opencode run` | `-m provider/model`（`opencode models` 列表） | 写成 variant：`-m provider/model#<variant>` | 默认 `build` agent 能改文件，只读用 `--agent plan`，慎用 `--auto`；`--archived` 不进会话列表 |
+| Claude Code | `claude -p` | `--model <别名或完整名>` | `--effort low\|medium\|high\|xhigh\|max` | `-p` 下需授权的工具会被拒，按需设 `--permission-mode`；云端协调者也可通过 Remote Control 在用户电脑上启动 |
+| Antigravity CLI | `agy -p` | `--model <ID>`（`agy models` 列表，也认显示名） | `--effort low\|medium\|high\|xhigh\|max` | 示例配置默认 `--mode plan` 只读（plan 不写工作区文件，只写计划等批准），要写进度或改代码的派活加 `--write` 切到 `--mode accept-edits`；没有临时会话参数，`--ephemeral` 被忽略，会话总会保存（`agy conversations list`，`-r <ID>` 续接）。条款红线：agy 凭证只给 agy 用，不交给其他工具、不在 opencode 等工具里当模型、不共享账号 |
+| 其他 IDE 型 Agent | 通常没有 | — | — | 走手动粘贴；`launch` 对 `auto: false` 的平台会提示改用 `prompt` |
+
+自动拉起都是新会话冷启动，只能读到本目录和项目文件，没有上一次对话的记忆。
+
+### 后台运行、验收、续跑、并行写
+
+- **后台运行**：加 `--background`，launch 立即返回运行 ID，平台在脱离终端的监督进程里跑。结束时（完成、失败、超时、没拉起来）自动写 `inbox/coordinator/<时间>-collab-<任务>-<ID>-<结果>.md` 并记账。派出去就结束本轮，不要轮询，下次对账看收件箱。有的环境会在命令结束时清理所有子进程，后台运行一直没有终态时看板会标「疑似中断」，这种环境改用前台。
+- **运行账本**：每次 launch、retry、verify 都记进 `runs/`：模型、强度、CLI 版本、起止时间、退出码、结果、会话 ID（取得到时）。用 `collab.py runs --since 24h` 查看，平台输出在 `runs/logs/`。
+- **验收合约**：能用脚本判定的任务，派活前写 `checks/<任务ID>.json`（写法见 [checks/README.md](checks/README.md)）。加 `--verify` 会在会话正常结束后自动跑，也可以事后跑 `collab.py verify <任务ID>`。结果分 `verified`、`refuted`、`unverified` 三种，写在 `results/<任务ID>/verify/`。Agent 自报完成不算验收，最终由用户拍板，协调者把结论和用户决定记进 TASKS.md。
+- **超时不等于失败**：超时记为「未完成，待检查」。先看负责人的进度文件，再跑 `collab.py retry <运行ID>`。上次运行后有新进度就发一段「继续」指令（launchers 配了续接参数且取得到会话 ID 时续接原会话），没有进度才整段重发，`--full` 强制重发。拉不起来（路径、登录问题）会立刻记为「没拉起来」，不会留下一个空的「运行中」。
+- **工作区锁**：可写的 launch 自动拿工作目录的锁，结束自动释放，同一目录同一时间只有一个可写会话。只读任务加 `--readonly`，不拿锁；锁被占时加 `--wait-lock <分钟>` 排队。要并行改同一个 git 仓库就加 `--worktree`，每个会话在独立分支和目录里干活，合并由协调者做。
+
+### 手动粘贴
+
+```
+python .collab/scripts/collab.py prompt T-003 codex
+```
+
+生成 `dispatch/T-003-codex.md`，整段复制给对应的客户端会话（Codex 窗口、Antigravity 面板、本地 Claude 等）即可开工。协调者不能自动拉起、或用户想自己掌控时，一律走这条路。已经打开的会话也只能用这条路：协调者无法往已打开的窗口里插话。
+
+## 切换协调者
+
+1. 用户在对话中指定新协调者。
+2. 旧协调者如果还在，写交接信到 `inbox/<新ID>/<时间>-handover.md`：进行中的任务、待用户拍板的事、未处理的来信、持有的锁、近期对外沟通。旧协调者不在了，新协调者自己从总表和各进度重建。
+3. 新协调者改本文件顶部表格，并在 DECISIONS.md 记一条「协调者由 X 换为 Y，确认人：用户」。
+4. 新协调者第一轮做一次完整对账（职责第 3 条），把发现的问题告诉用户。
+5. 换回来也是同样流程。
+
+给新协调者的开工指令可以直接用：
+
+> 你的 Agent ID 是 `<新ID>`，从现在起担任本项目协调者。读 `.collab/COORDINATOR.md` 和 `.collab/AGENTS.md`，按「切换协调者」第 3、4 步执行，然后告诉我当前所有任务的状态和需要我拍板的事。

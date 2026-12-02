@@ -1,0 +1,85 @@
+{
+  "_说明": [
+    "collab.py launch 用的拉起配置示例。复制为 launchers.json，按本机实测修改 exe 和参数；没有 launchers.json 时 launch 会退回读本文件并提示。",
+    "exe 是候选列表，按顺序取第一个存在的：普通路径（可含 %VAR% 或 ~）、含 * 的通配（取版本号最大的）、appx:<包名>:<包内相对路径>（Windows Store 应用，WindowsApps 目录不能通配）、或 PATH 里的命令名。",
+    "args 里的占位符：{prompt} {model} {effort} {root} {task} {agent}。写成 {\"if\": [...], \"unless\": [...], \"args\": [...]} 的项只在条件满足时出现，所以没指定模型或强度时对应参数不会出现。",
+    "默认持久化：正式派活的会话会保存，能续接（客户端里能不能看到因平台而异，见「会话可见性」）。--ephemeral 只用于探测测试，对应 if: [\"ephemeral\"] 的项；平台没有这样的项时 launch 会忽略并提示。",
+    "auto: false 的平台不会被拉起，launch 会提示改用 prompt 生成开工指令后手动粘贴。",
+    "下面的参数来自各平台某一版本的 --help，装好后先跑 --help 和 --dry-run 核对。",
+    "--write：launch 加 --write 时 write 条件成立，可用 {\"if\": [\"write\"]} / {\"unless\": [\"write\"]} 切换只读与可写（目前 antigravity 用：默认 --mode plan，--write 切到 accept-edits）；配置里没有 write 条件的平台会忽略并提示。",
+    "default_model / default_effort（可选）：launch 没传 --model / --effort 时用这里的值；传了以传入为准；留空就不带参数，用平台自己的配置。"
+  ],
+  "_v3": "v3：占位符另有 {workdir}（实际工作目录，用 --worktree 时是 worktree）、{collab}（.collab 绝对路径）、{session}（续接的会话 ID）、{run_id}。条件另有 readonly（launch --readonly）和 session（retry 或 --session 给了会话 ID）。writes_by_default=false 表示不加 --write 就算只读，不拿工作区锁（antigravity 默认 plan）。session_regex 从输出里抓会话 ID 记进账本，retry 时自动续接；version_args 取 CLI 版本记账（默认 --version）。续接和只读参数里只有 agy -r 实测过，其余按 --help 写，先 --dry-run 核对。",
+  "platforms": {
+    "codex": {
+      "auto": true,
+      "exe": ["<codex 可执行文件路径，或 appx:OpenAI.Codex:app\\resources\\codex.exe>", "codex"],
+      "args": [
+        "exec", "--skip-git-repo-check", "-C", "{workdir}",
+        {"unless": ["readonly"], "args": ["--sandbox", "workspace-write"]},
+        {"if": ["readonly"], "args": ["--sandbox", "read-only"]},
+        "-o", "{collab}/results/{task}/{agent}/last.md",
+        {"if": ["ephemeral"], "args": ["--ephemeral"]},
+        {"if": ["model"], "args": ["-m", "{model}"]},
+        {"if": ["effort"], "args": ["-c", "model_reasoning_effort={effort}"]},
+        "{prompt}"
+      ],
+      "mkdirs": ["{collab}/results/{task}/{agent}"],
+      "session_regex": "session id:\\s*([0-9a-fA-F-]{36})",
+      "default_model": "",
+      "default_effort": "",
+      "timeout_seconds": 3600,
+      "note": "--sandbox read-only 挡不住 MCP 工具，只读任务要在指令里写明禁止写并事后核对；最终回复写到 results/<任务>/<ID>/last.md"
+    },
+    "opencode": {
+      "auto": true,
+      "exe": ["<opencode 可执行文件路径>", "opencode"],
+      "args": [
+        "run", "--title", "{task}-{agent}",
+        {"if": ["readonly"], "args": ["--agent", "plan"]},
+        {"if": ["session"], "args": ["--session", "{session}"]},
+        {"if": ["ephemeral"], "args": ["--archived"]},
+        {"if": ["model"], "unless": ["effort"], "args": ["-m", "{model}"]},
+        {"if": ["model", "effort"], "args": ["-m", "{model}#{effort}"]},
+        "{prompt}"
+      ],
+      "effort_requires_model": true,
+      "timeout_seconds": 3600,
+      "note": "模型写 provider/model，强度是 variant，拼成 provider/model#variant；默认 build agent 能改文件，只读任务改用 --agent plan，慎用 --auto；--ephemeral 映射为 --archived（会话仍保存，只是不进列表）"
+    },
+    "claude": {
+      "auto": true,
+      "exe": ["<claude 可执行文件路径>", "claude"],
+      "args": [
+        "-p", "{prompt}",
+        {"unless": ["readonly"], "args": ["--permission-mode", "acceptEdits"]},
+        {"if": ["readonly"], "args": ["--permission-mode", "plan"]},
+        {"if": ["session"], "args": ["--resume", "{session}"]},
+        {"if": ["ephemeral"], "args": ["--no-session-persistence"]},
+        {"if": ["model"], "args": ["--model", "{model}"]},
+        {"if": ["effort"], "args": ["--effort", "{effort}"]}
+      ],
+      "timeout_seconds": 3600,
+      "note": "-p 模式下需要授权的工具会被拒绝，按需调整 --permission-mode；--effort low|medium|high|xhigh|max"
+    },
+    "antigravity": {
+      "auto": true,
+      "exe": [
+        "<agy 可执行文件路径，Windows 默认 %LOCALAPPDATA%\\agy\\bin\\agy.exe>",
+        "%LOCALAPPDATA%\\agy\\bin\\agy.exe",
+        "agy"
+      ],
+      "args": [
+        "-p", "{prompt}",
+        {"unless": ["write"], "args": ["--mode", "plan"]},
+        {"if": ["write"], "args": ["--mode", "accept-edits"]},
+        {"if": ["session"], "args": ["-r", "{session}"]},
+        {"if": ["model"], "args": ["--model", "{model}"]},
+        {"if": ["effort"], "args": ["--effort", "{effort}"]}
+      ],
+      "writes_by_default": false,
+      "timeout_seconds": 3600,
+      "note": "Antigravity 官方 CLI agy（以 1.5.22 的 --help 和实测为准）。默认 --mode plan 只读（plan 模式不写工作区文件，只写计划等批准），要写进度文件或改代码的派活加 --write 切到 --mode accept-edits。--model 用 agy models 列出的 ID 或显示名，--effort low|medium|high|xhigh|max；都不给时用 agy 自己的设置。没有临时会话参数，--ephemeral 会被忽略，会话总会保存（agy conversations list 查看，-r <ID> 续接）。条款红线：agy 的凭证只给 agy 自己用，不交给其他工具、不在 opencode 等工具里当模型/provider 用、不共享账号；不读其凭证文件。"
+    }
+  }
+}

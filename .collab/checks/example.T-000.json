@@ -1,0 +1,10 @@
+{
+  "_说明": "示例合约。复制为 checks/<任务ID>.json 再改。cmd 用数组，不要写成一整条 shell 命令。",
+  "checks": [
+    {"id": "tests", "type": "command", "cmd": ["python", "-m", "pytest", "-q"], "timeout": 900},
+    {"id": "scope", "type": "diff_policy", "forbid": ["secrets", "tests"], "require": ["src"], "max_files": 30},
+    {"id": "report", "type": "file", "path": ".collab/results/T-000/codex/report.md", "matches": "结论"},
+    {"id": "service", "type": "http", "url": "http://127.0.0.1:8000/healthz", "expect_status": 200, "timeout": 60, "required": false}
+  ],
+  "protect": ["tests"]
+}
