@@ -30,7 +30,7 @@
 | 后台派活，结束自动来信 | `launch ... --background`，结束时 `inbox/coordinator/` 会收到「完成 / 失败 / 超时 / 没拉起来」通知 |
 | 定验收标准并检查 | 协调者写 `checks/<任务ID>.json`，派活加 `--verify` 或事后 `python .collab/scripts/collab.py verify T-001` |
 | 看跑过什么 | `python .collab/scripts/collab.py runs --since 24h` |
-| 超时后续跑 | `python .collab/scripts/collab.py retry <运行ID>`：有新进度发「继续」，没进度才整段重发 |
+| 超时后续跑 | `python .collab/scripts/collab.py retry <运行ID>`：有新进度发「继续」，没进度才整段重发；额度用完到重置前、已续跑过、同任务正在跑时拒绝 |
 | 并行改同一个仓库 | `launch ... --worktree`，每个会话一个独立分支和目录；只读任务加 `--readonly` 不占锁 |
 | 占用共享环境 | `python .collab/scripts/collab.py lock <资源> --agent <ID> --task <任务> --hours 2`，用完 `unlock` |
 | 给某个 Agent 留言 | 在 `inbox/<ID>/` 新建一个文件，模板见 `templates/MESSAGE.md` |
@@ -44,7 +44,7 @@
 1. **验收合约**：协调者在 `.collab/checks/<任务ID>.json` 写检查（命令、HTTP、文件内容、git 改动范围、受保护文件），写法见 `.collab/checks/README.md`。`verify` 执行后结果写到 `results/<任务ID>/verify/`，看板显示。合约只来自协调者，执行 Agent 改了合约或受保护的测试会被判 `refuted`。最终是否接受仍由用户拍板。
 2. **运行账本**：每次 launch / retry / verify 追加到 `.collab/runs/YYYY-MM-DD.jsonl`，平台输出存 `runs/logs/`。`runs` 子命令按任务、时间筛选。
 3. **后台运行和完成通知**：`--background` 让 launch 立即返回，由一个脱离终端的监督进程跑平台命令，结束时自动写 `inbox/coordinator/` 并记账。协调者派完就可以结束本轮，不用轮询。
-4. **超时先检查再续跑**：超时记为「未完成，待检查」，不算失败。`retry <运行ID>` 先看负责人进度文件：上次运行后有新进度就发「继续」，launchers 配了续接参数且取到会话 ID 时续接原会话；没有进度才整段重发。拉不起来会立刻记为「没拉起来」。
+4. **超时先检查再续跑**：超时记为「未完成，待检查」，不算失败。`retry <运行ID>` 先看负责人进度文件：上次运行后有新进度就发「继续」，launchers 配了续接参数且取到会话 ID 时续接原会话；没有进度才整段重发。拉不起来会立刻记为「没拉起来」。没正常结束时按日志尾部区分额度/限流、登录失效、网络错误：额度/限流用完立即停止、不重试，记账（含重置时间）并给协调者和用户各写一封信，重置前对同一平台 retry 会被拒绝；retry 还会查账本，同一次运行只续一次，不会两次续跑同时干同一件事。
 5. **工作区锁和 worktree**：可写的 launch 自动给工作目录拿锁，结束释放，同一目录同一时间只有一个可写会话；`--readonly` 不拿锁，`--wait-lock` 排队，`--worktree` 在独立 git worktree 里并行改。
 
 `runs/` 和 `dispatch/` 里有开工指令全文，项目要发给别人时不要带上这两个目录；`collab.py init` 装新项目时不会复制它们。

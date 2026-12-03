@@ -9,13 +9,14 @@
     "--write：launch 加 --write 时 write 条件成立，可用 {\"if\": [\"write\"]} / {\"unless\": [\"write\"]} 切换只读与可写（目前 antigravity 用：默认 --mode plan，--write 切到 accept-edits）；配置里没有 write 条件的平台会忽略并提示。",
     "default_model / default_effort（可选）：launch 没传 --model / --effort 时用这里的值；传了以传入为准；留空就不带参数，用平台自己的配置。"
   ],
-  "_v3": "v3：占位符另有 {workdir}（实际工作目录，用 --worktree 时是 worktree）、{collab}（.collab 绝对路径）、{session}（续接的会话 ID）、{run_id}。条件另有 readonly（launch --readonly）和 session（retry 或 --session 给了会话 ID）。writes_by_default=false 表示不加 --write 就算只读，不拿工作区锁（antigravity 默认 plan）。session_regex 从输出里抓会话 ID 记进账本，retry 时自动续接；version_args 取 CLI 版本记账（默认 --version）。续接和只读参数里只有 agy -r 实测过，其余按 --help 写，先 --dry-run 核对。",
+  "_v3": "v3：占位符另有 {workdir}（实际工作目录，用 --worktree 时是 worktree）、{collab}（.collab 绝对路径）、{session}（续接的会话 ID）、{run_id}。条件另有 readonly（launch --readonly）和 session（retry 或 --session 给了会话 ID）。writes_by_default=false 表示不加 --write 就算只读，不拿工作区锁（antigravity 默认 plan）。session_regex 从输出里抓会话 ID 记进账本，retry 时自动续接；version_args 取 CLI 版本记账（默认 --version）。续接和只读参数里只有 agy -r 实测过，其余按 --help 写，先 --dry-run 核对。条件 windows 在 Windows 上成立：codex 用它加 -c windows.sandbox=unelevated（非提权沙箱，不弹 UAC/管理员授权窗）。",
   "platforms": {
     "codex": {
       "auto": true,
       "exe": ["<codex 可执行文件路径，或 appx:OpenAI.Codex:app\\resources\\codex.exe>", "codex"],
       "args": [
         "exec", "--skip-git-repo-check", "-C", "{workdir}",
+        {"if": ["windows"], "args": ["-c", "windows.sandbox=unelevated"]},
         {"unless": ["readonly"], "args": ["--sandbox", "workspace-write"]},
         {"if": ["readonly"], "args": ["--sandbox", "read-only"]},
         "-o", "{collab}/results/{task}/{agent}/last.md",
@@ -29,7 +30,7 @@
       "default_model": "",
       "default_effort": "",
       "timeout_seconds": 3600,
-      "note": "--sandbox read-only 挡不住 MCP 工具，只读任务要在指令里写明禁止写并事后核对；最终回复写到 results/<任务>/<ID>/last.md"
+      "note": "Windows 上带 -c windows.sandbox=unelevated，用非提权沙箱，不触发 UAC/管理员授权弹窗（网络隔离比 elevated 弱）；--sandbox read-only 挡不住 MCP 工具，只读任务要在指令里写明禁止写并事后核对；最终回复写到 results/<任务>/<ID>/last.md"
     },
     "opencode": {
       "auto": true,

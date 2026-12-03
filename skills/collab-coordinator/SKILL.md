@@ -63,7 +63,7 @@ python <skill>/scripts/bootstrap.py <项目根目录> --coordinator-id <你的ID
   - 处理 `inbox/coordinator/`
   - 更新 TASKS.md 的状态和「最近更新」
   - 超过 4 小时没更新的进行中任务，标「疑似停滞」并去问负责人
-  - 看看板「运行」一节和 collab.py 自动写的运行结束通知：超时不算失败，先看负责人进度，再 `collab.py retry <运行ID>`；有验收合约的任务交付后跑 `collab.py verify <任务>`
+  - 看看板「运行」一节和 collab.py 自动写的运行结束通知：超时不算失败，先看负责人进度，再 `collab.py retry <运行ID>`；结果是「额度/限流用完」的不要 retry，把平台、任务和重置时间报给用户，到点再续或经用户同意换平台；有验收合约的任务交付后跑 `collab.py verify <任务>`
 - **拆任务**：写进 TASKS.md，编号 `T-001` 起。每条写明负责人、目标与交付物、范围与资源、对外渠道发送人。能用脚本判定完成的，同时写验收合约 `.collab/checks/<任务ID>.json`（见 `checks/README.md`）。
 - **派活**：
   - 用户点名就照办。
