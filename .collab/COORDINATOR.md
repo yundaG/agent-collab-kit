@@ -71,6 +71,8 @@ python .collab/scripts/collab.py launch T-003 codex --platform codex [--model X]
 - **运行账本**：每次 launch、retry、verify 都记进 `runs/`：模型、强度、CLI 版本、起止时间、退出码、结果、会话 ID（取得到时）。用 `collab.py runs --since 24h` 查看，平台输出在 `runs/logs/`。
 - **验收合约**：能用脚本判定的任务，派活前写 `checks/<任务ID>.json`（写法见 [checks/README.md](checks/README.md)）。加 `--verify` 会在会话正常结束后自动跑，也可以事后跑 `collab.py verify <任务ID>`。结果分 `verified`、`refuted`、`unverified` 三种，写在 `results/<任务ID>/verify/`。Agent 自报完成不算验收，最终由用户拍板，协调者把结论和用户决定记进 TASKS.md。
 - **超时不等于失败**：超时记为「未完成，待检查」。先看负责人的进度文件，再跑 `collab.py retry <运行ID>`。上次运行后有新进度就发一段「继续」指令（launchers 配了续接参数且取得到会话 ID 时续接原会话），没有进度才整段重发，`--full` 强制重发。拉不起来（路径、登录问题）会立刻记为「没拉起来」，不会留下一个空的「运行中」。
+- **额度用完先停、先报**：脚本按日志尾部区分额度/限流、登录失效、网络错误。额度/限流用完记为「额度/限流用完」，立即停止不重试，自动给 `inbox/coordinator/` 和 `inbox/user/` 写信（带重置时间，错误里有的话）。收到后告诉用户平台、任务和重置时间，不要反复 retry；到点再 retry（重置前对同一平台会被拒绝），急的话问用户要不要 `--platform` 换平台。网络错误照常 retry。
+- **不重复续跑**：retry 会查账本，同一次运行只续一次，同任务同 Agent 正在跑或已有更新的运行时拒绝。要接着续就对最新那次运行 retry；`--force` 只在确认没有重复时用。
 - **工作区锁**：可写的 launch 自动拿工作目录的锁，结束自动释放，同一目录同一时间只有一个可写会话。只读任务加 `--readonly`，不拿锁；锁被占时加 `--wait-lock <分钟>` 排队。要并行改同一个 git 仓库就加 `--worktree`，每个会话在独立分支和目录里干活，合并由协调者做。
 
 ### 手动粘贴

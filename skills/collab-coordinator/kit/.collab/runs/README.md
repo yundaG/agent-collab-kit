@@ -8,7 +8,16 @@
 | `logs/<运行ID>.log` | 平台的完整输出 |
 | `snapshots/<运行ID>.json` | launch 时受保护文件的哈希，verify 用 |
 | `plans/<运行ID>.json` | 后台运行的完整命令（含开工指令），给监督进程用 |
+| `claims/<运行ID>.retry` | 谁续跑了这次运行，防两个 retry 同时拉起 |
 
-结果有：正常结束、非零退出、超时（未完成，待检查）、没拉起来、被中断。查看：`python .collab/scripts/collab.py runs --since 24h`。
+结果有：正常结束、非零退出、超时（未完成，待检查）、没拉起来、被中断、额度/限流用完。
+
+没正常结束时，脚本看日志尾部给错误归类，写进 `error_class`（`quota` 额度/限流、`auth` 登录失效、`network` 网络、`timeout` 超时、`unknown` 未识别）和命中的那一行 `error_line`：
+
+- **额度/限流用完**（如 Codex 的 `You've hit your usage limit`、`429 Too Many Requests`、`insufficient_quota`）：结果记为 `quota`，错误里给了重置时间就记 `reset_at`。立即停止、不自动重试，同时给 `inbox/coordinator/` 和 `inbox/user/` 各写一封信，launch / retry 退出码为 75。重置前对同一平台 `retry` 会被拒绝，换平台用 `--platform`。
+- **网络错误、超时**：照旧，`retry` 有进度就发「继续」，没进度整段重发。
+- **登录失效**：`retry` 会被拒绝，先在本机重新登录，再加 `--force`。
+
+`retry` 续跑前查账本防重复：同一次运行只续一次（之后要续就对最新那次 retry），同一任务同一 Agent 正在跑或之后已有新运行时也拒绝；另在 `claims/<运行ID>.retry` 原子认领，两个 retry 同时开跑只有一个能拉起。确认情况后可加 `--force` 跳过这些检查。查看：`python .collab/scripts/collab.py runs --since 24h`。
 
 账本写失败只告警，不影响任务本身。日志和计划里有开工指令全文，项目要发给别人时不要带上本目录。

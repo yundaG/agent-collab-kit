@@ -8,7 +8,8 @@
          [--write | --readonly] [--background] [--verify] [--worktree] [--wait-lock 30] [--dry-run]
                                                           按 launchers.json 拉起非交互会话，记入运行账本
   python .collab/scripts/collab.py runs [--task T-001] [--since 24h] [--last 20]   看运行账本
-  python .collab/scripts/collab.py retry <运行ID> [--session <会话ID>]              超时/中断后续跑
+  python .collab/scripts/collab.py retry <运行ID> [--session <会话ID>] [--force]    超时/网络中断后续跑
+                                                          （额度用完到重置前、已续跑过、同任务正在跑时拒绝）
   python .collab/scripts/collab.py verify T-001 [--run <运行ID>]                    跑验收合约 checks/T-001.json
   python .collab/scripts/collab.py lock test-env --agent codex --task T-001 --hours 2 --note "跑基线"
   python .collab/scripts/collab.py unlock test-env --agent codex
@@ -231,7 +232,101 @@ def find_run(c, run_id):
 
 
 OUTCOME_TEXT = {"running": "运行中", "ok": "正常结束", "failed": "非零退出", "timeout": "超时（未完成，待检查）",
-                "launch_failed": "没拉起来", "interrupted": "被中断"}
+                "launch_failed": "没拉起来", "interrupted": "被中断", "quota": "额度/限流用完（已停止，不自动重试）"}
+QUOTA_EXIT = 75               # 额度/限流用完时 launch / retry 的退出码（EX_TEMPFAIL），方便调用方区分
+
+
+# ---------- 错误分类：没正常结束时看日志尾部，分出额度/限流、登录、网络 ----------
+# 只看尾部，避免把 Agent 正文里讨论「限流」的文字当成错误；结果连同命中的那一行写进账本，协调者可复核。
+
+ERROR_TAIL_LINES = 60
+ERROR_CLASSES = (  # 按顺序匹配，先中先得
+    ("quota", r"usage[_ ]limit|usage_not_included|insufficient_quota|quota[_ ]exceeded|exceeded (your|the) quota"
+              r"|credit_balance_exhausted|out of credits|spend cap|rate[_ -]?limit|too many requests"
+              r"|(status|http|code)[\s:=_\"]*429\b|at capacity|resource[_ ]exhausted|额度(已)?用(完|尽)|超出额度|限流"),
+    ("auth", r"(status|http|code)[\s:=_\"]*401\b|unauthori[sz]ed|not logged in|please (log|sign) ?in"
+             r"|log ?in (again|required|expired)|token (has )?expired|refresh[_ ]token|reauthenticate|invalid api key"
+             r"|authentication failed|登录失效|未登录"),
+    ("network", r"stream disconnected|error sending request|connection (reset|refused|closed|aborted)|timed out"
+                r"|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|dns error|network (is )?unreachable"
+                r"|(status|http|code)[\s:=_\"]*50[0234]\b|internal server error|bad gateway|service unavailable"
+                r"|gateway timeout|网络(错误|异常|不可达|连接失败)"),
+)
+ERROR_CLASS_TEXT = {"quota": "额度/限流用完", "auth": "登录失效", "network": "网络错误", "timeout": "超时",
+                    "unknown": "未识别的错误"}
+
+
+def _parse_duration(text):
+    """「2 days 3 hours 5 minutes」「1h30m」「45 seconds」→ 秒数；认不出返回 None。"""
+    units = {"d": 86400, "day": 86400, "h": 3600, "hr": 3600, "hour": 3600, "m": 60, "min": 60, "minute": 60,
+             "s": 1, "sec": 1, "second": 1}
+    total, hit = 0, False
+    for n, u in re.findall(r"(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b", text, re.I):
+        u = u.lower()
+        u = u if u in units else u.rstrip("s")
+        if u in units:
+            total += float(n) * units[u]
+            hit = True
+    return int(total) if hit else None
+
+
+def _parse_clock(text):
+    """「Dec 3rd, 2026 3:45 PM」「3:45 PM」「2026-12-03 15:45」→ 本地时间；只有钟点时取下一次到点。"""
+    s = re.sub(r"(\d)(st|nd|rd|th)\b", r"\1", text.strip().rstrip(".")).replace(" at ", " ")
+    s = re.sub(r"\s+", " ", s)
+    t = parse_time(s)
+    if t:
+        return t
+    for f in ("%b %d, %Y %I:%M %p", "%B %d, %Y %I:%M %p", "%b %d %Y %I:%M %p", "%B %d %Y %I:%M %p"):
+        try:
+            return dt.datetime.strptime(s, f).replace(tzinfo=now().tzinfo)
+        except ValueError:
+            pass
+    for f in ("%I:%M %p", "%I %p", "%H:%M"):
+        try:
+            hm = dt.datetime.strptime(s, f)
+        except ValueError:
+            continue
+        t = now().replace(hour=hm.hour, minute=hm.minute, second=0, microsecond=0)
+        return t if t > now() else t + dt.timedelta(days=1)
+    return None
+
+
+def parse_reset(text):
+    """从错误文字里找额度重置时间。返回 (ISO 时间或空串, 原文提示或空串)。"""
+    m = re.search(r"resets?_in_seconds\"?\s*[:=]\s*(\d+)", text, re.I) or \
+        re.search(r"retry[-_ ]after\"?\s*[:=]?\s*(\d+)\b", text, re.I)
+    if m:
+        return iso(now() + dt.timedelta(seconds=int(m.group(1)))), m.group(0)
+    m = re.search(r"resets?_at\"?\s*[:=]\s*(\d{9,11})\b", text, re.I)
+    if m:
+        return iso(dt.datetime.fromtimestamp(int(m.group(1))).astimezone()), m.group(0)
+    m = re.search(r"try again in ([^.\n]+)", text, re.I)
+    if m:
+        secs = _parse_duration(m.group(1))
+        return (iso(now() + dt.timedelta(seconds=secs)) if secs is not None else ""), m.group(0).strip()
+    m = re.search(r"(?:try again|resets?|available again) (?:at|on) ([^\n]+?)(?:\.\s|\.$|$|\s*\()", text, re.I | re.M)
+    if m:
+        t = _parse_clock(m.group(1))
+        return (iso(t) if t else ""), m.group(0).strip()
+    return "", ""
+
+
+def classify_error(outcome, log_text):
+    """没正常结束的运行按日志尾部归类。返回 {} 或 {error_class, error_line, reset_at, reset_hint}。"""
+    if outcome in ("ok", "launch_failed", "interrupted"):
+        return {}
+    lines = [l for l in (log_text or "").splitlines() if l.strip()][-ERROR_TAIL_LINES:]
+    for cls, pat in ERROR_CLASSES:
+        rx = re.compile(pat, re.I)
+        hits = [l for l in lines if rx.search(l)]
+        if hits:
+            out = {"error_class": cls, "error_line": hits[-1].strip()[:300]}
+            if cls == "quota":
+                at, hint = parse_reset("\n".join(lines))
+                out.update(reset_at=at, reset_hint=hint[:200])
+            return out
+    return {"error_class": "timeout" if outcome == "timeout" else "unknown", "error_line": ""}
 
 
 # ---------- 状态看板 ----------
@@ -296,6 +391,9 @@ def cmd_status(c, args):
         if r.get("outcome") == "timeout" and not any(
                 x.get("retry_of") == r["run_id"] for x in runs):
             warnings.append("运行 %s 超时：先看 progress/%s.md 再决定 `retry %s`" % (r["run_id"], r.get("agent", "?"), r["run_id"]))
+        if r.get("outcome") == "quota" and not any(x.get("retry_of") == r["run_id"] for x in runs):
+            warnings.append("运行 %s：%s 额度/限流用完，重置时间 %s；到点前不要续跑，急的话换平台" % (
+                r["run_id"], r.get("platform", "?"), reset_text(r)))
     if not running and not recent:
         print("（无）")
 
@@ -876,7 +974,8 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of=""):
     values = {"prompt": prompt, "model": model, "effort": effort, "root": root, "workdir": workdir,
               "collab": str(c), "task": args.task, "agent": args.agent, "run_id": run_id,
               "ephemeral": "1" if args.ephemeral else "", "write": "1" if args.write else "",
-              "readonly": "1" if readonly else "", "session": session}
+              "readonly": "1" if readonly else "", "session": session,
+              "windows": "1" if os.name == "nt" else ""}
     items = spec.get("args", [])
     if args.ephemeral and not uses_key(items, "ephemeral"):
         notes.append("提示：%s 没有临时会话参数，--ephemeral 已忽略，会话照常保存" % args.platform)
@@ -963,13 +1062,29 @@ def find_session(plan, log_text):
     return m.group(1) if m and m.groups() else ""
 
 
-def write_notice(c, plan, row):
-    """后台运行结束时给协调者投一封信。"""
+def reset_text(row):
+    at = from_iso(row.get("reset_at"))
+    if at:
+        return "%s（原文：%s）" % (fmt(at), row.get("reset_hint")) if row.get("reset_hint") else fmt(at)
+    return ("未能解析，原文：%s" % row["reset_hint"]) if row.get("reset_hint") else "错误信息里没有给出"
+
+
+def write_notice(c, plan, row, box="coordinator"):
+    """运行结束时投一封信（后台运行总会写给协调者；额度用完时协调者和用户各一封）。"""
     outcome = row.get("outcome", "?")
     label = {"ok": "完成", "failed": "失败", "timeout": "超时", "launch_failed": "没拉起来",
-             "interrupted": "中断"}.get(outcome, outcome)
+             "interrupted": "中断", "quota": "额度用完"}.get(outcome, outcome)
     name = "%s-collab-%s-%s-%s.md" % (now().strftime("%Y%m%d-%H%M%S"), plan["task"], plan["agent"], label)
+    eclass = row.get("error_class")
     nxt = {
+        "quota": "%s 的额度/限流用完，已停止，不会自动重试，也不要反复 retry（只会继续撞限额）。重置时间：%s。"
+                 "到点后再 `collab.py retry %s`（脚本会挡住重置前的续跑），急的话换平台 `retry %s --platform <其他平台>`。"
+                 % (plan["platform"], reset_text(row), plan["run_id"], plan["run_id"]),
+    }.get(outcome) or {
+        "auth": "看起来是 %s 登录失效，retry 没用。先在本机重新登录该平台，再 `collab.py retry %s`。" % (plan["platform"], plan["run_id"]),
+        "network": "看起来是网络错误，可以续跑：先看 progress/%s.md，有进度就 `collab.py retry %s`（发「继续」），没进度会整段重发。"
+                   % (plan["agent"], plan["run_id"]),
+    }.get(eclass) or {
         "ok": "看 progress/%s.md 的交付段落%s，再决定验收。" % (plan["agent"], "和验收结果" if row.get("verdict") else ""),
         "failed": "看日志尾部和 progress/%s.md，判断是任务本身失败还是平台问题。" % plan["agent"],
         "timeout": "超时不等于失败，会话可能还做了一半。先看 progress/%s.md：有进度就 `collab.py retry %s` 续跑（发「继续」），没进度才重发整段指令。" % (plan["agent"], plan["run_id"]),
@@ -982,11 +1097,17 @@ def write_notice(c, plan, row):
         "> 由 collab.py 在后台运行结束时自动写入，不是 Agent 或用户写的。",
         "",
         "- 发件人：collab.py",
-        "- 收件人：coordinator",
+        "- 收件人：%s" % box,
         "- 时间：%s" % fmt(now()),
         "- 任务：%s" % plan["task"],
         "- 运行ID：%s" % plan["run_id"],
+        "- 平台：%s" % plan["platform"],
         "- 结果：%s，退出码 %s，用时 %s 秒" % (OUTCOME_TEXT.get(outcome, outcome), "-" if row.get("exit_code") is None else row["exit_code"], row.get("duration_s", "-")),
+    ] + ([
+        "- 错误类型：%s%s" % (ERROR_CLASS_TEXT.get(eclass, eclass), "（命中：%s）" % row["error_line"] if row.get("error_line") else ""),
+    ] if eclass else []) + ([
+        "- 额度重置时间：%s" % reset_text(row),
+    ] if outcome == "quota" else []) + [
         "- 验收：%s" % (row.get("verdict") or "未跑"),
         "- 会话：%s" % (row.get("session") or "未取到（需要续接时用平台自己的会话列表查）"),
         "- 日志：%s" % row.get("log", ""),
@@ -1000,7 +1121,7 @@ def write_notice(c, plan, row):
         "",
     ])
     try:
-        d = c / "inbox" / "coordinator"
+        d = c / "inbox" / box
         d.mkdir(parents=True, exist_ok=True)
         (d / name).write_text(body, encoding="utf-8")
         return str(d / name)
@@ -1017,6 +1138,9 @@ def finish(c, plan, outcome, rc, started, log_path, lock_res, notify):
     sess = find_session(plan, log_text)
     if sess:
         row["session"] = sess
+    row.update(classify_error(outcome, log_text))
+    if row.get("error_class") == "quota":
+        row["outcome"] = "quota"
     if lock_res:
         ok, msg = release_lock(c, lock_res, plan["agent"])
         print(msg)
@@ -1025,12 +1149,26 @@ def finish(c, plan, outcome, rc, started, log_path, lock_res, notify):
         res = verify_task(c, plan["task"], run, quiet=not sys.stdout.isatty() and plan["background"])
         row["verdict"] = res["verdict"]
     ledger_append(c, row)
-    if notify:
+    if row.get("error_class"):
+        print("错误类型：%s%s" % (ERROR_CLASS_TEXT.get(row["error_class"], row["error_class"]),
+                               "（命中：%s）" % row["error_line"] if row.get("error_line") else ""))
+    quota = row["outcome"] == "quota"
+    if quota:
+        print("\n%s 额度/限流用完，已停止，不自动重试。重置时间：%s。" % (plan["platform"], reset_text(row)))
+    if notify or quota:
         row["_tail"] = log_text
-        p = write_notice(c, plan, row)
-        if p:
-            print("已通知协调者：%s" % p)
+        for box in ("coordinator", "user") if quota else ("coordinator",):
+            p = write_notice(c, plan, row, box)
+            if p:
+                print("已通知%s：%s" % ("协调者" if box == "coordinator" else "用户", p))
+        row.pop("_tail", None)
     return row
+
+
+def exit_code(row):
+    if row.get("outcome") == "quota":
+        return QUOTA_EXIT
+    return row.get("exit_code") if isinstance(row.get("exit_code"), int) else 1
 
 
 def run_streaming(argv, cwd, timeout, log_path, echo):
@@ -1161,7 +1299,7 @@ def cmd_launch(c, args):
         spawn_background(c, plan)
         return
     row = execute(c, plan, notify=args.notify)
-    sys.exit(row.get("exit_code") if isinstance(row.get("exit_code"), int) else 1)
+    sys.exit(exit_code(row))
 
 
 # ---------- runs / retry ----------
@@ -1185,7 +1323,9 @@ def cmd_runs(c, args):
             fmt(start) if start else "?", r.get("platform", ""), r.get("model") or "默认",
             "-" if r.get("exit_code") is None else r.get("exit_code"), r.get("duration_s", "-"), r.get("cli_version", ""),
             " | 验收 %s" % r["verdict"] if r.get("verdict") else "",
-            " | 续自 %s" % r["retry_of"] if r.get("retry_of") else ""))
+            " | 续自 %s" % r["retry_of"] if r.get("retry_of") else "")
+              + (" | %s" % ERROR_CLASS_TEXT.get(r["error_class"], r["error_class"]) if r.get("error_class") else "")
+              + (" | 重置 %s" % reset_text(r) if r.get("outcome") == "quota" else ""))
 
 
 CONTINUE_PROMPT = """你的 Agent ID 是 `{agent}`。工作目录是 `{workdir}`。
@@ -1195,12 +1335,70 @@ CONTINUE_PROMPT = """你的 Agent ID 是 `{agent}`。工作目录是 `{workdir}`
 先读 `.collab/AGENTS.md` 和你自己进度文件里 {task} 的最新段落，从断点继续，不要重做已完成的步骤，也不要改动别人已经做完的部分。原任务要求见 `{prompt_file}`。继续按规则更新进度、在文件末尾日志追加一行，交付或需要决定时给 `.collab/inbox/coordinator/` 留言。"""
 
 
+def alive(r):
+    """账本里「运行中」且没超过 超时+余量 的运行算活着；超过的多半是监督进程被杀，不再挡路。"""
+    if r.get("status") != "running":
+        return False
+    start = from_iso(r.get("start"))
+    limit = (r.get("timeout") or DEFAULT_TIMEOUT) + LOCK_MARGIN_MIN * 60
+    return not start or (now() - start).total_seconds() <= limit
+
+
+def retry_blockers(c, prev, platform):
+    """查账本，返回不该续跑的理由列表：额度未重置、登录失效、已续跑过、同任务同 Agent 正在跑或已有更新的运行。"""
+    why = []
+    if prev.get("outcome") == "quota" and platform == prev.get("platform"):
+        at = from_iso(prev.get("reset_at"))
+        if not at:
+            why.append("上次是 %s 额度/限流用完，错误里没给重置时间（%s）。确认额度已恢复后加 --force，或用 --platform 换平台"
+                       % (platform, prev.get("error_line") or "见日志"))
+        elif now() < at:
+            why.append("上次是 %s 额度/限流用完，%s 才重置，现在续跑只会再撞限额。到点再 retry，或用 --platform 换平台"
+                       % (platform, fmt(at)))
+    if prev.get("error_class") == "auth":
+        why.append("上次看起来是登录失效（%s），先在本机重新登录 %s，再加 --force 续跑" % (prev.get("error_line"), prev.get("platform")))
+    runs = ledger_runs(c)  # 按开始时间排序，同一秒内保持写入顺序
+    pidx = next((i for i, r in enumerate(runs) if r.get("run_id") == prev["run_id"]), -1)
+    for i, r in enumerate(runs):
+        if r.get("kind") != "launch" or r.get("run_id") == prev["run_id"]:
+            continue
+        if r.get("retry_of") == prev["run_id"]:
+            why.append("这次运行已经续跑过：%s（%s）。同一次运行只续一次；要接着续，对最新那次 retry"
+                       % (r["run_id"], OUTCOME_TEXT.get(r.get("outcome") or r.get("status"), r.get("status"))))
+        elif r.get("task") == prev.get("task") and r.get("agent") == prev.get("agent"):
+            if alive(r):
+                why.append("%s 的 %s 正在运行：%s，两边会同时干同一件事" % (prev.get("agent"), prev.get("task"), r["run_id"]))
+            elif i > pidx:
+                why.append("这次运行之后 %s 已经有新运行 %s（%s），这次已过时；要续跑对新的那次 retry"
+                           % (prev.get("task"), r["run_id"], OUTCOME_TEXT.get(r.get("outcome"), r.get("outcome"))))
+    return why
+
+
+def claim_retry(c, run_id, new_run_id, force):
+    """原子地认领「续跑 run_id」：两个 retry 同时开跑时只有一个能拿到。"""
+    p = runs_dir(c) / "claims" / (run_id + ".retry")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    body = json.dumps({"retry_of": run_id, "run_id": new_run_id, "time": iso(now())}, ensure_ascii=False)
+    try:
+        with open(p, "w" if force else "x", encoding="utf-8") as fh:
+            fh.write(body)
+        return True, ""
+    except FileExistsError:
+        return False, read(p)
+
+
 def cmd_retry(c, args):
     prev = find_run(c, args.run_id)
     if prev.get("kind") != "launch":
         sys.exit("%s 不是 launch 运行" % args.run_id)
     if prev.get("status") == "running":
         sys.exit("%s 还在运行（或监督进程已死但没写终态）；确认它已停止后再 retry" % args.run_id)
+    blockers = retry_blockers(c, prev, args.platform or prev["platform"])
+    if blockers:
+        text = "\n".join("- " + b for b in blockers)
+        if not args.force:
+            sys.exit("不续跑 %s：\n%s\n（确认要续跑就加 --force）" % (args.run_id, text))
+        print("按 --force 续跑，忽略：\n%s" % text)
     start = from_iso(prev.get("start"))
     agent, task = prev["agent"], prev["task"]
     latest = None
@@ -1232,11 +1430,14 @@ def cmd_retry(c, args):
     if args.dry_run:
         print("（--dry-run，未运行）")
         return
+    ok, held = claim_retry(c, args.run_id, plan["run_id"], args.force)
+    if not ok:
+        sys.exit("%s 刚被另一个 retry 认领（%s），不重复续跑；确认那次没在跑再加 --force" % (args.run_id, held.strip()))
     if args.background:
         spawn_background(c, plan)
         return
     row = execute(c, plan, notify=args.notify)
-    sys.exit(row.get("exit_code") if isinstance(row.get("exit_code"), int) else 1)
+    sys.exit(exit_code(row))
 
 
 # ---------- init ----------
@@ -1324,6 +1525,8 @@ def main():
     p.add_argument("run_id")
     p.add_argument("--platform", help="换平台续跑（默认同上次）")
     p.add_argument("--full", action="store_true", help="不管有没有进度都整段重发原指令")
+    p.add_argument("--force", action="store_true",
+                   help="跳过账本检查（额度未重置、登录失效、已续跑过、同任务正在跑），确认情况后才用")
     add_run_opts(p)
     p = sub.add_parser("verify", help="跑验收合约 checks/<任务>.json，结果 verified / refuted / unverified")
     p.add_argument("task")
