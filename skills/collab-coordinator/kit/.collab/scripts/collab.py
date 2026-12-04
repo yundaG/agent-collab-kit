@@ -1203,6 +1203,20 @@ def codex_event_lines(evt, st):
 EVENT_TRANSLATORS = {"codex-json": codex_event_lines}
 
 
+def turn_usage(c, plan, reported):
+    """codex exec resume 报的是整个会话的累计用量（实测 0.173），减去同会话上一次运行记下的累计值，得到这一轮的用量。"""
+    if not plan.get("session"):
+        return reported
+    prev = None
+    for r in ledger_runs(c):
+        if r.get("run_id") != plan["run_id"] and r.get("session") == plan["session"] \
+                and r.get("platform") == plan["platform"] and r.get("usage"):
+            prev = r.get("session_usage") or r["usage"]
+    if not prev or any((reported.get(k) or 0) < (prev.get(k) or 0) for k in ("input_tokens", "cached_input_tokens")):
+        return reported
+    return {k: (v or 0) - (prev.get(k) or 0) for k, v in reported.items()}
+
+
 def cache_hit(usage):
     inp = (usage or {}).get("input_tokens") or 0
     return "%.1f%%" % (100.0 * (usage.get("cached_input_tokens") or 0) / inp) if inp else ""
@@ -1269,6 +1283,10 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of=""):
         sys.exit("--readonly 和 --write 不能同时用")
     if readonly and not uses_key(items, "readonly") and spec.get("writes_by_default", True):
         notes.append("提示：%s 的配置没有只读参数，--readonly 只表示不拿工作区锁，平台本身仍可能写文件，指令里要写明禁止写" % args.platform)
+    if speed and session and spec.get("speed_fixed_per_session"):
+        notes.append("提示：%s 的速度档在新建会话时就定了，续接会话时 --speed %s 不生效（沿用原会话的速度档）" % (args.platform, speed))
+        speed = ""
+        values["speed"] = ""
     if speed and not uses_key(items, "speed"):
         notes.append("提示：%s 的配置没有速度档参数（if: [\"speed\"]），--speed %s 已忽略" % (args.platform, speed))
     if session and not uses_key(items, "session"):
@@ -1479,8 +1497,10 @@ def finish(c, plan, outcome, rc, started, log_path, lock_res, notify, state=None
     row = {"run_id": plan["run_id"], "status": "done", "outcome": outcome, "exit_code": rc,
            "end": iso(end), "duration_s": int((end - started).total_seconds()), "log": str(log_path or "")}
     if (state or {}).get("usage"):
-        row["usage"] = state["usage"]
-        row["cache_hit"] = cache_hit(state["usage"])
+        row["usage"] = turn_usage(c, plan, state["usage"])
+        row["cache_hit"] = cache_hit(row["usage"])
+        if row["usage"] != state["usage"]:
+            row["session_usage"] = state["usage"]
     if (state or {}).get("events_log"):
         row["events_log"] = state["events_log"]
     if outcome == "aborted":

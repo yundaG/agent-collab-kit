@@ -144,6 +144,7 @@ class ClassifyTest(unittest.TestCase):
         self.assertTrue(cfg["platforms"]["codex"]["prompt_stdin"])
         fast = collab.expand_args(items, dict(base, speed="fast"))
         self.assertEqual(fast[fast.index("service_tier=fast") - 1], "-c")
+        self.assertNotIn("service_tier=fast", collab.expand_args(items, dict(base, speed="fast", session="SID")))
         res = collab.expand_args(items, dict(base, session="SID", model="m", effort="high"))
         self.assertEqual(res[:2], ["exec", "resume"])
         self.assertNotIn("-C", res)          # resume 不接受 -C / --sandbox
@@ -400,6 +401,30 @@ class RunTest(unittest.TestCase):
         self.assertIn("thread.started", Path(run["events_log"]).read_text(encoding="utf-8"))
         rc, out = self.run_cli("runs")
         self.assertIn("缓存 75.0%", out)
+
+    def test_resumed_usage_is_per_turn(self):
+        self.run_cli("launch", "T-001", "fake", "--platform", "json", "--readonly")
+        first = collab.ledger_runs(self.c)[-1]
+        # 假平台每次都报同样的累计值 1000/750；第二次手动造一个更大的累计值来模拟 resume
+        collab.ledger_append(self.c, {"run_id": first["run_id"], "usage": {"input_tokens": 400, "cached_input_tokens": 300,
+                                                                         "output_tokens": 20, "reasoning_output_tokens": 0}})
+        rc, out = self.run_cli("launch", "T-001", "fake", "--platform", "json", "--readonly", "--session", "auto")
+        self.assertEqual(rc, 0, out)
+        run = collab.ledger_runs(self.c)[-1]
+        self.assertEqual(run["usage"]["input_tokens"], 600)
+        self.assertEqual(run["usage"]["cached_input_tokens"], 450)
+        self.assertEqual(run["session_usage"]["input_tokens"], 1000)
+        self.assertEqual(run["cache_hit"], "75.0%")
+
+    def test_speed_ignored_on_resume_when_fixed(self):
+        cfg = json.loads((self.c / "launchers.json").read_text(encoding="utf-8"))
+        cfg["platforms"]["ok"]["speed_fixed_per_session"] = True
+        (self.c / "launchers.json").write_text(json.dumps(cfg), encoding="utf-8")
+        rc, out = self.run_cli("launch", "T-001", "fake", "--platform", "ok", "--readonly", "--speed", "fast",
+                               "--session", "0199aaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("续接会话时 --speed fast 不生效", out)
+        self.assertNotIn("--speed-flag", out)
 
     def test_codex_json_quota(self):
         rc, out = self.run_cli("launch", "T-001", "fake", "--platform", "json_quota", "--readonly")

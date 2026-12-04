@@ -33,13 +33,14 @@
         {"if": ["ephemeral"], "unless": ["session"], "args": ["--ephemeral"]},
         {"if": ["model"], "args": ["-m", "{model}"]},
         {"if": ["effort"], "args": ["-c", "model_reasoning_effort={effort}"]},
-        {"if": ["speed"], "args": ["-c", "service_tier={speed}"]},
+        {"if": ["speed"], "unless": ["session"], "args": ["-c", "service_tier={speed}"]},
         "--json",
         {"if": ["session"], "args": ["{session}"]},
         "-"
       ],
       "prompt_stdin": true,
       "events": "codex-json",
+      "speed_fixed_per_session": true,
       "mkdirs": ["{collab}/results/{task}/{agent}"],
       "session_regex": "session id:\\s*([0-9a-fA-F-]{36})",
       "loop_regex": "(?m)^exec\\r?\\n(.+)$",
@@ -47,7 +48,7 @@
       "default_effort": "",
       "timeout_seconds": 14400,
       "idle_timeout_seconds": 1800,
-      "note": "指令经 stdin 传入（args 里的 \"-\"，避开 Windows 命令行长度上限）；--json 输出事件，collab.py 翻成人能读的日志，原始事件另存 .jsonl，并从中取会话 ID、错误原文和 token 用量（缓存命中率）；--speed fast 映射为 -c service_tier=fast。Windows 上带 -c windows.sandbox=unelevated，用非提权沙箱，不触发 UAC/管理员授权弹窗（网络隔离比 elevated 弱）；--sandbox read-only 挡不住 MCP 工具，只读任务要在指令里写明禁止写并事后核对；最终回复写到 results/<任务>/<ID>/last.md。续接用 codex exec resume <会话ID>：resume 不接受 -C 和 --sandbox，所以续接时沙箱改用 -c sandbox_mode=…，工作目录由 collab.py 设成进程的 cwd。总超时 4 小时只是兜底，主要靠 30 分钟无输出判卡死；跑很久不出声的命令（大测试、构建）时 launch 加大 --idle-timeout"
+      "note": "指令经 stdin 传入（args 里的 \"-\"，避开 Windows 命令行长度上限）；--json 输出事件，collab.py 翻成人能读的日志，原始事件另存 .jsonl，并从中取会话 ID、错误原文和 token 用量（缓存命中率）；--speed fast 映射为 -c service_tier=fast，只对新会话有效（0.173 实测：速度档建会话时就定了，resume 时加了也不生效）；resume 报的 token 用量是整个会话累计，collab.py 会减去上一轮得到本轮用量。Windows 上带 -c windows.sandbox=unelevated，用非提权沙箱，不触发 UAC/管理员授权弹窗（网络隔离比 elevated 弱）；--sandbox read-only 挡不住 MCP 工具，只读任务要在指令里写明禁止写并事后核对；最终回复写到 results/<任务>/<ID>/last.md。续接用 codex exec resume <会话ID>：resume 不接受 -C 和 --sandbox，所以续接时沙箱改用 -c sandbox_mode=…，工作目录由 collab.py 设成进程的 cwd。总超时 4 小时只是兜底，主要靠 30 分钟无输出判卡死；跑很久不出声的命令（大测试、构建）时 launch 加大 --idle-timeout"
     },
     "codex-b": {
       "extends": "codex",
