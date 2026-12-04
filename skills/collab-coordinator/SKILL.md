@@ -63,7 +63,8 @@ python <skill>/scripts/bootstrap.py <项目根目录> --coordinator-id <你的ID
   - 处理 `inbox/coordinator/`
   - 更新 TASKS.md 的状态和「最近更新」
   - 超过 4 小时没更新的进行中任务，标「疑似停滞」并去问负责人
-  - 看看板「运行」一节和 collab.py 自动写的运行结束通知：超时不算失败，先看负责人进度，再 `collab.py retry <运行ID>`；结果是「额度/限流用完」的不要 retry，把平台、任务和重置时间报给用户，到点再续或经用户同意换平台；有验收合约的任务交付后跑 `collab.py verify <任务>`
+  - 看看板「运行」一节和 collab.py 自动写的运行结束通知：超时不算失败，先看负责人进度，再 `collab.py retry <运行ID>`；结果是「额度/限流用完」的不要 retry，把平台、任务和重置时间报给用户，到点再续或经用户同意换平台（托管模式加了 `--failover` 的会自动换账号）；「空闲预警」「疑似循环」的看日志，跑偏就 `collab.py abort <运行ID> --reason ...`，中止过的不自动续跑；同一缺陷打回 3 轮不过就停下问用户；有验收合约的任务交付后跑 `collab.py verify <任务>`
+  - 上下文被压缩或隔了很久回来，先跑 `status` 再动手
 - **拆任务**：写进 TASKS.md，编号 `T-001` 起。每条写明负责人、目标与交付物、范围与资源、对外渠道发送人。能用脚本判定完成的，同时写验收合约 `.collab/checks/<任务ID>.json`（见 `checks/README.md`）。
 - **派活**：
   - 用户点名就照办。
@@ -73,7 +74,9 @@ python <skill>/scripts/bootstrap.py <项目根目录> --coordinator-id <你的ID
     - 每次运行自动记进 `.collab/runs/`，`collab.py runs --since 24h` 查看。
     - 长任务加 `--background`：立即返回，结束时自动写 `inbox/coordinator/`，派完就结束本轮，不要轮询。
     - `--verify` 在正常结束后自动跑验收合约；可写任务自动拿工作目录锁，只读任务加 `--readonly`，并行改同一个 git 仓库加 `--worktree`。
-    - 正式派活默认持久会话，`--ephemeral` 只用于探测。
+    - 正式派活默认持久会话，`--ephemeral` 只用于探测。同一任务的追问和打回用 `--session auto` 续接上一个会话。
+    - 用户要指定模型、强度、速度时照传 `--model`、`--effort`、`--speed`；没要求就用默认。
+    - 用户说了无人值守才加 `--failover`（额度用完自动换同组账号），并记进 DECISIONS.md。
   - 其他平台，或用户想自己掌控时，走手动粘贴：`python .collab/scripts/collab.py prompt <任务> <AgentID>` 生成 `dispatch/<任务>-<ID>.md`，请用户整段粘贴给客户端会话。
 - **记决定和事实**：
   - 用户拍板的写 DECISIONS.md。

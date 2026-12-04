@@ -8,8 +8,11 @@
          [--write | --readonly] [--background] [--verify] [--worktree] [--wait-lock 30] [--dry-run]
                                                           按 launchers.json 拉起非交互会话，记入运行账本
   python .collab/scripts/collab.py runs [--task T-001] [--since 24h] [--last 20]   看运行账本
+         [--session <会话ID>|auto] [--speed fast] [--idle-timeout 1800] [--failover]
   python .collab/scripts/collab.py retry <运行ID> [--session <会话ID>] [--force]    超时/网络中断后续跑
-                                                          （额度用完到重置前、已续跑过、同任务正在跑时拒绝）
+                                                          （额度用完到重置前、已续跑过、同任务正在跑、人工中止过时拒绝）
+  python .collab/scripts/collab.py abort <运行ID> [--reason 方向不对]   人工中止：杀进程树、释放锁、记账、通知，挡住自动续跑
+  python .collab/scripts/collab.py version [--check D:/ds]  打印版本和哈希，核对其他副本是否一致
   python .collab/scripts/collab.py verify T-001 [--run <运行ID>]                    跑验收合约 checks/T-001.json
   python .collab/scripts/collab.py lock test-env --agent codex --task T-001 --hours 2 --note "跑基线"
   python .collab/scripts/collab.py unlock test-env --agent codex
@@ -34,6 +37,9 @@ STALE_HOURS = 4
 ACTIVE_STATES = ("进行中", "阻塞")
 LOCK_MARGIN_MIN = 15          # 工作区锁的有效期 = 超时 + 这么多分钟
 DEFAULT_TIMEOUT = 3600
+KIT_VERSION = "3.1.0"         # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
+ABORT_EXIT = 130              # 人工中止时 launch / retry 的退出码
+QUOTA_BLOCK_HOURS = 5         # 额度用完但没给重置时间的账号，这么久内不自动选它
 OUT_TAIL = 2000               # 证据里保留的输出尾部字符数
 
 for _stream in (sys.stdout, sys.stderr):
@@ -232,7 +238,8 @@ def find_run(c, run_id):
 
 
 OUTCOME_TEXT = {"running": "运行中", "ok": "正常结束", "failed": "非零退出", "timeout": "超时（未完成，待检查）",
-                "launch_failed": "没拉起来", "interrupted": "被中断", "quota": "额度/限流用完（已停止，不自动重试）"}
+                "launch_failed": "没拉起来", "interrupted": "被中断", "quota": "额度/限流用完（已停止，不自动重试）",
+                "stalled": "疑似卡死（长时间无输出，已停止，待检查）", "aborted": "已人工中止（不自动续跑）"}
 QUOTA_EXIT = 75               # 额度/限流用完时 launch / retry 的退出码（EX_TEMPFAIL），方便调用方区分
 
 
@@ -253,7 +260,7 @@ ERROR_CLASSES = (  # 按顺序匹配，先中先得
                 r"|gateway timeout|网络(错误|异常|不可达|连接失败)"),
 )
 ERROR_CLASS_TEXT = {"quota": "额度/限流用完", "auth": "登录失效", "network": "网络错误", "timeout": "超时",
-                    "unknown": "未识别的错误"}
+                    "stalled": "长时间无输出", "unknown": "未识别的错误"}
 
 
 def _parse_duration(text):
@@ -314,7 +321,7 @@ def parse_reset(text):
 
 def classify_error(outcome, log_text):
     """没正常结束的运行按日志尾部归类。返回 {} 或 {error_class, error_line, reset_at, reset_hint}。"""
-    if outcome in ("ok", "launch_failed", "interrupted"):
+    if outcome in ("ok", "launch_failed", "interrupted", "aborted"):
         return {}
     lines = [l for l in (log_text or "").splitlines() if l.strip()][-ERROR_TAIL_LINES:]
     for cls, pat in ERROR_CLASSES:
@@ -326,7 +333,72 @@ def classify_error(outcome, log_text):
                 at, hint = parse_reset("\n".join(lines))
                 out.update(reset_at=at, reset_hint=hint[:200])
             return out
-    return {"error_class": "timeout" if outcome == "timeout" else "unknown", "error_line": ""}
+    return {"error_class": outcome if outcome in ("timeout", "stalled") else "unknown", "error_line": ""}
+
+
+# ---------- 空闲检测：按「多久没有新输出」判断卡死，而不是只看总时长 ----------
+# 日志文件的修改时间就是最后一次输出的时间，后台运行不用另写心跳。
+# 只对边跑边输出进度的平台（如 codex exec）配 idle_timeout_seconds；claude -p 这类跑完才一次性输出的平台不要配。
+
+IDLE_BUSY_S = 120             # 不到这么久没输出：在推进
+IDLE_THINK_S = 600            # 不到这么久：可能在长思考或跑不出声的长命令；再久就是空闲预警
+LOOP_REPEAT = 4               # 最近连续这么多条命令完全相同，算疑似循环
+
+
+def idle_seconds(r):
+    """运行距最后一次输出多少秒（看日志修改时间）；取不到返回 None。"""
+    p = r.get("log")
+    if not p:
+        return None
+    try:
+        return max(0.0, time.time() - os.path.getmtime(p))
+    except OSError:
+        return None
+
+
+def mins(sec):
+    return "%d 分钟" % (sec // 60) if sec >= 60 else "%d 秒" % sec
+
+
+def read_tail(path, n=200000):
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - n))
+            return fh.read().decode("utf-8", errors="replace")
+    except (OSError, TypeError):
+        return ""
+
+
+def loop_hint(log_text, pattern, n=LOOP_REPEAT):
+    """按平台的 loop_regex 从日志里取命令，最后 n 条完全相同时返回这条命令，否则空串。"""
+    if not pattern or not log_text:
+        return ""
+    try:
+        cmds = [m.group(1).strip() for m in re.finditer(pattern, log_text)]
+    except (re.error, IndexError):
+        return ""
+    last = cmds[-n:]
+    return last[0] if len(last) == n and last[0] and len(set(last)) == 1 else ""
+
+
+def idle_verdict(sec, idle_limit):
+    """把空闲秒数翻成一句话：(结论, 是否该提醒协调者)。"""
+    if sec < IDLE_BUSY_S:
+        return "在推进", False
+    if sec < IDLE_THINK_S:
+        return "可能在长思考或跑长命令", False
+    limit = "，满 %s 无输出会自动停止" % mins(idle_limit) if idle_limit else "，没配无输出上限，只会在总超时停止"
+    return "空闲预警%s" % limit, True
+
+
+def platform_spec(c, name):
+    """取 launchers 里某个平台的配置；读不到返回 {}，不退出（看板用）。"""
+    try:
+        cfg, _ = load_launchers(c)
+    except SystemExit:
+        return {}
+    return (cfg.get("platforms") or {}).get(name) or {}
 
 
 # ---------- 状态看板 ----------
@@ -381,6 +453,19 @@ def cmd_status(c, args):
         if start and (now() - start).total_seconds() > limit:
             flag = "  [疑似中断：超过超时仍无终态]"
             warnings.append("运行 %s 超过超时仍没有终态，后台监督进程可能被杀，去看日志 %s" % (r["run_id"], r.get("log", "")))
+        else:
+            idle = idle_seconds(r)
+            loop = loop_hint(read_tail(r.get("log")), platform_spec(c, r.get("platform", "")).get("loop_regex"))
+            if loop:
+                flag = "  [疑似循环：连续 %d 次同一命令 %s]" % (LOOP_REPEAT, loop[:80])
+                warnings.append("运行 %s 疑似循环：最近连续 %d 次执行同一命令 `%s`，看日志 %s 判断要不要停"
+                                % (r["run_id"], LOOP_REPEAT, loop[:120], r.get("log", "")))
+            elif idle is not None:
+                text, warn = idle_verdict(idle, r.get("idle_timeout") or 0)
+                flag = " | 最后输出 %s前（%s）" % (mins(idle), text)
+                if warn:
+                    warnings.append("运行 %s 已 %s 没有新输出：看日志 %s 和 progress/%s.md" % (
+                        r["run_id"], mins(idle), r.get("log", ""), r.get("agent", "?")))
         print("- 运行中 %s | %s | %s%s" % (r["run_id"], r.get("platform", ""), age_text(start), flag))
     recent = [r for r in runs if r.get("status") != "running" and r.get("kind") == "launch"][-5:]
     for r in recent:
@@ -388,14 +473,24 @@ def cmd_status(c, args):
             OUTCOME_TEXT.get(r.get("outcome"), r.get("outcome", "?")), r["run_id"], r.get("platform", r.get("kind", "")),
             "-" if r.get("exit_code") is None else r.get("exit_code"), age_text(from_iso(r.get("end") or r.get("ts"))),
             "" if not r.get("verdict") else " | 验收 %s" % r["verdict"]))
-        if r.get("outcome") == "timeout" and not any(
+        if r.get("outcome") in ("timeout", "stalled") and not any(
                 x.get("retry_of") == r["run_id"] for x in runs):
-            warnings.append("运行 %s 超时：先看 progress/%s.md 再决定 `retry %s`" % (r["run_id"], r.get("agent", "?"), r["run_id"]))
+            warnings.append("运行 %s %s：先看 progress/%s.md 再决定 `retry %s`" % (
+                r["run_id"], "超时" if r.get("outcome") == "timeout" else "长时间无输出被停",
+                r.get("agent", "?"), r["run_id"]))
         if r.get("outcome") == "quota" and not any(x.get("retry_of") == r["run_id"] for x in runs):
             warnings.append("运行 %s：%s 额度/限流用完，重置时间 %s；到点前不要续跑，急的话换平台" % (
                 r["run_id"], r.get("platform", "?"), reset_text(r)))
     if not running and not recent:
         print("（无）")
+    try:
+        cfg, _ = load_launchers(c)
+    except SystemExit:
+        cfg = {}
+    if cfg.get("accounts"):
+        print("\n## 账号额度")
+        for g, members in cfg["accounts"].items():
+            print("- %s：%s" % (g, "；".join("%s %s" % (m, quota_block(runs, m) or "可用") for m in members)))
 
     print("\n## 各 Agent 进度")
     latest_update = {}
@@ -496,7 +591,7 @@ def cmd_prompt(c, args):
 
 # ---------- launchers.json ----------
 
-PLACEHOLDER_RE = re.compile(r"\{(prompt|model|effort|root|task|agent|workdir|collab|session|run_id)\}")
+PLACEHOLDER_RE = re.compile(r"\{(prompt|model|effort|speed|root|task|agent|workdir|collab|session|run_id)\}")
 
 
 def load_launchers(c):
@@ -943,13 +1038,213 @@ def cmd_verify(c, args):
 
 # ---------- launch ----------
 
+# ---------- 平台、多账号 ----------
+# 一个账号就是一个平台：同一 CLI 的第二个账号写成 {"extends": "codex", "env": {"CODEX_HOME": "..."}}，
+# 只覆盖不同的字段（env 合并）。顶层 "accounts" 把同一 CLI 的几个账号编成一组：
+#   --platform <组名> 选组里第一个额度没用完的账号；--failover（托管模式）额度用完时自动换下一个账号续跑。
+
+def platform_cfg(cfg, name, _seen=()):
+    """取平台配置并展开 extends；没有这个平台返回 None。"""
+    spec = (cfg.get("platforms") or {}).get(name)
+    if not isinstance(spec, dict):
+        return None
+    base = spec.get("extends")
+    if not base:
+        return dict(spec)
+    if base in _seen or base == name:
+        sys.exit("launchers 里平台 %s 的 extends 绕成了环" % name)
+    parent = platform_cfg(cfg, base, _seen + (name,))
+    if parent is None:
+        sys.exit("launchers 里平台 %s extends 的 %s 不存在" % (name, base))
+    merged = dict(parent)
+    merged.update({k: v for k, v in spec.items() if k != "extends"})
+    merged["env"] = dict(parent.get("env") or {}, **(spec.get("env") or {}))
+    return merged
+
+
+def account_group(cfg, platform):
+    """返回 (组名, 成员列表)；平台不在任何组里时返回 ("", [platform])。"""
+    for g, members in (cfg.get("accounts") or {}).items():
+        if platform in members:
+            return g, list(members)
+    return "", [platform]
+
+
+def quota_block(runs, platform):
+    """这个账号（平台）最近一次运行是否额度用完、还没到重置时间。返回 None 或一句说明。"""
+    done = [r for r in runs if r.get("kind") == "launch" and r.get("platform") == platform and r.get("status") == "done"]
+    if not done or done[-1].get("outcome") != "quota":
+        return None
+    r = done[-1]
+    at = from_iso(r.get("reset_at"))
+    if at:
+        return "额度用完，%s 重置" % fmt(at) if now() < at else None
+    end = from_iso(r.get("end"))
+    if end and (now() - end).total_seconds() < QUOTA_BLOCK_HOURS * 3600:
+        return "额度用完，没给重置时间（%s 小时内不自动选）" % QUOTA_BLOCK_HOURS
+    return None
+
+
+def pick_account(c, cfg, members, exclude=()):
+    """按顺序选第一个额度没用完的账号；都不可用返回 ("", 说明列表)。"""
+    runs = ledger_runs(c)
+    why = []
+    for m in members:
+        if m in exclude:
+            continue
+        if platform_cfg(cfg, m) is None:
+            why.append("%s：launchers 里没有这个平台" % m)
+            continue
+        b = quota_block(runs, m)
+        if b:
+            why.append("%s：%s" % (m, b))
+            continue
+        return m, why
+    return "", why
+
+
+def next_account(c, plan):
+    """托管模式下额度用完时，组里下一个可用账号（从当前账号后面开始轮）；没有返回空串。"""
+    try:
+        cfg, _ = load_launchers(c)
+    except SystemExit:
+        return ""
+    g = plan.get("account_group") or account_group(cfg, plan["platform"])[0]
+    members = list((cfg.get("accounts") or {}).get(g) or [])
+    if plan["platform"] not in members:
+        return ""
+    i = members.index(plan["platform"])
+    order = members[i + 1:] + members[:i]
+    m, _ = pick_account(c, cfg, order, exclude=set(plan.get("failover_tried") or []) | {plan["platform"]})
+    return m
+
+
+def expand_env(env):
+    return {k: os.path.expanduser(os.path.expandvars(str(v))) for k, v in (env or {}).items()}
+
+
+def kill_tree(pid):
+    """杀掉进程及其子进程（平台 CLI 会再起 shell、测试等子进程）。"""
+    if not pid:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return
+    import signal
+    try:
+        os.killpg(int(pid), signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            pass
+
+
+def abort_marker(c, run_id):
+    return runs_dir(c) / "aborts" / (run_id + ".json")
+
+
+# ---------- codex exec --json：结构化事件翻成人能读的日志，同时取会话 ID、错误原文和 token 用量 ----------
+
+def codex_event_lines(evt, st):
+    """把一条 codex exec --json 事件翻成日志行（格式和 codex 的文字输出接近，session_regex / loop_regex 照样能用）。"""
+    t = evt.get("type")
+    if t == "thread.started":
+        return ["session id: %s" % evt.get("thread_id", "")]
+    if t == "turn.completed":
+        u = evt.get("usage") or {}
+        st["usage"] = {k: int(v) for k, v in u.items() if isinstance(v, (int, float))}
+        return ["tokens used: input=%s cached=%s output=%s reasoning=%s" % (
+            u.get("input_tokens", 0), u.get("cached_input_tokens", 0), u.get("output_tokens", 0),
+            u.get("reasoning_output_tokens", 0))]
+    if t == "turn.failed":
+        msg = (evt.get("error") or {}).get("message") or evt.get("message") or ""
+        st.setdefault("errors", []).append(msg)
+        return ["ERROR: %s" % msg]
+    if t == "error":
+        st.setdefault("errors", []).append(evt.get("message", ""))
+        return ["ERROR: %s" % evt.get("message", "")]
+    if t not in ("item.started", "item.completed"):
+        return []
+    it = evt.get("item") or {}
+    kind = it.get("type")
+    if t == "item.started":
+        if kind == "command_execution":
+            return ["exec", str(it.get("command", ""))]
+        if kind == "mcp_tool_call":
+            return ["mcp: %s/%s started" % (it.get("server", ""), it.get("tool", ""))]
+        if kind == "web_search":
+            return ["web search: %s" % it.get("query", "")]
+        if kind == "collab_tool_call":
+            return ["collab: %s" % it.get("tool", "")]
+        return []
+    if kind == "agent_message":
+        return ["codex", str(it.get("text", ""))]
+    if kind == "reasoning":
+        return [str(it.get("text", ""))] if it.get("text") else []
+    if kind == "command_execution":
+        status = it.get("status")
+        head = " succeeded:" if status == "completed" else " exited %s:" % it.get("exit_code") if status == "failed" \
+            else " %s:" % status
+        out = [l for l in str(it.get("aggregated_output") or "").splitlines() if l.strip()][-20:]
+        return [head] + out
+    if kind == "file_change":
+        return ["apply patch: %s" % ", ".join(str(ch.get("path", "")) for ch in it.get("changes") or [])]
+    if kind == "mcp_tool_call":
+        return ["mcp: %s/%s %s" % (it.get("server", ""), it.get("tool", ""), it.get("status", ""))]
+    if kind == "error":
+        return ["warning: %s" % it.get("message", "")]
+    return []
+
+
+EVENT_TRANSLATORS = {"codex-json": codex_event_lines}
+
+
+def turn_usage(c, plan, reported):
+    """codex exec resume 报的是整个会话的累计用量（实测 0.173），减去同会话上一次运行记下的累计值，得到这一轮的用量。"""
+    if not plan.get("session"):
+        return reported
+    prev = None
+    for r in ledger_runs(c):
+        if r.get("run_id") != plan["run_id"] and r.get("session") == plan["session"] \
+                and r.get("platform") == plan["platform"] and r.get("usage"):
+            prev = r.get("session_usage") or r["usage"]
+    if not prev or any((reported.get(k) or 0) < (prev.get(k) or 0) for k in ("input_tokens", "cached_input_tokens")):
+        return reported
+    return {k: (v or 0) - (prev.get(k) or 0) for k, v in reported.items()}
+
+
+def cache_hit(usage):
+    inp = (usage or {}).get("input_tokens") or 0
+    return "%.1f%%" % (100.0 * (usage.get("cached_input_tokens") or 0) / inp) if inp else ""
+
+
 def prepare(c, args, prompt_override=None, suffix="", retry_of=""):
     """拼好一次运行需要的全部信息；不运行、不拿锁。"""
     cfg, cfg_path = load_launchers(c)
     plats = cfg.get("platforms", {})
-    spec = plats.get(args.platform)
+    pre_notes = []
+    groups = cfg.get("accounts") or {}
+    group = getattr(args, "account_group", None) or ""
+    if args.platform not in plats and args.platform in groups:
+        group = args.platform
+        chosen, why = pick_account(c, cfg, groups[args.platform])
+        if not chosen:
+            msg = "账号组 %s 里没有可用账号：\n%s" % (args.platform, "\n".join("- " + w for w in why))
+            if not args.dry_run:
+                sys.exit(msg)
+            pre_notes.append("警告：" + msg)
+            chosen = groups[args.platform][0]
+        else:
+            pre_notes.append("账号组 %s：选 %s%s" % (args.platform, chosen, "（跳过：%s）" % "；".join(why) if why else ""))
+        args.platform = chosen
+    spec = platform_cfg(cfg, args.platform)
     if not spec:
-        sys.exit("%s 里没有平台 %s（有：%s）" % (cfg_path.name, args.platform, "、".join(plats)))
+        sys.exit("%s 里没有平台 %s（有：%s%s）" % (cfg_path.name, args.platform, "、".join(plats),
+                                             "；账号组：%s" % "、".join(groups) if groups else ""))
     root = str(Path(args.root).resolve()) if args.root else str(c.parent)
     run_id = new_run_id(args.task, args.agent)
     workdir, branch = root, ""
@@ -964,14 +1259,17 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of=""):
             prompt_file.write_text(prompt, encoding="utf-8")
     model = args.model or spec.get("default_model") or ""
     effort = args.effort or spec.get("default_effort") or ""
-    notes = []
+    speed = getattr(args, "speed", None) or spec.get("default_speed") or ""
+    notes = pre_notes
     if effort and spec.get("effort_requires_model") and not model:
         notes.append("警告：%s 的推理强度要和模型一起写，未指定 --model，已忽略 --effort %s" % (args.platform, effort))
         effort = ""
     readonly = bool(getattr(args, "readonly", False))
     writing = bool(args.write) or (spec.get("writes_by_default", True) and not readonly)
     session = getattr(args, "session", "") or ""
-    values = {"prompt": prompt, "model": model, "effort": effort, "root": root, "workdir": workdir,
+    if session == "auto":
+        session = auto_session(c, args.task, args.agent, args.platform, notes, args.dry_run)
+    values = {"prompt": prompt, "model": model, "effort": effort, "speed": speed, "root": root, "workdir": workdir,
               "collab": str(c), "task": args.task, "agent": args.agent, "run_id": run_id,
               "ephemeral": "1" if args.ephemeral else "", "write": "1" if args.write else "",
               "readonly": "1" if readonly else "", "session": session,
@@ -985,25 +1283,62 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of=""):
         sys.exit("--readonly 和 --write 不能同时用")
     if readonly and not uses_key(items, "readonly") and spec.get("writes_by_default", True):
         notes.append("提示：%s 的配置没有只读参数，--readonly 只表示不拿工作区锁，平台本身仍可能写文件，指令里要写明禁止写" % args.platform)
+    if speed and session and spec.get("speed_fixed_per_session"):
+        notes.append("提示：%s 的速度档在新建会话时就定了，续接会话时 --speed %s 不生效（沿用原会话的速度档）" % (args.platform, speed))
+        speed = ""
+        values["speed"] = ""
+    if speed and not uses_key(items, "speed"):
+        notes.append("提示：%s 的配置没有速度档参数（if: [\"speed\"]），--speed %s 已忽略" % (args.platform, speed))
     if session and not uses_key(items, "session"):
         notes.append("提示：%s 的配置没有续接参数（if: [\"session\"]），--session 已忽略，会新开会话" % args.platform)
     if workdir != root and not mentions(items, "workdir"):
         notes.append("警告：launchers.json 里 %s 的 args 没用 {workdir}，平台可能仍在主目录工作；工作目录（cwd）已设为 worktree" % args.platform)
     exe, found = resolve_exe(spec.get("exe", []))
     argv = [exe] + expand_args(items, values)
-    used = ["%s=%s（launchers.json 默认）" % (k, v) for k, v, a in (("模型", model, args.model), ("强度", effort, args.effort))
-            if v and not a]
+    used = ["%s=%s（launchers.json 默认）" % (k, v) for k, v, a in (
+        ("模型", model, args.model), ("强度", effort, args.effort), ("速度", speed, getattr(args, "speed", None))) if v and not a]
+    prompt_stdin = bool(spec.get("prompt_stdin"))
+    if prompt_stdin and mentions(items, "prompt"):
+        notes.append("警告：%s 配了 prompt_stdin 但 args 里还有 {prompt}，指令会传两遍；改成 \"-\"" % args.platform)
     timeout = args.timeout or spec.get("timeout_seconds") or DEFAULT_TIMEOUT
+    it = getattr(args, "idle_timeout", None)
+    idle_timeout = it if it is not None else (spec.get("idle_timeout_seconds") or 0)
     return {
         "run_id": run_id, "task": args.task, "agent": args.agent, "platform": args.platform,
-        "model": model, "effort": effort, "writing": writing, "write_flag": bool(args.write), "readonly": readonly, "root": root, "workdir": workdir,
+        "model": model, "effort": effort, "speed": speed, "writing": writing, "write_flag": bool(args.write), "readonly": readonly, "root": root, "workdir": workdir,
         "branch": branch, "argv": argv, "exe": exe, "found": found, "spec": spec, "cfg_path": str(cfg_path),
-        "prompt": prompt, "prompt_file": str(prompt_file), "timeout": timeout, "notes": notes, "used": used,
+        "prompt": prompt, "prompt_file": str(prompt_file), "timeout": timeout, "idle_timeout": idle_timeout,
+        "notes": notes, "used": used,
         "verify": bool(getattr(args, "verify", False)), "retry_of": retry_of, "session": session,
         "background": bool(getattr(args, "background", False)), "wait_lock": getattr(args, "wait_lock", 0) or 0,
         "mkdirs": expand_args(spec.get("mkdirs", []), values),
         "session_regex": spec.get("session_regex", ""),
+        "env": expand_env(spec.get("env")), "prompt_stdin": prompt_stdin, "events": spec.get("events", ""),
+        "failover": bool(getattr(args, "failover", False)), "failover_tried": list(getattr(args, "failover_tried", None) or []),
+        "account_group": group if args.platform in (groups.get(group) or []) else account_group(cfg, args.platform)[0],
     }
+
+
+def auto_session(c, task, agent, platform, notes, dry):
+    """--session auto：取账本里同任务、同 Agent、同平台最近一次取到会话 ID 的运行，接着用它的会话（省掉冷启动、复用缓存）。
+
+    只认同一平台：不同平台（包括同一 CLI 的不同账号，如不同 CODEX_HOME）的会话互相续接不了。
+    """
+    runs = [r for r in ledger_runs(c) if r.get("kind") == "launch" and r.get("task") == task
+            and r.get("agent") == agent and r.get("platform") == platform]
+    busy = [r for r in runs if alive(r)]
+    if busy:
+        msg = "%s 的 %s 在 %s 上正在运行（%s），同一会话不能同时跑两轮；等它结束再 --session auto" % (
+            agent, task, platform, busy[-1]["run_id"])
+        if not dry:
+            sys.exit(msg)
+        notes.append("警告：" + msg)
+    for r in reversed(runs):
+        if r.get("session"):
+            notes.append("--session auto：续接 %s 的会话 %s" % (r["run_id"], r["session"]))
+            return r["session"]
+    notes.append("--session auto：账本里没有 %s/%s 在 %s 上取到会话 ID 的运行，新开会话" % (task, agent, platform))
+    return ""
 
 
 def print_plan(plan, dry):
@@ -1017,7 +1352,17 @@ def print_plan(plan, dry):
     print("运行ID：%s" % plan["run_id"])
     print("工作目录：%s%s" % (plan["workdir"], "（worktree，分支 %s）" % plan["branch"] if plan["branch"] else ""))
     print("写入：%s" % ("是，会拿工作区锁" if plan["writing"] else "否（只读，不拿工作区锁）"))
+    print("超时：总时长 %s 秒%s" % (plan["timeout"], "；连续 %s 秒无输出判为卡死并停止" % plan["idle_timeout"]
+                                   if plan.get("idle_timeout") else "；不按无输出判卡死"))
+    if plan.get("session"):
+        print("续接会话：%s" % plan["session"])
     print("命令：%s" % show_cmd(plan["argv"], plan["prompt"]))
+    if plan.get("prompt_stdin"):
+        print("指令：经 stdin 传入（%d 字）" % len(plan["prompt"]))
+    for k, v in sorted((plan.get("env") or {}).items()):
+        print("环境变量：%s=%s" % (k, v))
+    if plan.get("failover"):
+        print("托管模式：额度用完会自动换同组的下一个账号续跑")
     if not plan["found"]:
         print("警告：没找到可执行文件，请检查 launchers.json 里 %s 的 exe" % plan["platform"])
     if plan["spec"].get("note"):
@@ -1026,9 +1371,10 @@ def print_plan(plan, dry):
 
 def start_row(c, plan, extra=None):
     row = {k: plan.get(k) for k in ("run_id", "task", "agent", "platform", "model", "effort", "writing", "write_flag", "readonly",
-                                 "root", "workdir", "branch", "prompt_file", "timeout", "retry_of", "session",
+                                 "root", "workdir", "branch", "prompt_file", "timeout", "idle_timeout", "retry_of", "session",
+                                 "speed", "failover", "events", "account_group",
                                  "background")}
-    row.update(kind="launch", status="running", start=iso(now()))
+    row.update(kind="launch", status="running", start=iso(now()), kit_version=KIT_VERSION)
     row.update(extra or {})
     ledger_append(c, row)
     return row
@@ -1073,10 +1419,16 @@ def write_notice(c, plan, row, box="coordinator"):
     """运行结束时投一封信（后台运行总会写给协调者；额度用完时协调者和用户各一封）。"""
     outcome = row.get("outcome", "?")
     label = {"ok": "完成", "failed": "失败", "timeout": "超时", "launch_failed": "没拉起来",
-             "interrupted": "中断", "quota": "额度用完"}.get(outcome, outcome)
+             "interrupted": "中断", "quota": "额度用完", "stalled": "疑似卡死", "aborted": "已中止"}.get(outcome, outcome)
     name = "%s-collab-%s-%s-%s.md" % (now().strftime("%Y%m%d-%H%M%S"), plan["task"], plan["agent"], label)
     eclass = row.get("error_class")
     nxt = {
+        "quota": "%s 的额度/限流用完，托管模式下已自动换到账号 %s 续跑（新开会话，发「继续」或整段重发），不用处理；"
+                 "%s 的重置时间：%s。" % (plan["platform"], row.get("failover_to"), plan["platform"], reset_text(row)),
+    }.get(outcome) if row.get("failover_to") else None
+    nxt = nxt or {
+        "aborted": "运行被人工中止（原因：%s）。人工中止优先：不要自动续跑，等用户或协调者决定下一步；确认要接着做再 "
+                   "`collab.py retry %s --force`。" % (row.get("abort_reason") or "未写", plan["run_id"]),
         "quota": "%s 的额度/限流用完，已停止，不会自动重试，也不要反复 retry（只会继续撞限额）。重置时间：%s。"
                  "到点后再 `collab.py retry %s`（脚本会挡住重置前的续跑），急的话换平台 `retry %s --platform <其他平台>`。"
                  % (plan["platform"], reset_text(row), plan["run_id"], plan["run_id"]),
@@ -1090,6 +1442,9 @@ def write_notice(c, plan, row, box="coordinator"):
         "timeout": "超时不等于失败，会话可能还做了一半。先看 progress/%s.md：有进度就 `collab.py retry %s` 续跑（发「继续」），没进度才重发整段指令。" % (plan["agent"], plan["run_id"]),
         "launch_failed": "平台没拉起来（路径、登录或参数问题），任务没开始，修好后重新 launch。",
         "interrupted": "监督进程被中断，先看日志和进度再决定。",
+        "stalled": "连续 %s 秒没有任何输出，已按疑似卡死停止。可能真卡住了，也可能在跑很久不出声的命令。先看日志末尾和 progress/%s.md："
+                   "有进度就 `collab.py retry %s` 续跑（发「继续」）；如果是长命令被误停，retry 时加 `--idle-timeout <更大的秒数>`。"
+                   % (plan.get("idle_timeout") or "?", plan["agent"], plan["run_id"]),
     }.get(outcome, "看日志。")
     body = "\n".join([
         "# %s %s %s" % (plan["task"], plan["agent"], label),
@@ -1106,9 +1461,15 @@ def write_notice(c, plan, row, box="coordinator"):
     ] + ([
         "- 错误类型：%s%s" % (ERROR_CLASS_TEXT.get(eclass, eclass), "（命中：%s）" % row["error_line"] if row.get("error_line") else ""),
     ] if eclass else []) + ([
+        "- 疑似循环：最后连续 %d 次执行同一命令 `%s`" % (LOOP_REPEAT, row["loop_cmd"][:200]),
+    ] if row.get("loop_cmd") else []) + ([
         "- 额度重置时间：%s" % reset_text(row),
     ] if outcome == "quota" else []) + [
         "- 验收：%s" % (row.get("verdict") or "未跑"),
+    ] + ([
+        "- token：输入 %s（缓存命中 %s）、输出 %s" % (row["usage"].get("input_tokens"), row.get("cache_hit") or "-",
+                                            row["usage"].get("output_tokens")),
+    ] if row.get("usage") else []) + [
         "- 会话：%s" % (row.get("session") or "未取到（需要续接时用平台自己的会话列表查）"),
         "- 日志：%s" % row.get("log", ""),
         "- 需要对方做什么：%s" % nxt,
@@ -1130,17 +1491,37 @@ def write_notice(c, plan, row, box="coordinator"):
         return ""
 
 
-def finish(c, plan, outcome, rc, started, log_path, lock_res, notify):
+def finish(c, plan, outcome, rc, started, log_path, lock_res, notify, state=None):
     end = now()
     log_text = read(log_path) if log_path else ""
     row = {"run_id": plan["run_id"], "status": "done", "outcome": outcome, "exit_code": rc,
            "end": iso(end), "duration_s": int((end - started).total_seconds()), "log": str(log_path or "")}
+    if (state or {}).get("usage"):
+        row["usage"] = turn_usage(c, plan, state["usage"])
+        row["cache_hit"] = cache_hit(row["usage"])
+        if row["usage"] != state["usage"]:
+            row["session_usage"] = state["usage"]
+    if (state or {}).get("events_log"):
+        row["events_log"] = state["events_log"]
+    if outcome == "aborted":
+        try:
+            row["abort_reason"] = json.loads(read(abort_marker(c, plan["run_id"]))).get("reason", "")
+        except ValueError:
+            row["abort_reason"] = ""
     sess = find_session(plan, log_text)
     if sess:
         row["session"] = sess
     row.update(classify_error(outcome, log_text))
+    if outcome != "ok":
+        loop = loop_hint(log_text[-200000:], plan.get("spec", {}).get("loop_regex"))
+        if loop:
+            row["loop_cmd"] = loop[:300]
     if row.get("error_class") == "quota":
         row["outcome"] = "quota"
+        if plan.get("failover"):
+            nxt = next_account(c, plan)
+            if nxt:
+                row["failover_to"] = nxt
     if lock_res:
         ok, msg = release_lock(c, lock_res, plan["agent"])
         print(msg)
@@ -1153,11 +1534,20 @@ def finish(c, plan, outcome, rc, started, log_path, lock_res, notify):
         print("错误类型：%s%s" % (ERROR_CLASS_TEXT.get(row["error_class"], row["error_class"]),
                                "（命中：%s）" % row["error_line"] if row.get("error_line") else ""))
     quota = row["outcome"] == "quota"
-    if quota:
-        print("\n%s 额度/限流用完，已停止，不自动重试。重置时间：%s。" % (plan["platform"], reset_text(row)))
-    if notify or quota:
+    if quota and row.get("failover_to"):
+        print("\n%s 额度/限流用完（重置时间：%s），托管模式：换到账号 %s 续跑。" % (plan["platform"], reset_text(row), row["failover_to"]))
+    elif quota:
+        print("\n%s 额度/限流用完，已停止，不自动重试。重置时间：%s。%s" % (
+            plan["platform"], reset_text(row), "同组没有其他可用账号。" if plan.get("failover") else ""))
+    if row["outcome"] == "aborted":
+        print("\n已人工中止%s。" % ("（原因：%s）" % row["abort_reason"] if row.get("abort_reason") else ""))
+    if row.get("usage"):
+        print("token：输入 %s（缓存命中 %s），输出 %s" % (row["usage"].get("input_tokens"), row.get("cache_hit") or "-",
+                                                 row["usage"].get("output_tokens")))
+    if notify or quota or row["outcome"] == "aborted":
         row["_tail"] = log_text
-        for box in ("coordinator", "user") if quota else ("coordinator",):
+        boxes = ("coordinator", "user") if quota and not row.get("failover_to") else ("coordinator",)
+        for box in boxes:
             p = write_notice(c, plan, row, box)
             if p:
                 print("已通知%s：%s" % ("协调者" if box == "coordinator" else "用户", p))
@@ -1168,47 +1558,108 @@ def finish(c, plan, outcome, rc, started, log_path, lock_res, notify):
 def exit_code(row):
     if row.get("outcome") == "quota":
         return QUOTA_EXIT
+    if row.get("outcome") == "aborted":
+        return ABORT_EXIT
     return row.get("exit_code") if isinstance(row.get("exit_code"), int) else 1
 
 
-def run_streaming(argv, cwd, timeout, log_path, echo):
-    """运行并把输出写进日志（echo 时同时打印）。返回 (结果, 退出码)。"""
+def run_streaming(argv, cwd, timeout, log_path, echo, idle_timeout=0, stdin_text=None, env=None, events="",
+                  abort_path=None, on_start=None, state=None):
+    """运行并把输出写进日志（echo 时同时打印）。返回 (结果, 退出码)。
+
+    idle_timeout > 0：连续这么多秒没有任何输出就停掉，结果 stalled（疑似卡死）。
+    stdin_text：指令经 stdin 传入（避开 Windows 命令行 32767 字符上限和引号问题）。
+    events：输出是 JSONL 事件时的翻译器名（如 codex-json），原始事件另存 <日志>.jsonl。
+    abort_path：这个文件出现就杀掉进程树，结果 aborted（collab.py abort 写它）。"""
+    state = state if state is not None else {}
+    translate = EVENT_TRANSLATORS.get(events)
+    raw = open(str(log_path)[:-4] + ".jsonl", "ab") if translate else None
+    if raw:
+        state["events_log"] = raw.name
     with open(log_path, "ab") as log:
         try:
-            proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT)
+            kw = {"start_new_session": True} if os.name != "nt" else {}
+            proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    env=dict(os.environ, **env) if env else None, **kw)
         except OSError as e:
             log.write(("启动失败：%s\n" % e).encode("utf-8"))
+            if raw:
+                raw.close()
             return "launch_failed", None
+        if on_start:
+            on_start(proc.pid)
         deadline = time.time() + timeout if timeout else None
+        last_out = [time.time()]
         import threading
+
+        def feed():
+            try:
+                proc.stdin.write(stdin_text.encode("utf-8"))
+                proc.stdin.close()
+            except OSError:
+                pass
+
+        def emit(data):
+            log.write(data)
+            log.flush()
+            if echo:
+                try:
+                    sys.stdout.write(data.decode("utf-8", errors="replace"))
+                    sys.stdout.flush()
+                except Exception:
+                    pass
 
         def pump():
             for chunk in iter(lambda: proc.stdout.readline(), b""):
-                log.write(chunk)
-                log.flush()
-                if echo:
+                last_out[0] = time.time()
+                if translate:
                     try:
-                        sys.stdout.write(chunk.decode("utf-8", errors="replace"))
-                        sys.stdout.flush()
-                    except Exception:
-                        pass
+                        evt = json.loads(chunk.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        evt = None
+                    if isinstance(evt, dict):
+                        raw.write(chunk)
+                        raw.flush()
+                        lines = translate(evt, state)
+                        if lines:
+                            emit(("\n".join(lines) + "\n").encode("utf-8"))
+                        continue
+                emit(chunk)
 
+        if stdin_text is not None:
+            threading.Thread(target=feed, daemon=True).start()
         t = threading.Thread(target=pump, daemon=True)
         t.start()
+
+        def stop(outcome, note=""):
+            kill_tree(proc.pid)
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.wait()
+            t.join(5)
+            if note:
+                log.write(("\n[collab.py] %s\n" % note).encode("utf-8"))
+            if raw:
+                raw.close()
+            return outcome, None
+
         try:
             while proc.poll() is None:
+                if abort_path and os.path.exists(abort_path):
+                    return stop("aborted", "收到人工中止，已停止")
                 if deadline and time.time() > deadline:
-                    proc.kill()
-                    proc.wait()
-                    t.join(5)
-                    return "timeout", None
+                    return stop("timeout")
+                if idle_timeout and time.time() - last_out[0] > idle_timeout:
+                    return stop("stalled", "连续 %d 秒没有输出，按疑似卡死停止" % idle_timeout)
                 time.sleep(0.5)
         except KeyboardInterrupt:
-            proc.kill()
-            proc.wait()
-            return "interrupted", None
+            return stop("interrupted")
         t.join(10)
+        if raw:
+            raw.close()
         return ("ok" if proc.returncode == 0 else "failed"), proc.returncode
 
 
@@ -1238,15 +1689,40 @@ def execute(c, plan, notify, echo=True):
     ver = cli_version(plan["exe"], plan["spec"])
     start_row(c, plan, {"log": str(log_path), "base_commit": base, "snapshot": snap or "", "cli_version": ver,
                         "lock": lock_res, "pid": os.getpid()})
-    print("开始运行（超时 %s 秒，日志 %s）……\n" % (plan["timeout"], log_path))
-    outcome, rc = run_streaming(plan["argv"], plan["workdir"], plan["timeout"], log_path, echo)
-    if outcome == "timeout":
+    idle = plan.get("idle_timeout") or 0
+    print("开始运行（超时 %s 秒%s，日志 %s）……\n" % (plan["timeout"], "，无输出 %s 秒判卡死" % idle if idle else "", log_path))
+    state = {}
+    outcome, rc = run_streaming(
+        plan["argv"], plan["workdir"], plan["timeout"], log_path, echo, idle,
+        stdin_text=plan["prompt"] if plan.get("prompt_stdin") else None, env=plan.get("env"), events=plan.get("events", ""),
+        abort_path=str(abort_marker(c, plan["run_id"])), state=state,
+        on_start=lambda pid: ledger_append(c, {"run_id": plan["run_id"], "child_pid": pid}))
+    if outcome == "stalled":
+        print("\n连续 %s 秒没有输出，按疑似卡死停止。先看日志末尾和进度文件；长命令被误停的话 retry 时加大 --idle-timeout。" % idle)
+    elif outcome == "timeout":
         print("\n超时 %s 秒，已停止。超时不等于失败：会话可能已部分执行，先看它的进度文件，再决定 retry。" % plan["timeout"])
     elif outcome == "launch_failed":
         print("\n没拉起来，见日志 %s" % log_path)
-    else:
+    elif outcome != "aborted":
         print("\n退出码 %s" % rc)
-    return finish(c, plan, outcome, rc, started, log_path, lock_res, notify)
+    return finish(c, plan, outcome, rc, started, log_path, lock_res, notify, state)
+
+
+def follow_failover(c, row, plan):
+    """托管模式：额度用完且组里还有可用账号时，自动在下一个账号上续跑（可能连环换）。返回最终那次的终态行。"""
+    while row and row.get("failover_to"):
+        tried = list(plan.get("failover_tried") or []) + [plan["platform"]]
+        ns = argparse.Namespace(run_id=row["run_id"], platform=row["failover_to"], full=False, force=False,
+                                model=None, effort=None, speed=None, readonly=False, timeout=None, idle_timeout=None,
+                                background=False, notify=True, verify=plan.get("verify", False), wait_lock=5,
+                                session=None, dry_run=False, failover=True, failover_tried=tried,
+                                account_group=plan.get("account_group"))
+        print("\n===== 托管模式：在 %s 上续跑 %s =====" % (row["failover_to"], row["run_id"]))
+        res = retry_run(c, ns)
+        if not res:
+            return row
+        row, plan = res
+    return row
 
 
 def spawn_background(c, plan):
@@ -1278,7 +1754,7 @@ def spawn_background(c, plan):
 def cmd_supervise(c, args):
     plan = json.loads(read(args.plan))
     plan["background"] = True
-    execute(c, plan, notify=True, echo=False)
+    follow_failover(c, execute(c, plan, notify=True, echo=False), plan)
 
 
 def cmd_launch(c, args):
@@ -1298,7 +1774,7 @@ def cmd_launch(c, args):
     if args.background:
         spawn_background(c, plan)
         return
-    row = execute(c, plan, notify=args.notify)
+    row = follow_failover(c, execute(c, plan, notify=args.notify), plan)
     sys.exit(exit_code(row))
 
 
@@ -1325,7 +1801,11 @@ def cmd_runs(c, args):
             " | 验收 %s" % r["verdict"] if r.get("verdict") else "",
             " | 续自 %s" % r["retry_of"] if r.get("retry_of") else "")
               + (" | %s" % ERROR_CLASS_TEXT.get(r["error_class"], r["error_class"]) if r.get("error_class") else "")
-              + (" | 重置 %s" % reset_text(r) if r.get("outcome") == "quota" else ""))
+              + (" | 重置 %s" % reset_text(r) if r.get("outcome") == "quota" else "")
+              + (" | 换到 %s" % r["failover_to"] if r.get("failover_to") else "")
+              + (" | 中止原因 %s" % r["abort_reason"] if r.get("abort_reason") else "")
+              + (" | token 输入 %s 缓存 %s 输出 %s" % (r["usage"].get("input_tokens"), r.get("cache_hit") or "-",
+                                                r["usage"].get("output_tokens")) if r.get("usage") else ""))
 
 
 CONTINUE_PROMPT = """你的 Agent ID 是 `{agent}`。工作目录是 `{workdir}`。
@@ -1347,6 +1827,8 @@ def alive(r):
 def retry_blockers(c, prev, platform):
     """查账本，返回不该续跑的理由列表：额度未重置、登录失效、已续跑过、同任务同 Agent 正在跑或已有更新的运行。"""
     why = []
+    if prev.get("outcome") == "aborted":
+        why.append("这次运行是人工中止的（%s）。人工中止优先，不自动续跑；确认要接着做再加 --force" % (prev.get("abort_reason") or "没写原因"))
     if prev.get("outcome") == "quota" and platform == prev.get("platform"):
         at = from_iso(prev.get("reset_at"))
         if not at:
@@ -1388,6 +1870,13 @@ def claim_retry(c, run_id, new_run_id, force):
 
 
 def cmd_retry(c, args):
+    res = retry_run(c, args)
+    if res:
+        sys.exit(exit_code(res[0]))
+
+
+def retry_run(c, args):
+    """续跑一次运行；前台跑完返回 (终态行, plan)，dry-run / 后台返回 None。"""
     prev = find_run(c, args.run_id)
     if prev.get("kind") != "launch":
         sys.exit("%s 不是 launch 运行" % args.run_id)
@@ -1401,6 +1890,9 @@ def cmd_retry(c, args):
         print("按 --force 续跑，忽略：\n%s" % text)
     start = from_iso(prev.get("start"))
     agent, task = prev["agent"], prev["task"]
+    same_platform = (args.platform or prev["platform"]) == prev.get("platform")
+    if not same_platform and prev.get("session") and not args.session:
+        print("换平台续跑：%s 的会话 %s 在 %s 上续接不了，新开会话" % (prev.get("platform"), prev["session"], args.platform))
     latest = None
     for tid, title, fl in progress_sections(read(c / "progress" / (agent + ".md"))):
         t = parse_time(fl.get("更新时间", ""))
@@ -1412,7 +1904,12 @@ def cmd_retry(c, args):
                             readonly=args.readonly or bool(prev.get("readonly")), timeout=args.timeout or prev.get("timeout"),
                             root=prev.get("root"), dry_run=args.dry_run, background=args.background,
                             verify=args.verify, worktree=False, wait_lock=args.wait_lock,
-                            session=args.session or prev.get("session") or "")
+                            idle_timeout=args.idle_timeout if args.idle_timeout is not None else prev.get("idle_timeout"),
+                            speed=args.speed or prev.get("speed") or None,
+                            failover=bool(args.failover or prev.get("failover")),
+                            failover_tried=list(getattr(args, "failover_tried", None) or []),
+                            account_group=getattr(args, "account_group", None) or prev.get("account_group"),
+                            session=args.session or (prev.get("session") if same_platform else "") or "")
     if latest and not args.full:
         print("对方在上次运行后有进度（%s），发「继续」而不是整段重发。" % fmt(latest))
         prompt = CONTINUE_PROMPT.format(agent=agent, workdir=prev.get("workdir") or prev.get("root"), task=task,
@@ -1429,15 +1926,85 @@ def cmd_retry(c, args):
     print_plan(plan, args.dry_run)
     if args.dry_run:
         print("（--dry-run，未运行）")
-        return
+        return None
     ok, held = claim_retry(c, args.run_id, plan["run_id"], args.force)
     if not ok:
         sys.exit("%s 刚被另一个 retry 认领（%s），不重复续跑；确认那次没在跑再加 --force" % (args.run_id, held.strip()))
     if args.background:
         spawn_background(c, plan)
-        return
+        return None
     row = execute(c, plan, notify=args.notify)
-    sys.exit(exit_code(row))
+    return follow_failover(c, row, plan), plan
+
+
+# ---------- abort ----------
+
+def cmd_abort(c, args):
+    """人工中止：写中止标记，正在跑的监督进程看到后杀掉平台进程树并照常收尾（释放锁、记账、通知）。
+    监督进程已经不在时，由这里直接杀进程树、释放锁、写终态。"""
+    r = find_run(c, args.run_id)
+    if r.get("status") != "running":
+        sys.exit("%s 不在运行（%s），不用中止" % (args.run_id, OUTCOME_TEXT.get(r.get("outcome"), r.get("outcome"))))
+    m = abort_marker(c, args.run_id)
+    m.parent.mkdir(parents=True, exist_ok=True)
+    write_json(m, {"reason": args.reason or "", "time": iso(now())})
+    print("已写中止标记，等监督进程停下……")
+    deadline = time.time() + args.wait
+    while time.time() < deadline:
+        cur = find_run(c, args.run_id)
+        if cur.get("status") != "running":
+            print("已中止 %s：%s。平台进程已停，锁已释放，已通知协调者。" % (args.run_id, OUTCOME_TEXT.get(cur.get("outcome"), cur.get("outcome"))))
+            return
+        time.sleep(0.5)
+    print("监督进程 %s 秒内没响应（可能已经不在），直接停平台进程 %s。" % (args.wait, r.get("child_pid") or "（没记到 PID）"))
+    kill_tree(r.get("child_pid"))
+    if r.get("lock"):
+        ok, msg = release_lock(c, r["lock"], r.get("agent", ""), force=True)
+        print(msg)
+    row = {"run_id": args.run_id, "status": "done", "outcome": "aborted", "exit_code": None, "end": iso(now()),
+           "abort_reason": args.reason or "", "error_line": ""}
+    ledger_append(c, row)
+    p = write_notice(c, dict(r), dict(r, **row), "coordinator")
+    print("已记为人工中止%s" % ("，已通知协调者：%s" % p if p else ""))
+
+
+# ---------- version ----------
+
+def file_sha(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        h.update(fh.read())
+    return h.hexdigest()
+
+
+def cmd_version(c, args):
+    me = Path(__file__).resolve()
+    mine = file_sha(me)
+    print("collab.py %s  sha256 %s  %s" % (KIT_VERSION, mine[:16], me))
+    bad = 0
+    for target in args.check or []:
+        t = Path(target).expanduser()
+        if t.is_file():
+            files = [t]
+        else:
+            files = []
+            for dirpath, dirnames, filenames in os.walk(t):
+                dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", "__pycache__", ".venv")]
+                if "collab.py" in filenames:
+                    files.append(Path(dirpath) / "collab.py")
+        if not files:
+            print("- %s：没找到 collab.py" % t)
+            continue
+        for f in files:
+            if f.resolve() == me:
+                continue
+            sha = file_sha(f)
+            m = re.search(r'^KIT_VERSION = "([^"]+)"', read(f), re.M)
+            same = sha == mine
+            bad += not same
+            print("- %s %s  %s  %s" % ("一致" if same else "不一致", (m.group(1) if m else "（无版本号，3.1.0 以前）"), sha[:16], f))
+    if bad:
+        sys.exit("%d 份副本和本文件不一致" % bad)
 
 
 # ---------- init ----------
@@ -1486,13 +2053,19 @@ def add_run_opts(p):
     p.add_argument("--effort", help="推理强度；不给就用 launchers.json 的 default_effort，再没有就不带强度参数")
     p.add_argument("--readonly", action="store_true",
                    help="只读任务：不拿工作区锁；平台配置里有 if: [\"readonly\"] 的项时切到只读参数")
-    p.add_argument("--timeout", type=float, help="超时秒数（默认用配置里的 timeout_seconds，再没有是 3600）")
+    p.add_argument("--timeout", type=float, help="总超时秒数（默认用配置里的 timeout_seconds，再没有是 3600）")
+    p.add_argument("--idle-timeout", type=float,
+                   help="连续这么多秒没有输出就判为卡死并停止（默认用配置里的 idle_timeout_seconds；0 表示不按无输出判断）")
     p.add_argument("--background", action="store_true",
                    help="后台运行：立即返回，结束时自动写 inbox/coordinator/ 并记账")
     p.add_argument("--notify", action="store_true", help="前台运行结束时也写 inbox/coordinator/ 通知（后台总会写）")
     p.add_argument("--verify", action="store_true", help="正常结束后自动跑 checks/<任务>.json 验收合约")
     p.add_argument("--wait-lock", type=float, default=0, help="工作区锁被占时最多等几分钟（默认不等，直接报出谁占着）")
-    p.add_argument("--session", help="续接的会话 ID（平台配置里有 if: [\"session\"] 的项时生效）")
+    p.add_argument("--session", help="续接的会话 ID（平台配置里有 if: [\"session\"] 的项时生效）；"
+                                     "写 auto 表示续接账本里同任务、同 Agent、同平台最近一次运行的会话")
+    p.add_argument("--speed", help="速度档（平台配置里有 if: [\"speed\"] 的项时生效，如 codex 的 fast）；不给就用 default_speed")
+    p.add_argument("--failover", action="store_true",
+                   help="托管模式：额度用完时自动换 launchers 里同一账号组（accounts）的下一个可用账号续跑；默认额度用完就停下报告")
     p.add_argument("--dry-run", action="store_true", help="只打印命令，不运行")
 
 
@@ -1508,7 +2081,8 @@ def main():
     p = sub.add_parser("launch", help="按 launchers.json 拉起非交互会话并记账（不能自动拉起的平台提示改用 prompt）")
     p.add_argument("task")
     p.add_argument("agent")
-    p.add_argument("--platform", required=True, help="launchers.json 里的平台名，如 codex、opencode、claude、antigravity")
+    p.add_argument("--platform", required=True,
+                   help="launchers.json 里的平台名，如 codex、opencode、claude、antigravity；也可以写账号组名（accounts），选组里第一个可用账号")
     p.add_argument("--ephemeral", action="store_true",
                    help="临时会话（只用于探测测试）。默认持久化，会话能在客户端里看到和续接")
     p.add_argument("--write", action="store_true",
@@ -1543,6 +2117,12 @@ def main():
     p.add_argument("resource")
     p.add_argument("--agent", required=True)
     p.add_argument("--force", action="store_true")
+    p = sub.add_parser("abort", help="人工中止一次运行：杀进程树、释放锁、记账、通知协调者，之后不自动续跑")
+    p.add_argument("run_id")
+    p.add_argument("--reason", default="", help="为什么中止（写进账本和通知）")
+    p.add_argument("--wait", type=float, default=15, help="等监督进程自己停下的秒数（默认 15），超时就直接杀进程")
+    p = sub.add_parser("version", help="打印版本和哈希；--check 核对其他副本（文件或目录，目录会递归找 collab.py）")
+    p.add_argument("--check", nargs="*", help="要核对的 collab.py 文件或目录")
     p = sub.add_parser("init", help="把干净的 .collab 装到别的项目")
     p.add_argument("target")
     p = sub.add_parser("_supervise", help=argparse.SUPPRESS)
@@ -1550,7 +2130,8 @@ def main():
     args = ap.parse_args()
     c = find_collab(args.collab)
     {"status": cmd_status, "prompt": cmd_prompt, "launch": cmd_launch, "runs": cmd_runs, "retry": cmd_retry,
-     "verify": cmd_verify, "lock": cmd_lock, "unlock": cmd_unlock, "init": cmd_init,
+     "verify": cmd_verify, "lock": cmd_lock, "unlock": cmd_unlock, "init": cmd_init, "abort": cmd_abort,
+     "version": cmd_version,
      "_supervise": cmd_supervise}[args.cmd](c, args)
 
 
