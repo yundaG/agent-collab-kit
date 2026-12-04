@@ -47,6 +47,19 @@
 4. **超时先检查再续跑**：超时记为「未完成，待检查」，不算失败。`retry <运行ID>` 先看负责人进度文件：上次运行后有新进度就发「继续」，launchers 配了续接参数且取到会话 ID 时续接原会话；没有进度才整段重发。拉不起来会立刻记为「没拉起来」。没正常结束时按日志尾部区分额度/限流、登录失效、网络错误：额度/限流用完立即停止、不重试，记账（含重置时间）并给协调者和用户各写一封信，重置前对同一平台 retry 会被拒绝；retry 还会查账本，同一次运行只续一次，不会两次续跑同时干同一件事。
 5. **工作区锁和 worktree**：可写的 launch 自动给工作目录拿锁，结束释放，同一目录同一时间只有一个可写会话；`--readonly` 不拿锁，`--wait-lock` 排队，`--worktree` 在独立 git worktree 里并行改。
 
+### v3.1：借鉴 codex-commander
+
+参考 [codex-commander](https://github.com/Gen-X-Data/codex-commander) 补了这些（详见 `.collab/COORDINATOR.md`「后台运行、验收、续跑、并行写」和「交互模式和托管模式」）：
+
+1. **Codex 续接会话**：launchers 的 codex 配了 `codex exec resume`，retry 和 `launch --session auto` 续接同任务同 Agent 同平台的上一个会话，不再每次冷启动。
+2. **按无输出判卡死**：`idle_timeout_seconds` / `--idle-timeout`，连续没输出就停（结果「疑似卡死」，可 retry），总超时只做兜底；看板显示运行中任务的空闲时长和疑似循环。
+3. **人工中止**：`collab.py abort <运行ID> --reason ...` 杀进程树、释放锁、记账、通知，之后不自动续跑。
+4. **Codex `--json` 事件**：翻成人能读的日志，原始事件存 `.jsonl`；从事件里取会话 ID、错误原文（额度识别更准）和 token 用量、缓存命中率。
+5. **指令走 stdin**：`prompt_stdin`，避开 Windows 命令行长度上限和引号问题。
+6. **版本核对**：`collab.py version --check <文件或目录>` 比对各份 collab.py 的版本和哈希。
+7. **多账号和托管模式**：`extends` + `env`（Codex 用 `CODEX_HOME`）把一个 CLI 的多个账号写成多个平台，顶层 `accounts` 编组；`--platform <组名>` 选可用账号，托管模式加 `--failover` 额度用完自动换账号续跑。默认仍是额度用完就停下报告。
+8. **速度档**：`--speed` / `{speed}` 占位符（Codex `fast` → `-c service_tier=fast`）。
+
 `runs/` 和 `dispatch/` 里有开工指令全文，项目要发给别人时不要带上这两个目录；`collab.py init` 装新项目时不会复制它们。
 
 ## 平台启动方式参考
