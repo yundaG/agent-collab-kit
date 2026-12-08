@@ -11,6 +11,7 @@
   ],
   "_v3": "v3：占位符另有 {workdir}（实际工作目录，用 --worktree 时是 worktree）、{collab}（.collab 绝对路径）、{session}（续接的会话 ID）、{run_id}。条件另有 readonly（launch --readonly）和 session（retry 或 --session 给了会话 ID）。writes_by_default=false 表示不加 --write 就算只读，不拿工作区锁（antigravity 默认 plan）。session_regex 从输出里抓会话 ID 记进账本，retry 时自动续接；version_args 取 CLI 版本记账（默认 --version）。续接和只读参数里只有 agy -r 实测过，其余按 --help 写，先 --dry-run 核对。条件 windows 在 Windows 上成立：codex 用它加 -c windows.sandbox=unelevated（非提权沙箱，不弹 UAC/管理员授权窗）。",
   "_v4": "v4：codex 改为 --json 输出 + 指令走 stdin（prompt_stdin: true 时 collab.py 把指令写进 stdin，args 里用 \"-\" 代替 {prompt}；events: codex-json 表示按 codex 的 JSONL 事件翻译日志）。新占位符 {speed}（launch --speed / default_speed）。新字段 extends、env（见 _多账号）。codex 配了续接（if: [\"session\"] 时变成 codex exec resume … <会话ID> <指令>，按 codex-cli 源码和 codex-commander 的 0.172 实测写，本机先 --dry-run 和 codex exec resume --help 核对），launch --session auto 续接同任务同 Agent 同平台最近一次的会话。idle_timeout_seconds：连续这么多秒没输出就判为卡死并停止，结果记 stalled，可 retry；只给边跑边输出进度的平台配（codex exec 会），claude -p / agy -p 这类跑完才输出的别配。loop_regex：从日志里取命令的正则（第 1 组是命令），最近连续 4 条相同时看板标疑似循环。",
+  "_v3.1.2": "3.1.2：平台可配 kill_note（字符串）。collab.py 因 abort、超时、疑似卡死杀掉平台 CLI 进程后，把它打印出来并写进给协调者的结束通知。用于杀掉 CLI 不等于停掉任务的平台（opencode：CLI 只是桌面端后台服务的客户端）。",
   "_多账号": "一个账号就是一个平台：同一 CLI 的其他账号写成 {\"extends\": \"codex\", \"env\": {...}}，只写不同的字段。顶层 accounts 把同一 CLI 的账号编组：launch --platform <组名> 选组里第一个额度没用完的账号；托管模式（用户说了无人值守）加 --failover，额度用完自动换下一个账号续跑，默认仍是额度用完就停下报告。Codex 用 CODEX_HOME 隔离账号（见 codex-b）。Antigravity CLI（agy）目前做不到：它的登录凭证只存在系统凭据管理器里的一个条目（Windows 是 gemini:antigravity），没有能改凭证位置的环境变量或参数（上游 issue 还开着），所以同一台机器上 agy 同时只能用一个账号；等 agy 支持后照 codex-b 的写法加 antigravity-b 并放进 accounts 即可。不要为此改 HOME/USERPROFILE 去骗 agy，也不要把 agy 凭证拷给别的工具。",
   "accounts": {
     "codex": ["codex", "codex-b"]
@@ -69,7 +70,8 @@
       ],
       "effort_requires_model": true,
       "timeout_seconds": 3600,
-      "note": "模型写 provider/model，强度是 variant，拼成 provider/model#variant；默认 build agent 能改文件，只读任务改用 --agent plan，慎用 --auto；--ephemeral 映射为 --archived（会话仍保存，只是不进列表）"
+      "note": "模型写 provider/model，强度是 variant，拼成 provider/model#variant（如 openrouter/<厂商>/<模型>#max，会记进 opencode.db 的 variant）；opencode models 只能全量列出再自己过滤，不接受 provider 位置参数，也没有 --verbose。桌面版自带的 opencode-cli 是桌面端后台服务的客户端，直接连后台，不需要 --standalone，但运行环境要能写 opencode 自己的 log 目录（Windows 是 %USERPROFILE%\\.local\\share\\opencode\\log，沙箱里会 EPERM）。默认 build agent 能改文件，只读任务用 launch --readonly（映射为 --agent plan），慎用 --auto；--ephemeral 映射为 --archived（会话仍保存，只是不进列表）。（以 v2.4.6 在 Windows 上实测为准）",
+      "kill_note": "opencode 的 CLI 只是桌面端后台服务的客户端，杀掉 CLI 进程不会停掉后台正在跑的会话：日志会截断，后台可能照样跑完。要真停，在 opencode 桌面端手动停掉该会话（标题 <任务>-<AgentID>）；要结果，在桌面端打开该会话，或从 opencode.db（Windows 在 %USERPROFILE%\\.local\\share\\opencode\\）的 session_v2 / session_part 表捞回。"
     },
     "claude": {
       "auto": true,
