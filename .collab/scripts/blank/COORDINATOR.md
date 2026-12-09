@@ -34,7 +34,7 @@
 - 用户没点名时由协调者决定，并在 TASKS.md 的「备注」里写一句理由。可撤销的任务直接派；要占用共享环境、对外发消息或做不可撤销操作的，先请用户点头。
 - 默认优先平台：<在这里填，例如 Claude、Codex>。用户没点名时先在这些平台里选，其余作为次选。
 - 协调者按这几条选人，前面的优先：
-  1. 权限和资源：PROJECT.md 名册「能用的资源」里，谁有这项任务必需的权限（例如 SSH、即时通讯群、推分支）。
+  1. 权限和资源：PROJECT.md 名册「能用的资源」里，谁有这项任务必需的权限（例如 SSH、飞书、推分支）。
   2. 上下文：谁做过同一任务或依赖任务，接着做最省交接。
   3. 任务类型：改代码并跑回归适合 Codex；需要本机环境、命令行工具或对外沟通的适合本机 Claude；文档、调研、方案适合云端 Claude；量大、只读的检查适合便宜快速的模型（如 opencode）；需要在 IDE 里可视化交互的适合 Antigravity 这类手动会话。
   4. 冲突：要用的资源被锁、或负责人已有进行中的任务时，换人或排队。
@@ -65,7 +65,7 @@ python .collab/scripts/collab.py launch T-003 codex --platform codex [--model X]
 | 平台 | 非交互命令 | 模型参数 | 强度参数 | 注意事项（以各自版本 --help 和实测为准） |
 | --- | --- | --- | --- | --- |
 | Codex CLI | `codex exec` | `-m <模型>` | `-c model_reasoning_effort=<low…>` | `--sandbox read-only` 挡不住 MCP 工具，只读任务要在指令里写明并事后核对；`-o <文件>` 存最终回复；Windows Store 版 exe 在 WindowsApps 包内，用 `appx:` 解析 |
-| opencode | `opencode run` | `-m provider/model`（`opencode models` 列表） | 写成 variant：`-m provider/model#<variant>` | 默认 `build` agent 能改文件，只读用 `--agent plan`，慎用 `--auto`；`--archived` 不进会话列表 |
+| opencode | `opencode run` | `-m provider/model`（`opencode models` 只能全量列出再过滤，不接受 provider 参数） | 写成 variant：`-m provider/model#<variant>` | CLI 是桌面端后台服务的客户端，不需要 `--standalone`，但要能写 opencode 自己的 log 目录（沙箱里会 EPERM）；默认 `build` agent 能改文件，只读用 `--agent plan`，慎用 `--auto`；`--archived` 不进会话列表；**杀掉 CLI 不会停掉后台会话**，见「人工中止」 |
 | Claude Code | `claude -p` | `--model <别名或完整名>` | `--effort low\|medium\|high\|xhigh\|max` | `-p` 下需授权的工具会被拒，按需设 `--permission-mode`；云端协调者也可通过 Remote Control 在用户电脑上启动 |
 | Antigravity CLI | `agy -p` | `--model <ID>`（`agy models` 列表，也认显示名） | `--effort low\|medium\|high\|xhigh\|max` | 示例配置默认 `--mode plan` 只读（plan 不写工作区文件，只写计划等批准），要写进度或改代码的派活加 `--write` 切到 `--mode accept-edits`；没有临时会话参数，`--ephemeral` 被忽略，会话总会保存（`agy conversations list`，`-r <ID>` 续接）。条款红线：agy 凭证只给 agy 用，不交给其他工具、不在 opencode 等工具里当模型、不共享账号 |
 | 其他 IDE 型 Agent | 通常没有 | — | — | 走手动粘贴；`launch` 对 `auto: false` 的平台会提示改用 `prompt` |
@@ -82,7 +82,7 @@ python .collab/scripts/collab.py launch T-003 codex --platform codex [--model X]
 - **不重复续跑**：retry 会查账本，同一次运行只续一次，同任务同 Agent 正在跑或已有更新的运行时拒绝。要接着续就对最新那次运行 retry；`--force` 只在确认没有重复时用。
 - **续接会话，省掉冷启动**：同一任务的追问、验收打回、补充修改，用 `launch ... --session auto` 续接账本里同任务、同 Agent、同平台最近一次的会话，缓存和上下文都还在；retry 本来就会自动续接。Codex 续接走 `codex exec resume`。不同平台、不同账号之间的会话续接不了，换平台 retry 时会自动新开。
 - **按无输出判卡死**：launchers 里配了 `idle_timeout_seconds` 的平台（示例里 codex 是 30 分钟），连续这么久没有任何输出就停掉，记为「疑似卡死」，可以 retry；总超时（codex 4 小时）只是兜底。跑很久不出声的命令（大测试、构建）时 launch 加大 `--idle-timeout`。看板对运行中的任务显示最后输出是多久前：2 分钟内「在推进」，10 分钟内「可能在长思考或跑长命令」，再久是「空闲预警」；最近连续 4 次执行同一命令标「疑似循环」。
-- **人工中止**：`collab.py abort <运行ID> --reason "..."`。正在跑的监督进程会杀掉平台进程树、释放工作区锁、记「已人工中止」并给协调者写信；监督进程已经不在时由 abort 直接处理。中止过的运行不自动续跑。
+- **人工中止**：`collab.py abort <运行ID> --reason "..."`。正在跑的监督进程会杀掉平台进程树、释放工作区锁、记「已人工中止」并给协调者写信；监督进程已经不在时由 abort 直接处理。中止过的运行不自动续跑。launchers 里配了 `kill_note` 的平台，杀掉 CLI 不等于停掉任务（abort、超时、疑似卡死都一样），collab.py 会在终端和结束通知里提醒：opencode 的 CLI 只是桌面端后台服务的客户端，后台会话可能照样跑完，要在 opencode 桌面端手动停，结果可在桌面端打开会话，或从 `%USERPROFILE%\.local\share\opencode\opencode.db`（`session_v2` / `session_part` 表）捞回。
 - **多账号**：同一 CLI 的多个账号在 launchers 里写成多个平台（`"extends": "codex"` 加不同的 `env`，Codex 用 `CODEX_HOME` 区分），再在顶层 `accounts` 里编组。`--platform <组名>` 选组里第一个额度没用完的账号；看板「账号额度」一节显示每个账号的状态。Antigravity CLI 目前不能在一台机器上隔离多个账号（凭证只有一个系统凭据条目，没有能改位置的参数），暂时只能用一个账号。
 - **速度档**：`--speed`（如 Codex 的 `fast`，映射为 `-c service_tier=fast`），和 `--model`、`--effort` 一样，不给就用平台默认。用户没要求时不开，fast 消耗额度更快。
 - **工作区锁**：可写的 launch 自动拿工作目录的锁，结束自动释放，同一目录同一时间只有一个可写会话。只读任务加 `--readonly`，不拿锁；锁被占时加 `--wait-lock <分钟>` 排队。要并行改同一个 git 仓库就加 `--worktree`，每个会话在独立分支和目录里干活，合并由协调者做。

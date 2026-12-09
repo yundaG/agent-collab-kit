@@ -531,6 +531,41 @@ class RunTest(unittest.TestCase):
         rc, out = self.run_cli("runs")
         self.assertIn("重置", out)
 
+    def _set_kill_note(self, note):
+        p = self.c / "launchers.json"
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+        for k in ("hang", "ok"):
+            cfg["platforms"][k]["kill_note"] = note
+        p.write_text(json.dumps(cfg), encoding="utf-8")
+
+    def test_kill_note_on_abort(self):
+        note = "KILLNOTE-后台会话不会停"
+        self._set_kill_note(note)
+        rc, out = self.run_cli("launch", "T-001", "fake", "--platform", "hang", "--write", "--background")
+        self.assertEqual(rc, 0, out)
+        run = self.wait_for(lambda r: r.get("child_pid"))
+        rc, out = self.run_cli("abort", run["run_id"], "--reason", "x")
+        self.assertEqual(rc, 0, out)
+        self.assertIn(note, out)
+        notes = [p.read_text(encoding="utf-8") for p in self.inbox("coordinator")]
+        self.assertTrue(any(note in n for n in notes), notes)
+        self.assertEqual(collab.kill_note(self.c, "nope"), "")
+
+    def test_kill_note_when_supervisor_gone(self):
+        note = "KILLNOTE-2"
+        self._set_kill_note(note)
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        try:
+            collab.ledger_append(self.c, {"run_id": "T-001-fake-dead", "kind": "launch", "task": "T-001",
+                                          "agent": "fake", "platform": "ok", "status": "running",
+                                          "start": collab.iso(collab.now()), "timeout": 600, "child_pid": child.pid})
+            rc, out = self.run_cli("abort", "T-001-fake-dead", "--wait", "1")
+            self.assertEqual(rc, 0, out)
+            self.assertIn(note, out)
+        finally:
+            if child.poll() is None:
+                child.kill()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

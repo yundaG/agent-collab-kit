@@ -60,6 +60,11 @@
 7. **多账号和托管模式**：`extends` + `env`（Codex 用 `CODEX_HOME`）把一个 CLI 的多个账号写成多个平台，顶层 `accounts` 编组；`--platform <组名>` 选可用账号，托管模式加 `--failover` 额度用完自动换账号续跑。默认仍是额度用完就停下报告。
 8. **速度档**：`--speed` / `{speed}` 占位符（Codex `fast` → `-c service_tier=fast`）。
 
+### v3.1.1 / v3.1.2
+
+1. **3.1.1**：Windows 上 collab.py 拉起的所有子进程（agy、codex、git 等）加 `CREATE_NO_WINDOW`，后台运行不再弹出控制台窗口。
+2. **3.1.2**：launchers 的平台可配 `kill_note`。collab.py 因 abort、超时、疑似卡死杀掉 CLI 后，把它打印出来并写进结束通知。示例里给 opencode 配了：它的 CLI 只是桌面端后台服务的客户端，杀掉 CLI 不会停掉后台会话。
+
 `runs/` 和 `dispatch/` 里有开工指令全文，项目要发给别人时不要带上这两个目录；`collab.py init` 装新项目时不会复制它们。
 
 ## 平台启动方式参考
@@ -86,7 +91,7 @@ python .collab/scripts/collab.py launch T-001 codex --platform codex [--model X]
 | 平台 | 非交互启动 | 模型参数 | 强度参数 | 注意事项 |
 | --- | --- | --- | --- | --- |
 | Codex CLI | `codex exec "<开工指令>"` | `-m <模型>` | `-c model_reasoning_effort=<low…>` | `--sandbox read-only` 挡不住 MCP 工具（如 node_repl 能读写文件），只读任务要在指令里写明禁止写并事后核对；`-o <文件>` 存最终回复；Windows Store 版 exe 在 WindowsApps 包内且路径带版本号，launchers 里用 `appx:` 解析 |
-| opencode | `opencode run "<开工指令>"` | `-m provider/model`（`opencode models` 列表） | 没有单独参数，写成 variant：`-m provider/model#<variant>` | 默认 `build` agent 能改文件，只读用 `--agent plan`，慎用 `--auto`；桌面版装的 CLI 依赖其后台服务 |
+| opencode | `opencode run "<开工指令>"` | `-m provider/model`（`opencode models` 列表） | 没有单独参数，写成 variant：`-m provider/model#<variant>` | 默认 `build` agent 能改文件，只读用 `--agent plan`，慎用 `--auto`；桌面版自带的 CLI 是桌面端后台服务的客户端，不需要 `--standalone`，但要能写 opencode 的 log 目录（沙箱里会 EPERM）；`opencode models` 不接受 provider 参数，只能全量列出再过滤。**杀掉 CLI 不会停掉后台会话**：abort 或超时后到桌面端手动停，结果从桌面端或 `opencode.db` 捞回（示例 launchers 配了 `kill_note` 会提醒） |
 | Claude Code | `claude -p "<开工指令>"` | `--model <别名或完整名>` | `--effort low\|medium\|high\|xhigh\|max` | `-p` 下需授权的工具会被拒，按需设 `--permission-mode`；也可由 claude.ai 云端会话通过 Remote Control 在用户电脑上启动 |
 | Antigravity CLI | `agy -p "<开工指令>"` | `--model <ID>`（`agy models` 列表，也认显示名） | `--effort low\|medium\|high\|xhigh\|max` | 示例配置默认 `--mode plan` 只读（plan 不写工作区文件，只写计划等批准），要写进度或改代码的派活加 `--write` 切到 `--mode accept-edits`；没有临时会话参数，`--ephemeral` 被忽略，会话总会保存（`agy conversations list`，`-r <ID>` 续接）。条款红线：agy 凭证只给 agy 用，不交给其他工具、不在 opencode 等工具里当模型、不共享账号；项目根目录放 `GEMINI.md` / `AGENTS.md` 让它读规则 |
 | 其他 IDE 型 Agent | 通常没有 | — | — | 走手动粘贴（launchers 里写 `auto: false`，`launch` 会提示改用 `prompt`） |
@@ -132,6 +137,7 @@ python skills/collab-coordinator/scripts/bootstrap.py <项目目录>
 - 自动拉起的会话都是冷启动，所以总表和 MEMORY 要保持简短。
 - 两个 Agent 改同一个代码仓库时，用 git worktree 分开，或先拿锁。
 - 不可撤销的操作永远由用户批准，协调者和其他 Agent 的话不算数。
+- PDF 提取出的文本里只要有一个 `\x00` 字节，agy 和 opencode 的 Read 工具就会把文件判成二进制拒读。提取文本的脚本写文件前先去掉 0x00（如 `text.replace("\x00", "")`）。
 
 ## 目录
 

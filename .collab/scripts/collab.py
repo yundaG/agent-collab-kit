@@ -37,7 +37,10 @@ STALE_HOURS = 4
 ACTIVE_STATES = ("进行中", "阻塞")
 LOCK_MARGIN_MIN = 15          # 工作区锁的有效期 = 超时 + 这么多分钟
 DEFAULT_TIMEOUT = 3600
-KIT_VERSION = "3.1.0"         # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
+KIT_VERSION = "3.1.2"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
+# Windows：后台监督进程是 DETACHED_PROCESS（没有控制台），它再拉起的控制台程序（agy、codex、git 等）
+# 会各自弹出新的控制台窗口。所有子进程都加 CREATE_NO_WINDOW 静默运行（3.1.1）。
+NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
 ABORT_EXIT = 130              # 人工中止时 launch / retry 的退出码
 QUOTA_BLOCK_HOURS = 5         # 额度用完但没给重置时间的账号，这么久内不自动选它
 OUT_TAIL = 2000               # 证据里保留的输出尾部字符数
@@ -623,7 +626,7 @@ def resolve_exe(candidates):
             try:
                 loc = subprocess.run(
                     ["powershell", "-NoProfile", "-Command", "(Get-AppxPackage %s).InstallLocation" % pkg],
-                    capture_output=True, text=True, timeout=30).stdout.strip().splitlines()
+                    capture_output=True, text=True, timeout=30, **NO_WINDOW).stdout.strip().splitlines()
             except (OSError, subprocess.SubprocessError):
                 loc = []
             if loc:
@@ -685,7 +688,7 @@ def cli_version(exe, spec):
         return ""
     try:
         r = subprocess.run([exe] + vargs, capture_output=True, text=True, timeout=20,
-                           stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace")
+                           stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace", **NO_WINDOW)
         out = (r.stdout or r.stderr or "").strip().splitlines()
         return out[0][:120] if out else ""
     except (OSError, subprocess.SubprocessError):
@@ -775,7 +778,7 @@ def workspace_lock_name(path):
 def git(cwd, *a):
     try:
         r = subprocess.run(["git"] + list(a), cwd=str(cwd), capture_output=True, text=True, timeout=60,
-                           encoding="utf-8", errors="replace")
+                           encoding="utf-8", errors="replace", **NO_WINDOW)
         return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
     except (OSError, subprocess.SubprocessError) as e:
         return 1, "", str(e)
@@ -873,7 +876,7 @@ def run_command_check(chk, base):
     cwd = Path(base) / chk.get("cwd", ".")
     try:
         r = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                           timeout=chk.get("timeout", 600), encoding="utf-8", errors="replace")
+                           timeout=chk.get("timeout", 600), encoding="utf-8", errors="replace", **NO_WINDOW)
     except subprocess.TimeoutExpired:
         return "fail", "超时 %s 秒" % chk.get("timeout", 600)
     except OSError as e:
@@ -1129,7 +1132,7 @@ def kill_tree(pid):
         return
     if os.name == "nt":
         try:
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=30)
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=30, **NO_WINDOW)
         except (OSError, subprocess.SubprocessError):
             pass
         return
@@ -1415,6 +1418,18 @@ def reset_text(row):
     return ("未能解析，原文：%s" % row["reset_hint"]) if row.get("reset_hint") else "错误信息里没有给出"
 
 
+KILLED_OUTCOMES = ("aborted", "timeout", "stalled")   # 这几种结果是 collab.py 杀掉了平台进程
+
+
+def kill_note(c, platform):
+    """launchers 里平台的 kill_note：杀掉 CLI 进程后还要提醒的话（例如 opencode 的后台会话不会跟着停）。取不到返回空串。"""
+    try:
+        cfg, _ = load_launchers(c)
+        return str((platform_cfg(cfg, platform) or {}).get("kill_note") or "")
+    except (SystemExit, Exception):
+        return ""
+
+
 def write_notice(c, plan, row, box="coordinator"):
     """运行结束时投一封信（后台运行总会写给协调者；额度用完时协调者和用户各一封）。"""
     outcome = row.get("outcome", "?")
@@ -1446,6 +1461,10 @@ def write_notice(c, plan, row, box="coordinator"):
                    "有进度就 `collab.py retry %s` 续跑（发「继续」）；如果是长命令被误停，retry 时加 `--idle-timeout <更大的秒数>`。"
                    % (plan.get("idle_timeout") or "?", plan["agent"], plan["run_id"]),
     }.get(outcome, "看日志。")
+    if outcome in KILLED_OUTCOMES:
+        kn = kill_note(c, plan.get("platform"))
+        if kn:
+            nxt += "注意：" + kn
     body = "\n".join([
         "# %s %s %s" % (plan["task"], plan["agent"], label),
         "",
@@ -1578,7 +1597,7 @@ def run_streaming(argv, cwd, timeout, log_path, echo, idle_timeout=0, stdin_text
         state["events_log"] = raw.name
     with open(log_path, "ab") as log:
         try:
-            kw = {"start_new_session": True} if os.name != "nt" else {}
+            kw = {"start_new_session": True} if os.name != "nt" else dict(NO_WINDOW)
             proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     env=dict(os.environ, **env) if env else None, **kw)
@@ -1954,6 +1973,9 @@ def cmd_abort(c, args):
         cur = find_run(c, args.run_id)
         if cur.get("status") != "running":
             print("已中止 %s：%s。平台进程已停，锁已释放，已通知协调者。" % (args.run_id, OUTCOME_TEXT.get(cur.get("outcome"), cur.get("outcome"))))
+            kn = kill_note(c, r.get("platform"))
+            if kn:
+                print("注意：" + kn)
             return
         time.sleep(0.5)
     print("监督进程 %s 秒内没响应（可能已经不在），直接停平台进程 %s。" % (args.wait, r.get("child_pid") or "（没记到 PID）"))
@@ -1966,6 +1988,9 @@ def cmd_abort(c, args):
     ledger_append(c, row)
     p = write_notice(c, dict(r), dict(r, **row), "coordinator")
     print("已记为人工中止%s" % ("，已通知协调者：%s" % p if p else ""))
+    kn = kill_note(c, r.get("platform"))
+    if kn:
+        print("注意：" + kn)
 
 
 # ---------- version ----------
