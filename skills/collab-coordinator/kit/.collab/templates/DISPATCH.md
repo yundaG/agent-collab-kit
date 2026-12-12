@@ -8,4 +8,11 @@
 对外渠道发送人：{comms}
 备注：{notes}
 {checks_note}
+{dispute_note}
+
+开工前按 `.collab/AGENTS.md`「开工前」第 4 步自己查一遍相关任务：已验证的结论直接用，别人走不通的路别再走，在进度「参考了」一栏写明借鉴了什么。
+{related_note}
+
+{objection_note}
+
 动共享资源前按 `.collab/locks/README.md` 拿锁。进展、阻塞和交付写到 `.collab/progress/{agent}.md`（没有就按 `.collab/templates/PROGRESS.md` 新建），交付或需要决定时给 `.collab/inbox/coordinator/` 留言。不确定就停下来问，不要猜。

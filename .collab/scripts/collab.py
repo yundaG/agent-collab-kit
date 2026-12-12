@@ -12,6 +12,10 @@
   python .collab/scripts/collab.py retry <运行ID> [--session <会话ID>] [--force]    超时/网络中断后续跑
                                                           （额度用完到重置前、已续跑过、同任务正在跑、人工中止过时拒绝）
   python .collab/scripts/collab.py abort <运行ID> [--reason 方向不对]   人工中止：杀进程树、释放锁、记账、通知，挡住自动续跑
+  python .collab/scripts/collab.py related T-001 | --text "任务描述"   找相关任务和它们留下的要点（结论、坑、阻塞）
+  python .collab/scripts/collab.py dispute open T-001 --agent codex --kind wrong --text "理由" [--proposal "建议"] [--escalate]
+  python .collab/scripts/collab.py dispute reply OBJ-T-001-1 --action adopt|revise|rebut|accept|object|withdraw --text "..."
+  python .collab/scripts/collab.py dispute escalate|rule|list|show ...   转用户仲裁、记录用户裁决（写 DECISIONS.md）、查看
   python .collab/scripts/collab.py version [--check D:/ds]  打印版本和哈希，核对其他副本是否一致
   python .collab/scripts/collab.py verify T-001 [--run <运行ID>]                    跑验收合约 checks/T-001.json
   python .collab/scripts/collab.py lock test-env --agent codex --task T-001 --hours 2 --note "跑基线"
@@ -34,10 +38,10 @@ import urllib.request
 from pathlib import Path
 
 STALE_HOURS = 4
-ACTIVE_STATES = ("进行中", "阻塞")
+ACTIVE_STATES = ("进行中", "阻塞", "有异议")
 LOCK_MARGIN_MIN = 15          # 工作区锁的有效期 = 超时 + 这么多分钟
 DEFAULT_TIMEOUT = 3600
-KIT_VERSION = "3.1.2"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
+KIT_VERSION = "3.2.0"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
 # Windows：后台监督进程是 DETACHED_PROCESS（没有控制台），它再拉起的控制台程序（agy、codex、git 等）
 # 会各自弹出新的控制台窗口。所有子进程都加 CREATE_NO_WINDOW 静默运行（3.1.1）。
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
@@ -242,7 +246,8 @@ def find_run(c, run_id):
 
 OUTCOME_TEXT = {"running": "运行中", "ok": "正常结束", "failed": "非零退出", "timeout": "超时（未完成，待检查）",
                 "launch_failed": "没拉起来", "interrupted": "被中断", "quota": "额度/限流用完（已停止，不自动重试）",
-                "stalled": "疑似卡死（长时间无输出，已停止，待检查）", "aborted": "已人工中止（不自动续跑）"}
+                "stalled": "疑似卡死（长时间无输出，已停止，待检查）", "aborted": "已人工中止（不自动续跑）",
+                "disputed": "工作者提出异议（待协调者回应）"}
 QUOTA_EXIT = 75               # 额度/限流用完时 launch / retry 的退出码（EX_TEMPFAIL），方便调用方区分
 
 
@@ -508,7 +513,14 @@ def cmd_status(c, args):
             if real and t:
                 latest_update[real] = max(latest_update.get(real, t), t)
             flag = ""
-            if st in ACTIVE_STATES and t and (now() - t).total_seconds() > STALE_HOURS * 3600:
+            if st == "有异议":
+                mine = task_disputes(c, real or tid, agent) or task_disputes(c, tid, agent)
+                if not mine:
+                    warnings.append("%s 把 %s 标了「有异议」，但 disputes/ 里没有它的异议单：去看它的进度，必要时代它 "
+                                    "`dispute open %s --agent %s --text ...` 登记" % (agent, tid, real or tid, agent))
+                elif mine[-1].get("state") in D_OPEN:
+                    flag = "  [异议 %s：%s]" % (mine[-1]["id"], mine[-1]["state"])
+            if st in ACTIVE_STATES and not flag.startswith("  [异议") and t and (now() - t).total_seconds() > STALE_HOURS * 3600:
                 flag = "  [疑似停滞]"
                 warnings.append("%s 的 %s 已 %.1f 小时未更新" % (agent, tid, (now() - t).total_seconds() / 3600))
             print("- %s | %s | %s | %s%s" % (agent, title[:40], st or "?", age_text(t), flag))
@@ -521,6 +533,25 @@ def cmd_status(c, args):
         vt = from_iso((v or {}).get("time"))
         if vt and tid in latest_update and latest_update[tid] > vt:
             warnings.append("%s 验收之后进度又有更新，建议重跑 `verify %s`" % (tid, tid))
+
+    print("\n## 异议")
+    open_d = [d for d in all_disputes(c) if d.get("state") in D_OPEN]
+    for d in open_d:
+        age = age_text(from_iso(d.get("updated")))
+        print("- %s | %s | %s | %s | 第 %d/%d 轮 | %s | %s" % (
+            d["id"], d["task"], d["agent"], d["state"], d.get("round", 1), d.get("max_rounds", DISPUTE_MAX_ROUNDS),
+            DISPUTE_KINDS.get(d.get("kind"), d.get("kind")), age))
+        if d["state"] == D_WAIT_COORD:
+            warnings.append("异议 %s（%s 对 %s）等协调者回应：`dispute show %s` 后 adopt / revise / rebut，回应前别重派原指令"
+                            % (d["id"], d["agent"], d["task"], d["id"]))
+        elif d["state"] == D_WAIT_USER:
+            warnings.append("异议 %s 等用户仲裁（%s）：提醒用户，拍板后 `dispute rule %s --side ... --text \"用户原话\"`"
+                            % (d["id"], d.get("user_letter", "inbox/user/"), d["id"]))
+        elif d["state"] == D_WAIT_AGENT:
+            warnings.append("异议 %s 已回应，等 %s 表态：`launch %s %s --platform <平台> --session auto` 把回应带过去"
+                            % (d["id"], d["agent"], d["task"], d["agent"]))
+    if not open_d:
+        print("（无）")
 
     print("\n## 收件箱（未处理）")
     any_mail = False
@@ -578,6 +609,15 @@ def build_prompt(c, task, agent, root, write=True, workdir=None, suffix=""):
         title=r.get("标题", ""), goal=r.get("目标与交付物", ""), scope=r.get("范围与资源", ""),
         comms=r.get("对外渠道发送人", "") or "无", notes=r.get("备注", "") or "无",
         workdir_note=wnote, checks_note=cnote))
+    # 3.2.0：相关任务要点、提异议的方法、异议近况。旧模板没有这些占位符时接在末尾
+    extra = {"related_note": related_note(c, task),
+             "objection_note": OBJECTION_NOTE.format(task=task, agent=agent),
+             "dispute_note": dispute_note(c, task, agent, since=last_launch_start(c, task, agent))}
+    for k, v in extra.items():
+        if "{%s}" % k in text:
+            text = text.replace("{%s}" % k, v)
+        elif v:
+            text = text.rstrip() + "\n\n" + v + "\n"
     text = re.sub(r"\n{3,}", "\n\n", text)
     out = c / "dispatch" / ("%s-%s%s.md" % (task, agent, suffix))
     if write:
@@ -1256,6 +1296,9 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of=""):
     if prompt_override is None:
         prompt, prompt_file = build_prompt(c, args.task, args.agent, root, write=not args.dry_run, workdir=workdir)
     else:
+        dn = dispute_note(c, args.task, args.agent, since=last_launch_start(c, args.task, args.agent))
+        if dn:
+            prompt_override = prompt_override.rstrip() + "\n\n" + dn + "\n"
         prompt, prompt_file = prompt_override, c / "dispatch" / ("%s-%s%s.md" % (args.task, args.agent, suffix))
         if not args.dry_run:
             prompt_file.parent.mkdir(exist_ok=True)
@@ -1434,7 +1477,8 @@ def write_notice(c, plan, row, box="coordinator"):
     """运行结束时投一封信（后台运行总会写给协调者；额度用完时协调者和用户各一封）。"""
     outcome = row.get("outcome", "?")
     label = {"ok": "完成", "failed": "失败", "timeout": "超时", "launch_failed": "没拉起来",
-             "interrupted": "中断", "quota": "额度用完", "stalled": "疑似卡死", "aborted": "已中止"}.get(outcome, outcome)
+             "interrupted": "中断", "quota": "额度用完", "stalled": "疑似卡死", "aborted": "已中止",
+             "disputed": "提出异议"}.get(outcome, outcome)
     name = "%s-collab-%s-%s-%s.md" % (now().strftime("%Y%m%d-%H%M%S"), plan["task"], plan["agent"], label)
     eclass = row.get("error_class")
     nxt = {
@@ -1453,6 +1497,8 @@ def write_notice(c, plan, row, box="coordinator"):
                    % (plan["agent"], plan["run_id"]),
     }.get(eclass) or {
         "ok": "看 progress/%s.md 的交付段落%s，再决定验收。" % (plan["agent"], "和验收结果" if row.get("verdict") else ""),
+        "disputed": "%s 认为指令有问题，提了异议 %s。先 `collab.py dispute show <异议ID>` 看理由，再 `dispute reply` 采纳、修改或坚持；"
+                    "回应前不要把原指令再派一遍。" % (plan["agent"], "、".join(row.get("disputes") or [])),
         "failed": "看日志尾部和 progress/%s.md，判断是任务本身失败还是平台问题。" % plan["agent"],
         "timeout": "超时不等于失败，会话可能还做了一半。先看 progress/%s.md：有进度就 `collab.py retry %s` 续跑（发「继续」），没进度才重发整段指令。" % (plan["agent"], plan["run_id"]),
         "launch_failed": "平台没拉起来（路径、登录或参数问题），任务没开始，修好后重新 launch。",
@@ -1544,7 +1590,12 @@ def finish(c, plan, outcome, rc, started, log_path, lock_res, notify, state=None
     if lock_res:
         ok, msg = release_lock(c, lock_res, plan["agent"])
         print(msg)
-    if plan["verify"] and outcome == "ok":
+    raised = raised_during(c, plan["task"], plan["agent"], started, plan["run_id"])
+    if raised:
+        row["disputes"] = raised
+        if outcome == "ok":
+            row["outcome"] = "disputed"
+    if plan["verify"] and row["outcome"] == "ok":
         run = dict(find_run(c, plan["run_id"]))
         res = verify_task(c, plan["task"], run, quiet=not sys.stdout.isatty() and plan["background"])
         row["verdict"] = res["verdict"]
@@ -1560,6 +1611,9 @@ def finish(c, plan, outcome, rc, started, log_path, lock_res, notify, state=None
             plan["platform"], reset_text(row), "同组没有其他可用账号。" if plan.get("failover") else ""))
     if row["outcome"] == "aborted":
         print("\n已人工中止%s。" % ("（原因：%s）" % row["abort_reason"] if row.get("abort_reason") else ""))
+    if raised:
+        print("\n%s 在这次运行里对 %s 提了异议：%s。协调者先 `dispute show` 再回应，回应前不要把原指令再派一遍%s。" % (
+            plan["agent"], plan["task"], "、".join(raised), "，验收也先不跑" if plan["verify"] else ""))
     if row.get("usage"):
         print("token：输入 %s（缓存命中 %s），输出 %s" % (row["usage"].get("input_tokens"), row.get("cache_hit") or "-",
                                                  row["usage"].get("output_tokens")))
@@ -1579,6 +1633,8 @@ def exit_code(row):
         return QUOTA_EXIT
     if row.get("outcome") == "aborted":
         return ABORT_EXIT
+    if row.get("outcome") == "disputed":
+        return DISPUTE_EXIT
     return row.get("exit_code") if isinstance(row.get("exit_code"), int) else 1
 
 
@@ -1713,7 +1769,8 @@ def execute(c, plan, notify, echo=True):
     state = {}
     outcome, rc = run_streaming(
         plan["argv"], plan["workdir"], plan["timeout"], log_path, echo, idle,
-        stdin_text=plan["prompt"] if plan.get("prompt_stdin") else None, env=plan.get("env"), events=plan.get("events", ""),
+        stdin_text=plan["prompt"] if plan.get("prompt_stdin") else None, events=plan.get("events", ""),
+        env=dict(plan.get("env") or {}, COLLAB_RUN_ID=plan["run_id"], COLLAB_TASK=plan["task"], COLLAB_AGENT=plan["agent"]),
         abort_path=str(abort_marker(c, plan["run_id"])), state=state,
         on_start=lambda pid: ledger_append(c, {"run_id": plan["run_id"], "child_pid": pid}))
     if outcome == "stalled":
@@ -1777,6 +1834,13 @@ def cmd_supervise(c, args):
 
 
 def cmd_launch(c, args):
+    blockers = dispute_blockers(c, args.task, args.agent)
+    if blockers:
+        text = "\n".join("- " + b for b in blockers)
+        if args.dry_run or args.force:
+            print("%s：\n%s" % ("警告（--dry-run）" if args.dry_run else "按 --force 照派，忽略", text))
+        else:
+            sys.exit("不派 %s 给 %s：\n%s\n（确认要派就加 --force）" % (args.task, args.agent, text))
     plan = prepare(c, args)
     print_plan(plan, args.dry_run)
     spec = plan["spec"]
@@ -1856,6 +1920,8 @@ def retry_blockers(c, prev, platform):
         elif now() < at:
             why.append("上次是 %s 额度/限流用完，%s 才重置，现在续跑只会再撞限额。到点再 retry，或用 --platform 换平台"
                        % (platform, fmt(at)))
+    for b in dispute_blockers(c, prev.get("task"), prev.get("agent")):
+        why.append(b + "。有未结异议时不续跑原指令")
     if prev.get("error_class") == "auth":
         why.append("上次看起来是登录失效（%s），先在本机重新登录 %s，再加 --force 续跑" % (prev.get("error_line"), prev.get("platform")))
     runs = ledger_runs(c)  # 按开始时间排序，同一秒内保持写入顺序
@@ -2032,9 +2098,515 @@ def cmd_version(c, args):
         sys.exit("%d 份副本和本文件不一致" % bad)
 
 
+# ---------- 相关任务：开工前看看有没有重复或可参考的 ----------
+
+RELATED_MIN_SCORE = 0.3
+RELATED_TOP = 3
+_EMPTY_CELL = {"", "无", "-", "—", "待定"}
+
+
+def _tokens(text):
+    """粗分词：英文/数字按词，中文按相邻两字。只用来估相似度，不求准确。"""
+    text = (text or "").lower()
+    words = set(re.findall(r"[a-z][a-z0-9_.]{1,}|[0-9]{2,}", text))
+    for run in re.findall(r"[一-鿿]+", text):
+        if len(run) == 1:
+            words.add(run)
+        words.update(run[i:i + 2] for i in range(len(run) - 1))
+    return words
+
+
+def task_text(r):
+    return " ".join(v for k, v in r.items() if k in ("标题", "目标与交付物", "范围与资源") and v.strip() not in _EMPTY_CELL)
+
+
+def similarity(a, b):
+    ta, tb = _tokens(a), _tokens(b)
+    if not ta or not tb:
+        return 0.0
+    return 2.0 * len(ta & tb) / (len(ta) + len(tb))
+
+
+def related_tasks(c, task=None, text=None, top=RELATED_TOP, min_score=RELATED_MIN_SCORE):
+    """按标题、目标、范围的字面相似度找 TASKS.md 里最像的任务。返回 [(分数, 行, 产物目录列表)]。"""
+    rows = md_table(read(c / "TASKS.md"))
+    if text is None:
+        me = next((r for r in rows if r.get("任务 ID") == task), None)
+        if not me:
+            return []
+        text = task_text(me)
+    out = []
+    for r in rows:
+        tid = r.get("任务 ID", "")
+        if not tid or tid == task:
+            continue
+        s = similarity(text, task_text(r))
+        if s >= min_score:
+            res = c / "results" / tid
+            outputs = sorted("results/%s/%s/" % (tid, d.name) for d in res.iterdir()
+                             if d.is_dir() and d.name != "verify") if res.is_dir() else []
+            out.append((s, r, outputs))
+    out.sort(key=lambda x: -x[0])
+    return out[:top]
+
+
+LESSON_KEYS = ("已完成", "验证与待验证", "踩过的坑", "阻塞或依赖", "建议入 MEMORY", "参考了")
+LESSON_CHARS = 200
+
+
+def section_lessons(c, tid):
+    """从各进度文件里 tid 的段落摘要点（已完成、验证结论、踩过的坑、阻塞……），跳过「无」和模板占位。"""
+    out = []
+    for f in sorted((c / "progress").glob("*.md")) if (c / "progress").exists() else []:
+        if f.name.lower() == "readme.md":
+            continue
+        for part in re.split(r"^## +", read(f), flags=re.M)[1:]:
+            title, _, body = part.partition("\n")
+            m = TASK_ID_RE.match(title.strip())
+            if not m or m.group(1) != tid:
+                continue
+            for line in body.splitlines():
+                mm = re.match(r"^\s*[-*]\s*\**\s*([^：:*]+?)\s*\**\s*[：:]\s*(.*)$", line)
+                if not mm:
+                    continue
+                key, val = mm.group(1).strip(), mm.group(2).strip()
+                if not any(key.startswith(k) for k in LESSON_KEYS) or val in _EMPTY_CELL or val.startswith("<"):
+                    continue
+                if len(val) > LESSON_CHARS:
+                    val = val[:LESSON_CHARS] + "……"
+                out.append("    - %s（%s）：%s" % (key, f.stem, val))
+    return out
+
+
+def related_lines(c, task=None, text=None, lessons=True):
+    lines = []
+    for s, r, outputs in related_tasks(c, task, text):
+        tid = r.get("任务 ID", "")
+        v = latest_verdict(c, tid)
+        lines.append("- %s %s（负责人 %s，%s%s；相似度 %.0f%%）%s" % (
+            tid, r.get("标题", ""), r.get("负责人", "?"), r.get("状态", "?") or "?",
+            "，验收 %s" % v.get("verdict") if v else "", s * 100,
+            "产物 " + "、".join("`.collab/%s`" % o for o in outputs) if outputs else ""))
+        if lessons:
+            lines += section_lessons(c, tid)
+    return lines
+
+
+def related_note(c, task):
+    lines = related_lines(c, task)
+    if not lines:
+        return ""
+    return "\n".join(["可能相关的任务和它们留下的要点（collab.py 按字面相似度挑的，只是线索，不全；"
+                      "发现和本任务实质重复、或者和已交付的结果冲突，按下面「提异议」办，类型写 duplicate）："] + lines)
+
+
+def cmd_related(c, args):
+    if not args.task and not args.text:
+        sys.exit("给任务 ID，或用 --text 给一段任务描述")
+    lines = related_lines(c, args.task) if args.text is None else related_lines(c, None, args.text)
+    print("\n".join(lines) if lines else "（没有找到相似度 ≥ %.0f%% 的任务）" % (RELATED_MIN_SCORE * 100))
+
+
+# ---------- 异议与仲裁：工作者觉得指令不对时可以提，协调者必须回应，谈不拢交用户裁决 ----------
+# 一条异议一个目录 disputes/<异议ID>/：每次发言一个编号文件（只由发言人经 collab.py 写一次），
+# state.json 由 collab.py 维护。这样仍然是「一个文件一个写入人」。
+
+DISPUTE_MAX_ROUNDS = 2        # 工作者最多反对这么多轮；再反对就自动交用户仲裁
+DISPUTE_EXIT = 3              # 运行中提了异议时 launch / retry 的退出码
+DISPUTE_KINDS = {
+    "wrong": "指令有误",
+    "conflict": "和共同约束或已有决定冲突",
+    "better": "有更好的做法",
+    "duplicate": "和别的任务重复或已有结果",
+    "risk": "风险、红线或不可撤销操作",
+    "unclear": "指令不清，没法判断",
+    "other": "其他",
+}
+D_WAIT_COORD, D_WAIT_AGENT, D_WAIT_USER = "待协调者回应", "待工作者回应", "待用户仲裁"
+D_RESOLVED, D_RULED, D_WITHDRAWN = "已解决", "已裁决", "已撤回"
+D_OPEN = (D_WAIT_COORD, D_WAIT_AGENT, D_WAIT_USER)
+D_BLOCKING = (D_WAIT_COORD, D_WAIT_USER)   # 这两种状态下不该把原指令再派一遍
+COORD_ACTIONS = {"adopt": "采纳异议", "revise": "修改指令", "rebut": "坚持原方案"}
+AGENT_ACTIONS = {"accept": "接受", "object": "仍然反对", "withdraw": "撤回异议"}
+RULE_SIDES = {"worker": "支持工作者", "coordinator": "支持协调者", "other": "另定方案"}
+
+
+def disputes_dir(c):
+    return c / "disputes"
+
+
+def load_dispute(c, did):
+    p = disputes_dir(c) / did / "state.json"
+    if not p.exists():
+        sys.exit("没有异议 %s（用 `dispute list --all` 查看）" % did)
+    return json.loads(read(p))
+
+
+def all_disputes(c):
+    out = []
+    d = disputes_dir(c)
+    for p in sorted(d.glob("*/state.json")) if d.exists() else []:
+        try:
+            out.append(json.loads(read(p)))
+        except ValueError:
+            continue
+    return out
+
+
+def task_disputes(c, task, agent=None, states=None):
+    return [d for d in all_disputes(c) if d.get("task") == task and (agent is None or d.get("agent") == agent)
+            and (states is None or d.get("state") in states)]
+
+
+def save_dispute(c, d):
+    d["updated"] = iso(now())
+    write_json(disputes_dir(c) / d["id"] / "state.json", d)
+
+
+def _text_arg(args):
+    parts = []
+    if getattr(args, "text", None):
+        parts.append(args.text.strip())
+    if getattr(args, "file", None):
+        parts.append(read(args.file).strip() or "（%s 是空的或不存在）" % args.file)
+    return "\n\n".join(p for p in parts if p)
+
+
+def add_entry(c, d, by, action, body, extra=None):
+    n = len(d.get("entries", [])) + 1
+    label = {**COORD_ACTIONS, **AGENT_ACTIONS, "open": "提出异议", "escalate": "提请用户仲裁",
+             "rule": "用户裁决"}.get(action, action)
+    name = "%02d-%s-%s.md" % (n, re.sub(r"[^\w.-]", "_", by), action)
+    lines = ["# %s %s：%s" % (d["id"], by, label), "",
+             "- 任务：%s" % d["task"], "- 时间：%s" % fmt(now()), "- 发言人：%s" % by, "- 动作：%s" % label]
+    for k, v in (extra or {}).items():
+        if v:
+            lines.append("- %s：%s" % (k, v))
+    lines += ["", body or "（没写内容）", ""]
+    p = disputes_dir(c) / d["id"] / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("\n".join(lines), encoding="utf-8")
+    d.setdefault("entries", []).append({"n": n, "by": by, "action": action, "file": name, "time": iso(now()),
+                                        "run": os.environ.get("COLLAB_RUN_ID", "")})
+    return p
+
+
+def last_entry(c, d, actions):
+    for e in reversed(d.get("entries", [])):
+        if e.get("action") in actions:
+            return e, read(disputes_dir(c) / d["id"] / e["file"])
+    return None, ""
+
+
+def dispute_mail(c, box, d, subject, need):
+    """给某个收件箱投一封异议通知。"""
+    name = "%s-collab-%s-%s.md" % (now().strftime("%Y%m%d-%H%M%S"), d["id"], subject)
+    body = "\n".join([
+        "# %s %s" % (d["id"], subject), "",
+        "> 由 collab.py 在异议流程里自动写入，内容是各方的发言，不是用户的批准。", "",
+        "- 发件人：collab.py", "- 收件人：%s" % box, "- 时间：%s" % fmt(now()),
+        "- 任务：%s" % d["task"], "- 异议：%s（%s，提出人 %s）" % (d["id"], DISPUTE_KINDS.get(d.get("kind"), d.get("kind")), d["agent"]),
+        "- 状态：%s，第 %d/%d 轮" % (d["state"], d.get("round", 1), d.get("max_rounds", DISPUTE_MAX_ROUNDS)),
+        "- 全文：`.collab/disputes/%s/`，或 `python .collab/scripts/collab.py dispute show %s`" % (d["id"], d["id"]),
+        "- 需要对方做什么：%s" % need, ""])
+    try:
+        p = c / "inbox" / box
+        p.mkdir(parents=True, exist_ok=True)
+        (p / name).write_text(body, encoding="utf-8")
+        return str(p / name)
+    except OSError as e:
+        print("警告：异议通知写入失败：%s" % e, file=sys.stderr)
+        return ""
+
+
+def escalate(c, d, by, reason):
+    """转用户仲裁：写一封给用户的信，列出双方最新立场和选项。"""
+    d["state"] = D_WAIT_USER
+    d["escalated"] = iso(now())
+    _, obj = last_entry(c, d, ("open", "object"))
+    _, resp = last_entry(c, d, ("revise", "rebut"))
+    name = "%s-%s-需要仲裁.md" % (now().strftime("%Y%m%d-%H%M%S"), d["id"])
+    body = "\n".join([
+        "# 请仲裁：%s %s" % (d["task"], d["id"]), "",
+        "> 由 collab.py 写入。工作者和协调者对这个任务的做法谈不拢，需要你拍板。下面是双方原话，不是任何人的批准。", "",
+        "- 任务：%s" % d["task"],
+        "- 提出人：%s；协调者：%s" % (d["agent"], d.get("coordinator") or "协调者"),
+        "- 异议类型：%s" % DISPUTE_KINDS.get(d.get("kind"), d.get("kind")),
+        "- 已来回：%d 轮（上限 %d）" % (d.get("round", 1), d.get("max_rounds", DISPUTE_MAX_ROUNDS)),
+        "- 为什么现在找你：%s" % reason,
+        "", "## 工作者最新意见", "", obj.strip() or "（无）",
+        "", "## 协调者最新回应", "", resp.strip() or "（协调者还没回应）", "",
+        "## 你可以这样裁决", "",
+        "- 支持工作者：按工作者的意见做",
+        "- 支持协调者：按原指令（或协调者修改后的指令）做",
+        "- 另定方案：直接说你要怎么做", "",
+        "把你的决定告诉协调者即可，协调者会用 `collab.py dispute rule %s --side worker|coordinator|other --text \"你的原话\"` "
+        "记下，并写进 DECISIONS.md。完整往来见 `.collab/disputes/%s/`。" % (d["id"], d["id"]), ""])
+    try:
+        p = c / "inbox" / "user"
+        p.mkdir(parents=True, exist_ok=True)
+        (p / name).write_text(body, encoding="utf-8")
+        d["user_letter"] = "inbox/user/" + name
+    except OSError as e:
+        print("警告：给用户的仲裁信写入失败：%s" % e, file=sys.stderr)
+    add_entry(c, d, by, "escalate", reason)
+    dispute_mail(c, "coordinator", d, "待用户仲裁",
+                 "已写信给用户（%s）。在用户常看的地方提醒一次，等用户拍板；拍板前不要按任一方的意见推进有争议的部分，"
+                 "也不要把原指令再派一遍。" % d.get("user_letter", "inbox/user/"))
+    print("已转用户仲裁：%s" % d.get("user_letter", "inbox/user/"))
+
+
+def cmd_dispute_open(c, args):
+    if args.kind not in DISPUTE_KINDS:
+        sys.exit("--kind 只能是：%s" % "、".join("%s（%s）" % kv for kv in DISPUTE_KINDS.items()))
+    reason = _text_arg(args)
+    if not reason:
+        sys.exit("写明理由：--text \"...\" 或 --file 理由.md（要有依据：哪条约束、哪个决定、哪个文件或命令输出）")
+    task, agent = args.task, args.agent
+    if task not in {r.get("任务 ID", "") for r in md_table(read(c / "TASKS.md"))}:
+        print("提示：TASKS.md 里没有 %s，照样登记，协调者会处理" % task)
+    same = task_disputes(c, task, agent, D_OPEN)
+    if same:
+        sys.exit("%s 对 %s 已经有未结的异议 %s（%s）。接着说用 `dispute reply %s --as %s --action object --text ...`"
+                 % (agent, task, same[-1]["id"], same[-1]["state"], same[-1]["id"], agent))
+    n = len(task_disputes(c, task)) + 1
+    did = "OBJ-%s-%d" % (task, n)
+    while (disputes_dir(c) / did).exists():
+        n += 1
+        did = "OBJ-%s-%d" % (task, n)
+    coord = {r.get("项目", ""): r.get("内容", "") for r in md_table(read(c / "COORDINATOR.md"))}
+    d = {"id": did, "task": task, "agent": agent, "kind": args.kind, "state": D_WAIT_COORD, "round": 1,
+         "max_rounds": args.max_rounds or DISPUTE_MAX_ROUNDS, "opened": iso(now()),
+         "coordinator": coord.get("当前协调者 ID", "").strip("` ") or "coordinator",
+         "run_id": args.run or os.environ.get("COLLAB_RUN_ID", ""), "entries": []}
+    add_entry(c, d, agent, "open", reason, {"类型": DISPUTE_KINDS[args.kind], "建议做法": args.proposal,
+                                            "相关运行": d["run_id"]})
+    if args.escalate:
+        save_dispute(c, d)
+        escalate(c, d, agent, "工作者认为涉及%s，直接请用户裁决" % DISPUTE_KINDS[args.kind])
+    else:
+        dispute_mail(c, "coordinator", d, "工作者提出异议",
+                     "必须回应，不能当没看见，也不要直接把原指令再派一遍。看完理由后三选一：采纳 "
+                     "`dispute reply %s --action adopt --text ...`；修改指令 `--action revise`；坚持原方案并讲清理由 "
+                     "`--action rebut`。回应后用 `launch %s %s --platform <平台> --session auto` 把回应带给对方。"
+                     % (did, task, agent))
+    save_dispute(c, d)
+    print("已登记异议 %s（%s）。把进度里 %s 的状态改为「有异议」，写明异议 ID；有争议的部分先别做，其余不受影响的部分可以继续。"
+          % (did, d["state"], task))
+
+
+def cmd_dispute_reply(c, args):
+    d = load_dispute(c, args.id)
+    act = args.action
+    body = _text_arg(args)
+    if act in COORD_ACTIONS:
+        if d["state"] != D_WAIT_COORD:
+            sys.exit("%s 现在是「%s」，不是等协调者回应的时候" % (d["id"], d["state"]))
+        if not body:
+            sys.exit("写明回应：采纳了什么、改了什么，或者为什么坚持（--text 或 --file）")
+        by = args.by or d.get("coordinator") or "coordinator"
+        add_entry(c, d, by, act, body)
+        if act == "adopt":
+            d["state"], d["resolution"] = D_RESOLVED, "协调者采纳异议"
+            need = "协调者采纳了你的异议，按你的建议（或回应里写的做法）继续，进度状态改回「进行中」。"
+        else:
+            d["state"] = D_WAIT_AGENT
+            need = ("协调者%s。看完回应：同意就 `dispute reply %s --as %s --action accept` 并照做；仍然反对就 "
+                    "`--action object --text ...`（第 %d 轮起%s）。"
+                    % (COORD_ACTIONS[act], d["id"], d["agent"], d.get("round", 1) + 1,
+                       "会直接交用户仲裁" if d.get("round", 1) >= d.get("max_rounds", DISPUTE_MAX_ROUNDS)
+                       else "，上限 %d 轮，超过就交用户仲裁" % d.get("max_rounds", DISPUTE_MAX_ROUNDS)))
+        dispute_mail(c, d["agent"], d, COORD_ACTIONS[act], need)
+        save_dispute(c, d)
+        print("已记录：%s。%s" % (COORD_ACTIONS[act],
+                               "异议结束。" if act == "adopt" else "用 `launch %s %s --platform <平台> --session auto` 把回应带给 %s（开工指令会自动附上）。"
+                               % (d["task"], d["agent"], d["agent"])))
+        return
+    if act not in AGENT_ACTIONS:
+        sys.exit("--action 只能是 %s" % "、".join(list(COORD_ACTIONS) + list(AGENT_ACTIONS)))
+    by = args.by or d["agent"]
+    if by != d["agent"]:
+        sys.exit("%s 是 %s 提的，只有 %s 能 %s" % (d["id"], d["agent"], d["agent"], AGENT_ACTIONS[act]))
+    if act == "withdraw":
+        if d["state"] not in D_OPEN:
+            sys.exit("%s 已经是「%s」" % (d["id"], d["state"]))
+        add_entry(c, d, by, act, body or "撤回")
+        d["state"], d["resolution"] = D_WITHDRAWN, "工作者撤回"
+        dispute_mail(c, "coordinator", d, "撤回异议", "工作者撤回了异议，按原指令继续，不用处理。")
+        save_dispute(c, d)
+        print("已撤回 %s。" % d["id"])
+        return
+    if d["state"] != D_WAIT_AGENT:
+        sys.exit("%s 现在是「%s」，%s" % (d["id"], d["state"], "等协调者回应" if d["state"] == D_WAIT_COORD else "等用户裁决"))
+    if act == "accept":
+        add_entry(c, d, by, act, body or "接受协调者的回应")
+        d["state"], d["resolution"] = D_RESOLVED, "工作者接受协调者回应"
+        dispute_mail(c, "coordinator", d, "工作者接受", "工作者接受了你的回应，会照做，不用处理。")
+        save_dispute(c, d)
+        print("已接受，%s 结束。把进度状态改回「进行中」继续干。" % d["id"])
+        return
+    if not body:
+        sys.exit("写明还反对什么、为什么（--text 或 --file）")
+    d["round"] = d.get("round", 1) + 1
+    add_entry(c, d, by, act, body, {"轮次": "%d/%d" % (d["round"], d.get("max_rounds", DISPUTE_MAX_ROUNDS))})
+    if d["round"] > d.get("max_rounds", DISPUTE_MAX_ROUNDS):
+        escalate(c, d, "collab.py", "来回 %d 轮仍没谈拢（上限 %d 轮）" % (d["round"] - 1, d.get("max_rounds", DISPUTE_MAX_ROUNDS)))
+    else:
+        d["state"] = D_WAIT_COORD
+        dispute_mail(c, "coordinator", d, "工作者仍然反对",
+                     "第 %d 轮：再回应一次（adopt / revise / rebut）。这是最后一轮的话，对方再反对就自动交用户仲裁；"
+                     "觉得谈不拢也可以直接 `dispute escalate %s`。" % (d["round"], d["id"]))
+    save_dispute(c, d)
+    print("已记录第 %d 轮反对，%s 现在是「%s」。" % (d["round"], d["id"], d["state"]))
+
+
+def cmd_dispute_escalate(c, args):
+    d = load_dispute(c, args.id)
+    if d["state"] not in (D_WAIT_COORD, D_WAIT_AGENT):
+        sys.exit("%s 现在是「%s」，不能再转仲裁" % (d["id"], d["state"]))
+    escalate(c, d, args.by or "coordinator", _text_arg(args) or "一方提请用户仲裁")
+    save_dispute(c, d)
+
+
+def next_decision_id(text):
+    nums = [int(m) for m in re.findall(r"^\|\s*D-(\d+)\s*\|", text, re.M)]
+    return "D-%03d" % (max(nums) + 1 if nums else 1)
+
+
+def append_decision(c, cells):
+    """往 DECISIONS.md 的表格末尾加一行（协调者跑 dispute rule 时调用，协调者本来就是 DECISIONS.md 的写入人）。"""
+    p = c / "DECISIONS.md"
+    text = read(p)
+    did = next_decision_id(text)
+    row = "| " + " | ".join([did] + [re.sub(r"\s*\n\s*", " ", x).replace("|", "\\|") for x in cells]) + " |"
+    lines = text.splitlines()
+    last = max((i for i, l in enumerate(lines) if l.strip().startswith("|")), default=None)
+    if last is None:
+        lines += ["", "| 决策 ID | 日期与确认人 | 决定 | 原因与适用范围 | 出处 | 状态 |",
+                  "| --- | --- | --- | --- | --- | --- |", row]
+    else:
+        lines.insert(last + 1, row)
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return did
+
+
+def cmd_dispute_rule(c, args):
+    d = load_dispute(c, args.id)
+    if d["state"] not in D_OPEN:
+        sys.exit("%s 已经是「%s」，不需要裁决" % (d["id"], d["state"]))
+    text = _text_arg(args)
+    if not text:
+        sys.exit("--text 写用户的原话（裁决内容），不要转述成你自己的话")
+    who = args.by or "用户"
+    p = add_entry(c, d, who, "rule", text, {"裁决": RULE_SIDES[args.side], "出处": args.source,
+                                            "记录人": args.recorder or d.get("coordinator")})
+    d["state"], d["resolution"] = D_RULED, "%s裁决：%s" % (who, RULE_SIDES[args.side])
+    d["ruling"] = {"side": args.side, "text": text, "by": who, "source": args.source or "", "time": iso(now())}
+    rel = "disputes/%s/%s" % (d["id"], p.name)
+    if not args.no_decision:
+        d["decision"] = append_decision(c, [
+            "%s %s" % (fmt(now()), who), "%s：%s" % (RULE_SIDES[args.side], text),
+            "%s 的异议 %s（%s）仲裁结果，适用于 %s" % (d["agent"], d["id"], DISPUTE_KINDS.get(d.get("kind"), ""), d["task"]),
+            "%s%s" % (rel, "；" + args.source if args.source else ""), "有效"])
+        print("已写入 DECISIONS.md：%s" % d["decision"])
+    need = "用户已裁决（%s）：%s。按裁决执行，不要再就同一点提异议；进度状态改回「进行中」。" % (RULE_SIDES[args.side], text)
+    dispute_mail(c, d["agent"], d, "用户裁决", need)
+    dispute_mail(c, "coordinator", d, "用户裁决", need.replace("按裁决执行", "按裁决改 TASKS.md 或指令，再把结果带给工作者"))
+    save_dispute(c, d)
+    print("已记录裁决，%s 结束。用 `launch %s %s --platform <平台> --session auto` 把裁决带给 %s。" % (d["id"], d["task"], d["agent"], d["agent"]))
+
+
+def cmd_dispute_list(c, args):
+    ds = [d for d in all_disputes(c) if args.all or d.get("state") in D_OPEN]
+    if args.task:
+        ds = [d for d in ds if d.get("task") == args.task]
+    if not ds:
+        print("（没有%s异议）" % ("" if args.all else "未结的"))
+    for d in ds:
+        print("- %s | %s | %s | %s | 第 %d/%d 轮 | %s%s" % (
+            d["id"], d["task"], d["agent"], d["state"], d.get("round", 1), d.get("max_rounds", DISPUTE_MAX_ROUNDS),
+            DISPUTE_KINDS.get(d.get("kind"), d.get("kind")), "（%s）" % d["resolution"] if d.get("resolution") else ""))
+
+
+def cmd_dispute_show(c, args):
+    d = load_dispute(c, args.id)
+    print("# %s  %s | %s | %s | 第 %d/%d 轮%s\n" % (
+        d["id"], d["task"], d["agent"], d["state"], d.get("round", 1), d.get("max_rounds", DISPUTE_MAX_ROUNDS),
+        " | %s" % d["resolution"] if d.get("resolution") else ""))
+    for e in d.get("entries", []):
+        print(read(disputes_dir(c) / d["id"] / e["file"]).strip())
+        print("\n---\n")
+
+
+def cmd_dispute(c, args):
+    {"open": cmd_dispute_open, "reply": cmd_dispute_reply, "escalate": cmd_dispute_escalate,
+     "rule": cmd_dispute_rule, "list": cmd_dispute_list, "show": cmd_dispute_show}[args.dcmd](c, args)
+
+
+OBJECTION_NOTE = """提异议：你觉得指令本身不对（有错、和共同约束或已有决定冲突、有明显更好的做法、和别的任务重复、风险太大或指令不清），不要默默照做，也不要自作主张改做别的。跑
+`python .collab/scripts/collab.py dispute open {task} --agent {agent} --kind wrong|conflict|better|duplicate|risk|unclear --text "理由和依据" --proposal "你建议怎么做"`
+（涉及红线或不可撤销操作的加 `--escalate` 直接请用户裁决），把进度里本任务的状态改为「有异议」并写上异议 ID，然后停下有争议的部分；不受影响的部分可以继续做。异议要有依据（哪条约束、哪个决定、哪个文件或命令输出），小的实现细节自己判断就行，不必提。"""
+
+
+def dispute_note(c, task, agent, since=None):
+    """开工指令里附上这个任务、这个 Agent 的异议近况：协调者的回应、用户的裁决。"""
+    out = []
+    for d in task_disputes(c, task, agent):
+        st = d.get("state")
+        if st == D_WAIT_AGENT:
+            e, txt = last_entry(c, d, ("revise", "rebut"))
+            out.append("你对本任务提的异议 %s，协调者已回应（%s），原文：\n\n%s\n\n看完后：同意就 `python .collab/scripts/collab.py "
+                       "dispute reply %s --as %s --action accept`，然后照回应做；仍然反对就 `--action object --text \"...\"`"
+                       "（现在是第 %d/%d 轮，超过就交用户仲裁）。"
+                       % (d["id"], COORD_ACTIONS.get(e["action"], "") if e else "", txt.strip(), d["id"], agent,
+                          d.get("round", 1), d.get("max_rounds", DISPUTE_MAX_ROUNDS)))
+        elif st in (D_WAIT_COORD, D_WAIT_USER):
+            out.append("你对本任务提的异议 %s 还在「%s」：有争议的部分先别做。" % (d["id"], st))
+        elif st in (D_RESOLVED, D_RULED):
+            t = from_iso(d.get("updated"))
+            if since and t and t < since:
+                continue
+            if st == D_RULED:
+                out.append("你对本任务提的异议 %s 已由用户裁决（%s）：%s\n按裁决执行，不要再就同一点提异议。"
+                           % (d["id"], RULE_SIDES.get(d["ruling"]["side"], ""), d["ruling"]["text"]))
+            elif d.get("resolution") == "协调者采纳异议":
+                _, txt = last_entry(c, d, ("adopt",))
+                out.append("你对本任务提的异议 %s 已被协调者采纳：\n\n%s" % (d["id"], txt.strip()))
+    return "\n\n".join(out)
+
+
+def last_launch_start(c, task, agent):
+    starts = [from_iso(r.get("start")) for r in ledger_runs(c)
+              if r.get("kind") == "launch" and r.get("task") == task and r.get("agent") == agent and r.get("start")]
+    starts = [s for s in starts if s]
+    return max(starts) if starts else None
+
+
+def raised_during(c, task, agent, started, run_id=""):
+    """这次运行期间工作者新提的异议或新一轮反对。被 launch 拉起时按 COLLAB_RUN_ID 认；平台没把环境变量传下去时按时间认。"""
+    out = []
+    since = started.replace(microsecond=0)
+    for d in task_disputes(c, task, agent):
+        for e in d.get("entries", []):
+            if e.get("by") != agent or e.get("action") not in ("open", "object"):
+                continue
+            t = from_iso(e.get("time"))
+            if (e.get("run") == run_id) if e.get("run") else (t and t > since):
+                out.append(d["id"])
+                break
+    return out
+
+
+def dispute_blockers(c, task, agent):
+    return ["%s 对 %s 有未结的异议 %s（%s）：%s" % (
+        d["agent"], task, d["id"], d["state"],
+        "先 `dispute reply` 回应" if d["state"] == D_WAIT_COORD else "等用户裁决后 `dispute rule` 记下")
+        for d in task_disputes(c, task, agent, D_BLOCKING)]
+
+
 # ---------- init ----------
 
-KEEP_EMPTY = {"progress", "locks", "comms", "dispatch", "results", "inbox", "runs", "checks"}
+KEEP_EMPTY = {"progress", "locks", "comms", "dispatch", "results", "inbox", "runs", "checks", "disputes"}
 
 
 def cmd_init(c, args):
@@ -2054,7 +2626,7 @@ def cmd_init(c, args):
                      and not n.lower().startswith("example")}
             if top == "inbox":
                 skip |= {n for n in names if (Path(d) / n).is_dir() and n not in ("coordinator", "user")}
-            elif top in ("runs", "results", "progress", "dispatch", "comms", "locks", "checks"):
+            elif top in ("runs", "results", "progress", "dispatch", "comms", "locks", "checks", "disputes"):
                 skip |= {n for n in names if (Path(d) / n).is_dir()}
         return skip
 
@@ -2115,6 +2687,7 @@ def main():
     p.add_argument("--worktree", action="store_true",
                    help="在 <仓库>-worktrees/<任务>-<ID> 开独立 git worktree（分支 collab/<任务>-<ID>）里运行，适合并行写")
     p.add_argument("--root", help="项目根目录（默认 .collab 的上级目录）")
+    p.add_argument("--force", action="store_true", help="该任务有未结异议（待协调者回应 / 待用户仲裁）时也照派")
     add_run_opts(p)
     p = sub.add_parser("runs", help="看运行账本")
     p.add_argument("--task")
@@ -2146,6 +2719,46 @@ def main():
     p.add_argument("run_id")
     p.add_argument("--reason", default="", help="为什么中止（写进账本和通知）")
     p.add_argument("--wait", type=float, default=15, help="等监督进程自己停下的秒数（默认 15），超时就直接杀进程")
+    p = sub.add_parser("related", help="找相关任务和它们进度里留下的要点（结论、坑、阻塞），派活前查重、开工前参考")
+    p.add_argument("task", nargs="?")
+    p.add_argument("--text", help="不给任务 ID 时，用一段任务描述去找")
+    p = sub.add_parser("dispute", help="异议：工作者对指令提意见，协调者回应，谈不拢交用户仲裁")
+    dsub = p.add_subparsers(dest="dcmd", required=True)
+    q = dsub.add_parser("open", help="工作者提异议")
+    q.add_argument("task")
+    q.add_argument("--agent", required=True, help="提异议的 Agent ID（就是你自己）")
+    q.add_argument("--kind", default="wrong", help="类型：" + "、".join("%s=%s" % kv for kv in DISPUTE_KINDS.items()))
+    q.add_argument("--text", help="理由和依据")
+    q.add_argument("--file", help="理由写在文件里时给路径")
+    q.add_argument("--proposal", help="你建议怎么做")
+    q.add_argument("--run", help="相关运行 ID（被 launch 拉起时自动取 COLLAB_RUN_ID）")
+    q.add_argument("--escalate", action="store_true", help="涉及红线或不可撤销操作：不等协调者，直接请用户裁决")
+    q.add_argument("--max-rounds", type=int, help="最多来回几轮（默认 %d）" % DISPUTE_MAX_ROUNDS)
+    q = dsub.add_parser("reply", help="回应：协调者 adopt/revise/rebut，工作者 accept/object/withdraw")
+    q.add_argument("id")
+    q.add_argument("--action", required=True, choices=list(COORD_ACTIONS) + list(AGENT_ACTIONS))
+    q.add_argument("--as", dest="by", help="发言人 ID（协调者默认取 COORDINATOR.md，工作者默认是提异议的人）")
+    q.add_argument("--text")
+    q.add_argument("--file")
+    q = dsub.add_parser("escalate", help="不再来回，直接请用户仲裁")
+    q.add_argument("id")
+    q.add_argument("--as", dest="by")
+    q.add_argument("--text", help="为什么要用户来定")
+    q.add_argument("--file")
+    q = dsub.add_parser("rule", help="记录用户的裁决（协调者代记，--text 写用户原话），并写入 DECISIONS.md")
+    q.add_argument("id")
+    q.add_argument("--side", required=True, choices=list(RULE_SIDES), help="worker=支持工作者，coordinator=支持协调者，other=另定方案")
+    q.add_argument("--text", help="用户的原话")
+    q.add_argument("--file")
+    q.add_argument("--source", help="出处，如「对话 2026-12-12 12:00」")
+    q.add_argument("--by", help="裁决人（默认「用户」）")
+    q.add_argument("--recorder", help="记录人（默认当前协调者）")
+    q.add_argument("--no-decision", action="store_true", help="不写 DECISIONS.md")
+    q = dsub.add_parser("list", help="列出未结异议（--all 含已结）")
+    q.add_argument("--all", action="store_true")
+    q.add_argument("--task")
+    q = dsub.add_parser("show", help="看一条异议的全部往来")
+    q.add_argument("id")
     p = sub.add_parser("version", help="打印版本和哈希；--check 核对其他副本（文件或目录，目录会递归找 collab.py）")
     p.add_argument("--check", nargs="*", help="要核对的 collab.py 文件或目录")
     p = sub.add_parser("init", help="把干净的 .collab 装到别的项目")
@@ -2156,7 +2769,7 @@ def main():
     c = find_collab(args.collab)
     {"status": cmd_status, "prompt": cmd_prompt, "launch": cmd_launch, "runs": cmd_runs, "retry": cmd_retry,
      "verify": cmd_verify, "lock": cmd_lock, "unlock": cmd_unlock, "init": cmd_init, "abort": cmd_abort,
-     "version": cmd_version,
+     "version": cmd_version, "related": cmd_related, "dispute": cmd_dispute,
      "_supervise": cmd_supervise}[args.cmd](c, args)
 
 
