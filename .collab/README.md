@@ -18,7 +18,8 @@
 | [results/](results/) | 产物，按 `<任务ID>/<AgentID>/` 放 | 对应 Agent |
 | [launchers.example.json](launchers.example.json) | 各平台拉起命令模板（复制为 launchers.json 后按本机修改），`collab.py launch` 读取 | 协调者 |
 | [checks/](checks/README.md) | 验收合约，`collab.py verify` 执行 | 协调者 |
+| [disputes/](disputes/README.md) | 工作者对指令的异议、协调者回应、用户裁决（`collab.py dispute` 写） | collab.py |
 | [runs/](runs/README.md) | 运行账本、日志（launch / retry / verify 自动写） | collab.py |
 | [templates/](templates/) | 进度、锁、消息、开工指令模板 | — |
 
-一眼看全局：`python .collab/scripts/collab.py status`。看最近的运行：`python .collab/scripts/collab.py runs --since 24h`。
+一眼看全局：`python .collab/scripts/collab.py status`。看最近的运行：`python .collab/scripts/collab.py runs --since 24h`。找相关任务和它们留下的要点：`python .collab/scripts/collab.py related T-001`。
