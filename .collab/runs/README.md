@@ -9,6 +9,7 @@
 | `snapshots/<运行ID>.json` | launch 时受保护文件的哈希，verify 用 |
 | `plans/<运行ID>.json` | 后台运行的完整命令（含开工指令），给监督进程用 |
 | `claims/<运行ID>.retry` | 谁续跑了这次运行，防两个 retry 同时拉起 |
+| `watch/<链ID>.json` | 看门狗（`launch --watch`）的状态和心跳：在管哪次运行、续了几次、在等什么；`watch/<链ID>.stop` 是停止请求 |
 
 结果有：正常结束、非零退出、超时（未完成，待检查）、没拉起来、被中断、额度/限流用完。
 
@@ -19,5 +20,7 @@
 - **登录失效**：`retry` 会被拒绝，先在本机重新登录，再加 `--force`。
 
 `retry` 续跑前查账本防重复：同一次运行只续一次（之后要续就对最新那次 retry），同一任务同一 Agent 正在跑或之后已有新运行时也拒绝；另在 `claims/<运行ID>.retry` 原子认领，两个 retry 同时开跑只有一个能拉起。确认情况后可加 `--force` 跳过这些检查。查看：`python .collab/scripts/collab.py runs --since 24h`。
+
+看门狗的事件（开始看守、判定中断、自动续跑、等额度恢复、完成、停下、放弃、接手）也记在 `YYYY-MM-DD.jsonl`，`kind` 为 `watch`，运行 ID 写成 `<链ID>~w<序号>`；它续跑出来的运行带 `watch_chain`。
 
 账本写失败只告警，不影响任务本身。日志和计划里有开工指令全文，项目要发给别人时不要带上本目录。

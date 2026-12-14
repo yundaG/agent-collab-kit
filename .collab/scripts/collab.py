@@ -12,6 +12,10 @@
   python .collab/scripts/collab.py retry <运行ID> [--session <会话ID>] [--force]    超时/网络中断后续跑
                                                           （额度用完到重置前、已续跑过、同任务正在跑、人工中止过时拒绝）
   python .collab/scripts/collab.py abort <运行ID> [--reason 方向不对]   人工中止：杀进程树、释放锁、记账、通知，挡住自动续跑
+  python .collab/scripts/collab.py launch T-001 codex --platform codex --background --watch [--max-retries 3]
+         [--watch-interval 5] [--stale-minutes 60] [--watch-hours 24]
+                                                          看门狗：意外中断自动续跑，额度用完等到点再续，连续失败超过 K 次写信给用户后停
+  python .collab/scripts/collab.py watch list | stop <链或运行ID> | adopt <链或运行ID>   看、停、接手看门狗
   python .collab/scripts/collab.py related T-001 | --text "任务描述"   找相关任务和它们留下的要点（结论、坑、阻塞）
   python .collab/scripts/collab.py dispute open T-001 --agent codex --kind wrong --text "理由" [--proposal "建议"] [--escalate]
   python .collab/scripts/collab.py dispute reply OBJ-T-001-1 --action adopt|revise|rebut|accept|object|withdraw --text "..."
@@ -41,13 +45,24 @@ STALE_HOURS = 4
 ACTIVE_STATES = ("进行中", "阻塞", "有异议")
 LOCK_MARGIN_MIN = 15          # 工作区锁的有效期 = 超时 + 这么多分钟
 DEFAULT_TIMEOUT = 3600
-KIT_VERSION = "3.2.0"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
+KIT_VERSION = "3.3.0"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
 # Windows：后台监督进程是 DETACHED_PROCESS（没有控制台），它再拉起的控制台程序（agy、codex、git 等）
 # 会各自弹出新的控制台窗口。所有子进程都加 CREATE_NO_WINDOW 静默运行（3.1.1）。
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
 ABORT_EXIT = 130              # 人工中止时 launch / retry 的退出码
 QUOTA_BLOCK_HOURS = 5         # 额度用完但没给重置时间的账号，这么久内不自动选它
 OUT_TAIL = 2000               # 证据里保留的输出尾部字符数
+# 看门狗（launch --watch，3.3.0）
+WATCH_INTERVAL_MIN = 5        # 检查间隔（分钟）：运行中查进度、写心跳；等额度时核对时间
+WATCH_STALE_MIN = 60          # 进度这么多分钟没变就判卡死（0 关闭）；平台可在 launchers 配 progress_stale_minutes
+WATCH_MAX_RETRIES = 3         # K：连续这么多次续跑都没有新进度，再断就放弃
+WATCH_MAX_RESUMES = 10        # 一条链最多自动续跑次数（有进展也算），防止无限跑
+WATCH_MAX_HOURS = 24          # 一条链不算等额度的总时长上限；等额度另有同样长的上限
+WATCH_RETRY_GAP_S = 60        # 续跑前先等这么久，连续失败时翻倍，不超过检查间隔
+QUOTA_BACKOFF_MIN = (15, 30, 60, 120, 240)   # 额度用完又没给重置时间时，第 n 次等多久（分钟），之后都按最后一个
+QUOTA_SLACK_S = 120           # 到了重置时间再多等一会儿（不超过检查间隔）
+DONE_STATES = ("待验收", "已交付")
+HUMAN_STATES = ("阻塞", "有异议", "暂停", "已移交")
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -452,6 +467,8 @@ def cmd_status(c, args):
 
     warnings = []
     runs = ledger_runs(c)
+    watches = all_watches(c)
+    watched = {w["chain"] for w in watches if w.get("state") in WATCH_ACTIVE and not watch_lost(w)}
     print("\n## 运行（runs/ 账本）")
     running = [r for r in runs if r.get("status") == "running"]
     for r in running:
@@ -481,6 +498,8 @@ def cmd_status(c, args):
             OUTCOME_TEXT.get(r.get("outcome"), r.get("outcome", "?")), r["run_id"], r.get("platform", r.get("kind", "")),
             "-" if r.get("exit_code") is None else r.get("exit_code"), age_text(from_iso(r.get("end") or r.get("ts"))),
             "" if not r.get("verdict") else " | 验收 %s" % r["verdict"]))
+        if r.get("watch_chain") in watched:
+            continue  # 看门狗在管，不用协调者动手
         if r.get("outcome") in ("timeout", "stalled") and not any(
                 x.get("retry_of") == r["run_id"] for x in runs):
             warnings.append("运行 %s %s：先看 progress/%s.md 再决定 `retry %s`" % (
@@ -495,6 +514,16 @@ def cmd_status(c, args):
         cfg, _ = load_launchers(c)
     except SystemExit:
         cfg = {}
+    shown = [w for w in watches if w.get("state") in WATCH_ACTIVE
+             or (from_iso(w.get("updated")) or now()) > now() - dt.timedelta(hours=24)]
+    if shown:
+        print("\n## 看门狗")
+        for w in shown:
+            print(watch_line(w))
+            lost = watch_lost(w)
+            if lost:
+                warnings.append("看门狗 %s（%s/%s）失联：%s。`collab.py watch adopt %s` 接手（会先确认平台进程已停），"
+                                "或 `watch stop %s` 自己处理" % (w["chain"], w.get("task"), w.get("agent"), lost, w["chain"], w["chain"]))
     if cfg.get("accounts"):
         print("\n## 账号额度")
         for g, members in cfg["accounts"].items():
@@ -1362,6 +1391,8 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of=""):
         "env": expand_env(spec.get("env")), "prompt_stdin": prompt_stdin, "events": spec.get("events", ""),
         "failover": bool(getattr(args, "failover", False)), "failover_tried": list(getattr(args, "failover_tried", None) or []),
         "account_group": group if args.platform in (groups.get(group) or []) else account_group(cfg, args.platform)[0],
+        "watch": getattr(args, "watch_info", None) or None,
+        "watch_chain": (getattr(args, "watch_info", None) or {}).get("chain", ""),
     }
 
 
@@ -1419,7 +1450,7 @@ def start_row(c, plan, extra=None):
     row = {k: plan.get(k) for k in ("run_id", "task", "agent", "platform", "model", "effort", "writing", "write_flag", "readonly",
                                  "root", "workdir", "branch", "prompt_file", "timeout", "idle_timeout", "retry_of", "session",
                                  "speed", "failover", "events", "account_group",
-                                 "background")}
+                                 "background", "watch_chain")}
     row.update(kind="launch", status="running", start=iso(now()), kit_version=KIT_VERSION)
     row.update(extra or {})
     ledger_append(c, row)
@@ -1485,6 +1516,15 @@ def write_notice(c, plan, row, box="coordinator"):
         "quota": "%s 的额度/限流用完，托管模式下已自动换到账号 %s 续跑（新开会话，发「继续」或整段重发），不用处理；"
                  "%s 的重置时间：%s。" % (plan["platform"], row.get("failover_to"), plan["platform"], reset_text(row)),
     }.get(outcome) if row.get("failover_to") else None
+    w = plan.get("watch") or {}
+    if not nxt and w and outcome == "quota":
+        nxt = ("%s 的额度/限流用完，本次运行已停。看门狗在管：重置时间 %s；到点后（解析不出就按 %s 分钟退避）自动续跑一次，"
+               "不用手动 retry，也不要反复 retry。要接手先 `collab.py watch stop %s`。"
+               % (plan["platform"], reset_text(row), "、".join(str(m) for m in QUOTA_BACKOFF_MIN[:4]), w.get("chain")))
+    if not nxt and outcome == "stalled" and row.get("stall_reason") == "progress":
+        nxt = ("进度文件里 %s 的段落连续 %s 分钟没有变化（日志也安静），按疑似卡死停止。先看日志末尾和 progress/%s.md；"
+               "如果只是 Agent 很久没写进度，看门狗续跑时会接着做，必要时调大 --stale-minutes。"
+               % (plan["task"], w.get("stale_min") or "?", plan["agent"]))
     nxt = nxt or {
         "aborted": "运行被人工中止（原因：%s）。人工中止优先：不要自动续跑，等用户或协调者决定下一步；确认要接着做再 "
                    "`collab.py retry %s --force`。" % (row.get("abort_reason") or "未写", plan["run_id"]),
@@ -1568,6 +1608,8 @@ def finish(c, plan, outcome, rc, started, log_path, lock_res, notify, state=None
             row["session_usage"] = state["usage"]
     if (state or {}).get("events_log"):
         row["events_log"] = state["events_log"]
+    if (state or {}).get("stall_reason"):
+        row["stall_reason"] = state["stall_reason"]
     if outcome == "aborted":
         try:
             row["abort_reason"] = json.loads(read(abort_marker(c, plan["run_id"]))).get("reason", "")
@@ -1639,13 +1681,14 @@ def exit_code(row):
 
 
 def run_streaming(argv, cwd, timeout, log_path, echo, idle_timeout=0, stdin_text=None, env=None, events="",
-                  abort_path=None, on_start=None, state=None):
+                  abort_path=None, on_start=None, state=None, check=None, check_every=0):
     """运行并把输出写进日志（echo 时同时打印）。返回 (结果, 退出码)。
 
     idle_timeout > 0：连续这么多秒没有任何输出就停掉，结果 stalled（疑似卡死）。
     stdin_text：指令经 stdin 传入（避开 Windows 命令行 32767 字符上限和引号问题）。
     events：输出是 JSONL 事件时的翻译器名（如 codex-json），原始事件另存 <日志>.jsonl。
-    abort_path：这个文件出现就杀掉进程树，结果 aborted（collab.py abort 写它）。"""
+    abort_path：这个文件出现就杀掉进程树，结果 aborted（collab.py abort 写它）。
+    check：每 check_every 秒调用一次 check(最后输出时间)，返回非空说明就按疑似卡死停（看门狗查进度用）。"""
     state = state if state is not None else {}
     translate = EVENT_TRANSLATORS.get(events)
     raw = open(str(log_path)[:-4] + ".jsonl", "ab") if translate else None
@@ -1707,6 +1750,14 @@ def run_streaming(argv, cwd, timeout, log_path, echo, idle_timeout=0, stdin_text
         t = threading.Thread(target=pump, daemon=True)
         t.start()
 
+        def close_pipes():
+            for s in (proc.stdin, None if t.is_alive() else proc.stdout):
+                try:
+                    if s:
+                        s.close()
+                except OSError:
+                    pass
+
         def stop(outcome, note=""):
             kill_tree(proc.pid)
             try:
@@ -1715,16 +1766,23 @@ def run_streaming(argv, cwd, timeout, log_path, echo, idle_timeout=0, stdin_text
                 pass
             proc.wait()
             t.join(5)
+            close_pipes()
             if note:
                 log.write(("\n[collab.py] %s\n" % note).encode("utf-8"))
             if raw:
                 raw.close()
             return outcome, None
 
+        next_check = time.time() + check_every if check else None
         try:
             while proc.poll() is None:
                 if abort_path and os.path.exists(abort_path):
                     return stop("aborted", "收到人工中止，已停止")
+                if next_check and time.time() >= next_check:
+                    next_check = time.time() + check_every
+                    why = check(last_out[0])
+                    if why:
+                        return stop("stalled", why)
                 if deadline and time.time() > deadline:
                     return stop("timeout")
                 if idle_timeout and time.time() - last_out[0] > idle_timeout:
@@ -1733,6 +1791,7 @@ def run_streaming(argv, cwd, timeout, log_path, echo, idle_timeout=0, stdin_text
         except KeyboardInterrupt:
             return stop("interrupted")
         t.join(10)
+        close_pipes()
         if raw:
             raw.close()
         return ("ok" if proc.returncode == 0 else "failed"), proc.returncode
@@ -1767,11 +1826,12 @@ def execute(c, plan, notify, echo=True):
     idle = plan.get("idle_timeout") or 0
     print("开始运行（超时 %s 秒%s，日志 %s）……\n" % (plan["timeout"], "，无输出 %s 秒判卡死" % idle if idle else "", log_path))
     state = {}
+    check, every = watch_check(c, plan, state)
     outcome, rc = run_streaming(
         plan["argv"], plan["workdir"], plan["timeout"], log_path, echo, idle,
         stdin_text=plan["prompt"] if plan.get("prompt_stdin") else None, events=plan.get("events", ""),
         env=dict(plan.get("env") or {}, COLLAB_RUN_ID=plan["run_id"], COLLAB_TASK=plan["task"], COLLAB_AGENT=plan["agent"]),
-        abort_path=str(abort_marker(c, plan["run_id"])), state=state,
+        abort_path=str(abort_marker(c, plan["run_id"])), state=state, check=check, check_every=every,
         on_start=lambda pid: ledger_append(c, {"run_id": plan["run_id"], "child_pid": pid}))
     if outcome == "stalled":
         print("\n连续 %s 秒没有输出，按疑似卡死停止。先看日志末尾和进度文件；长命令被误停的话 retry 时加大 --idle-timeout。" % idle)
@@ -1790,9 +1850,9 @@ def follow_failover(c, row, plan):
         tried = list(plan.get("failover_tried") or []) + [plan["platform"]]
         ns = argparse.Namespace(run_id=row["run_id"], platform=row["failover_to"], full=False, force=False,
                                 model=None, effort=None, speed=None, readonly=False, timeout=None, idle_timeout=None,
-                                background=False, notify=True, verify=plan.get("verify", False), wait_lock=5,
-                                session=None, dry_run=False, failover=True, failover_tried=tried,
-                                account_group=plan.get("account_group"))
+                                background=False, notify=not plan.get("watch"), verify=plan.get("verify", False),
+                                wait_lock=5, session=None, dry_run=False, failover=True, failover_tried=tried,
+                                account_group=plan.get("account_group"), watch_info=plan.get("watch"))
         print("\n===== 托管模式：在 %s 上续跑 %s =====" % (row["failover_to"], row["run_id"]))
         res = retry_run(c, ns)
         if not res:
@@ -1823,6 +1883,11 @@ def spawn_background(c, plan):
     else:
         proc = subprocess.Popen(cmd, start_new_session=True, **kw)
     out.close()
+    if plan.get("watch") or plan.get("watch_adopt"):
+        print("已转入后台，看门狗 PID %s（链 %s）。中断会自动续跑并写 inbox/coordinator/，放弃时写 inbox/user/；"
+              "现在可以结束本轮，不要轮询，也不要手动 retry。" % (proc.pid, (plan.get("watch") or {}).get("chain") or plan.get("watch_adopt")))
+        print("查看：python .collab/scripts/collab.py watch list；停：watch stop <链>")
+        return
     print("已转入后台，监督进程 PID %s。结束后会写 inbox/coordinator/ 并记入 runs/ 账本；现在可以结束本轮，不要轮询。" % proc.pid)
     print("查看：python .collab/scripts/collab.py runs --last 5")
 
@@ -1830,7 +1895,12 @@ def spawn_background(c, plan):
 def cmd_supervise(c, args):
     plan = json.loads(read(args.plan))
     plan["background"] = True
-    follow_failover(c, execute(c, plan, notify=True, echo=False), plan)
+    if plan.get("watch_adopt"):
+        watch_continue(c, plan["watch_adopt"])
+    elif plan.get("watch"):
+        watch_run(c, plan, echo=False)
+    else:
+        follow_failover(c, execute(c, plan, notify=True, echo=False), plan)
 
 
 def cmd_launch(c, args):
@@ -1841,6 +1911,14 @@ def cmd_launch(c, args):
             print("%s：\n%s" % ("警告（--dry-run）" if args.dry_run else "按 --force 照派，忽略", text))
         else:
             sys.exit("不派 %s 给 %s：\n%s\n（确认要派就加 --force）" % (args.task, args.agent, text))
+    wb = watch_blocker(c, args.task, args.agent)
+    if wb and not args.watch:
+        if args.dry_run or args.force:
+            print("%s：%s" % ("警告（--dry-run）" if args.dry_run else "按 --force 照派，忽略", wb))
+        else:
+            sys.exit(wb + "\n（确认要另派就加 --force）")
+    if args.watch:
+        args.watch_info = watch_params(c, args)
     plan = prepare(c, args)
     print_plan(plan, args.dry_run)
     spec = plan["spec"]
@@ -1851,9 +1929,17 @@ def cmd_launch(c, args):
         else:
             print("请把 %s 的内容整段粘贴到 %s 的会话里（等同 prompt 子命令）。" % (plan["prompt_file"], args.platform))
         return
+    if plan.get("watch"):
+        print_watch(plan["watch"])
     if args.dry_run:
         print("（--dry-run，未运行）")
         return
+    if plan.get("watch"):
+        watch_create(c, plan)
+        if args.background:
+            spawn_background(c, plan)
+            return
+        sys.exit(exit_code(watch_run(c, plan)))
     if args.background:
         spawn_background(c, plan)
         return
@@ -1873,6 +1959,12 @@ def cmd_runs(c, args):
         return
     for r in rows:
         start = from_iso(r.get("start") or r.get("ts"))
+        if r.get("kind") == "watch":
+            print("- %s | 看门狗 | %s | %s | %s/%s%s" % (
+                r["run_id"], WATCH_EVENT_TEXT.get(r.get("event"), r.get("event")), fmt(start) if start else "?",
+                r.get("task", ""), r.get("agent", ""),
+                "".join(" | %s %s" % (k, r[k]) for k in ("of_run", "new_run", "until", "reason") if r.get(k))))
+            continue
         if r.get("kind") == "verify":
             print("- %s | verify | %s | %s | 对照 %s" % (r["run_id"], r.get("verdict"), fmt(start) if start else "?",
                                                        r.get("of_run") or "无"))
@@ -1907,17 +1999,19 @@ def alive(r):
     return not start or (now() - start).total_seconds() <= limit
 
 
-def retry_blockers(c, prev, platform):
-    """查账本，返回不该续跑的理由列表：额度未重置、登录失效、已续跑过、同任务同 Agent 正在跑或已有更新的运行。"""
+def retry_blockers(c, prev, platform, quota_ok=False):
+    """查账本，返回不该续跑的理由列表：额度未重置、登录失效、已续跑过、同任务同 Agent 正在跑或已有更新的运行。
+
+    quota_ok：看门狗已按退避等过了，放行「额度用完但没给重置时间」这一条（其他检查照旧）。"""
     why = []
     if prev.get("outcome") == "aborted":
         why.append("这次运行是人工中止的（%s）。人工中止优先，不自动续跑；确认要接着做再加 --force" % (prev.get("abort_reason") or "没写原因"))
     if prev.get("outcome") == "quota" and platform == prev.get("platform"):
         at = from_iso(prev.get("reset_at"))
-        if not at:
+        if not at and not quota_ok:
             why.append("上次是 %s 额度/限流用完，错误里没给重置时间（%s）。确认额度已恢复后加 --force，或用 --platform 换平台"
                        % (platform, prev.get("error_line") or "见日志"))
-        elif now() < at:
+        elif at and now() < at:
             why.append("上次是 %s 额度/限流用完，%s 才重置，现在续跑只会再撞限额。到点再 retry，或用 --platform 换平台"
                        % (platform, fmt(at)))
     for b in dispute_blockers(c, prev.get("task"), prev.get("agent")):
@@ -1967,7 +2061,12 @@ def retry_run(c, args):
         sys.exit("%s 不是 launch 运行" % args.run_id)
     if prev.get("status") == "running":
         sys.exit("%s 还在运行（或监督进程已死但没写终态）；确认它已停止后再 retry" % args.run_id)
-    blockers = retry_blockers(c, prev, args.platform or prev["platform"])
+    watching = getattr(args, "watch_info", None)
+    if not watching and not args.force:
+        wb = watch_blocker(c, prev.get("task"), prev.get("agent"))
+        if wb:
+            sys.exit(wb + "\n（确认要自己续跑就加 --force）")
+    blockers = retry_blockers(c, prev, args.platform or prev["platform"], quota_ok=getattr(args, "quota_ok", False))
     if blockers:
         text = "\n".join("- " + b for b in blockers)
         if not args.force:
@@ -1994,7 +2093,8 @@ def retry_run(c, args):
                             failover=bool(args.failover or prev.get("failover")),
                             failover_tried=list(getattr(args, "failover_tried", None) or []),
                             account_group=getattr(args, "account_group", None) or prev.get("account_group"),
-                            session=args.session or (prev.get("session") if same_platform else "") or "")
+                            session=args.session or (prev.get("session") if same_platform else "") or "",
+                            watch_info=watching)
     if latest and not args.full:
         print("对方在上次运行后有进度（%s），发「继续」而不是整段重发。" % fmt(latest))
         prompt = CONTINUE_PROMPT.format(agent=agent, workdir=prev.get("workdir") or prev.get("root"), task=task,
@@ -2029,6 +2129,12 @@ def cmd_abort(c, args):
     监督进程已经不在时，由这里直接杀进程树、释放锁、写终态。"""
     r = find_run(c, args.run_id)
     if r.get("status") != "running":
+        w = next((w for w in all_watches(c) if w.get("state") in WATCH_ACTIVE and args.run_id in (w.get("runs") or [])), None)
+        if w:
+            request_watch_stop(c, w, "abort %s：%s" % (args.run_id, args.reason or "没写原因"))
+            print("%s 已经结束（%s），但看门狗 %s 还在管这个任务（%s），已让它停下，不再自动续跑。"
+                  % (args.run_id, OUTCOME_TEXT.get(r.get("outcome"), r.get("outcome")), w["chain"], WATCH_STATE_TEXT.get(w["state"])))
+            return
         sys.exit("%s 不在运行（%s），不用中止" % (args.run_id, OUTCOME_TEXT.get(r.get("outcome"), r.get("outcome"))))
     m = abort_marker(c, args.run_id)
     m.parent.mkdir(parents=True, exist_ok=True)
@@ -2057,6 +2163,633 @@ def cmd_abort(c, args):
     kn = kill_note(c, r.get("platform"))
     if kn:
         print("注意：" + kn)
+
+
+# ---------- 看门狗（launch --watch，3.3.0）----------
+# 不另起轮询进程：后台监督进程本来就是平台 CLI 的父进程，子进程一退出就知道。看门狗就是让它跑完一次后不退出，
+# 判断做完没有，没做完就续跑（retry_run，有进度发「继续」并续接会话），额度用完就等到点，连续没进展超过 K 次就写信给用户后停。
+# 状态（心跳）在 runs/watch/<链ID>.json，链ID = 第一次运行的运行ID；事件记进账本（kind=watch）。
+# 同一任务同一 Agent 只能有一个看门狗：locks/watch-<任务>-<Agent>.md，持有者是链ID。
+
+WATCH_ACTIVE = ("running", "waiting")
+WATCH_STATE_TEXT = {"running": "运行中", "waiting": "等待中", "done": "已完成", "stopped": "已停下", "gave_up": "已放弃"}
+WATCH_EVENT_TEXT = {"start": "开始看守", "interrupt": "判定中断", "resume": "自动续跑", "wait": "等额度恢复",
+                    "done": "任务完成，结束", "stopped": "停下", "gave_up": "放弃", "adopt": "接手"}
+WATCHES = {}                  # 本进程正在跑的看门狗：链ID → 状态 dict（运行中的检查回调和循环共用同一份）
+
+
+def watch_dir(c):
+    return runs_dir(c) / "watch"
+
+
+def watch_file(c, chain):
+    return watch_dir(c) / (chain + ".json")
+
+
+def watch_stop_file(c, chain):
+    return watch_dir(c) / (chain + ".stop")
+
+
+def load_watch(c, chain):
+    try:
+        return json.loads(read(watch_file(c, chain)))
+    except ValueError:
+        return None
+
+
+def save_watch(c, w):
+    w["updated"] = iso(now())
+    try:
+        write_json(watch_file(c, w["chain"]), w)
+    except OSError as e:
+        print("警告：看门狗心跳写入失败：%s" % e, file=sys.stderr)
+
+
+def all_watches(c):
+    out = []
+    for f in sorted(watch_dir(c).glob("*.json")) if watch_dir(c).exists() else []:
+        try:
+            out.append(json.loads(read(f)))
+        except ValueError:
+            continue
+    return out
+
+
+def watch_lock_name(task, agent):
+    return ("watch-" + re.sub(r"[^a-z0-9._-]+", "-", ("%s-%s" % (task, agent)).lower())).strip("-")[:120]
+
+
+def proc_info(pid):
+    """进程还在不在、什么时候启动的（epoch 秒）。查不到的项返回 None。用启动时间排除 PID 被别的进程复用。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None, None
+    if pid <= 0:
+        return None, None
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return (True if ctypes.get_last_error() == 5 else False), None  # 5 = 没权限，说明进程在
+            try:
+                code = wintypes.DWORD()
+                k32.GetExitCodeProcess(h, ctypes.byref(code))
+                ft = [wintypes.FILETIME() for _ in range(4)]
+                started = None
+                if k32.GetProcessTimes(h, *[ctypes.byref(x) for x in ft]):
+                    started = ((ft[0].dwHighDateTime << 32) | ft[0].dwLowDateTime) / 1e7 - 11644473600
+                return code.value == 259, started  # 259 = STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return None, None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False, None
+    except PermissionError:
+        return True, None
+    except OSError:
+        return None, None
+    try:
+        with open("/proc/%d/stat" % pid) as fh:
+            rest = fh.read().rsplit(")", 1)[1].split()
+        if rest[0] in ("Z", "X"):
+            return False, None
+        with open("/proc/stat") as fh:
+            btime = int(re.search(r"^btime (\d+)", fh.read(), re.M).group(1))
+        return True, btime + int(rest[19]) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, AttributeError, IndexError):
+        return True, None
+
+
+def pid_is_run_child(pid, run_start):
+    """账本里记的平台进程 PID 现在还是不是那个进程：活着且（查得到时）启动时间不早于运行开始。"""
+    alive, started = proc_info(pid)
+    if not alive:
+        return False
+    t0 = from_iso(run_start)
+    return started is None or not t0 or started >= t0.timestamp() - 5
+
+
+def mark_pid(w):
+    """记下当前进程的 PID 和启动时间，别人据此判断看门狗还在不在（启动时间对不上说明 PID 被复用了）。"""
+    w["pid"] = os.getpid()
+    w["pid_started"] = proc_info(w["pid"])[1]
+
+
+def watch_lost(w):
+    """看门狗是否失联：自称还在管，但进程不在了（或 PID 已被别的进程复用），或心跳太久没更新。返回说明或空串。
+    进程确认还在时不看心跳：它可能正在跑验收或排队等锁，一时没写心跳，不能当成失联去接手。"""
+    if w.get("state") not in WATCH_ACTIVE:
+        return ""
+    alive, started = proc_info(w.get("pid"))
+    if alive is False:
+        return "看门狗进程 %s 已不在" % w.get("pid")
+    if alive and started and w.get("pid_started") and abs(started - w["pid_started"]) > 2:
+        return "看门狗进程 %s 已不在（PID 已被别的进程复用）" % w.get("pid")
+    t = from_iso(w.get("updated"))
+    limit = 2 * (w.get("interval_min") or WATCH_INTERVAL_MIN) * 60 + 120
+    if alive and (started and w.get("pid_started")):
+        return ""
+    if alive:
+        limit = max(limit, 1800)  # 查不到启动时间，只能看心跳，放宽些
+    if t and (now() - t).total_seconds() > limit:
+        return "心跳 %s 没更新" % mins((now() - t).total_seconds())
+    return ""
+
+
+def watch_blocker(c, task, agent):
+    """这个任务和 Agent 有活着的看门狗时，返回一句说明（手动 launch / retry 会和它撞车）。"""
+    for w in all_watches(c):
+        if w.get("task") == task and w.get("agent") == agent and w.get("state") in WATCH_ACTIVE and not watch_lost(w):
+            return "看门狗 %s 正在管 %s 的 %s（%s，当前运行 %s），手动续跑会和它撞车。要接手先 `collab.py watch stop %s`" % (
+                w["chain"], agent, task, WATCH_STATE_TEXT.get(w["state"]), w.get("current"), w["chain"])
+    return ""
+
+
+def task_progress(c, agent, task):
+    """进度文件里本任务的段落：(状态, 更新时间, 段落哈希)。没有这一段返回 ("", None, "")。
+    哈希用来判断有没有新进展（Agent 忘了改「更新时间」也算得出来）。"""
+    text = read(c / "progress" / (agent + ".md"))
+    st, t, bodies = "", None, []
+    for part in re.split(r"^## +", text, flags=re.M)[1:]:
+        title, _, body = part.partition("\n")
+        title = title.strip()
+        m = TASK_ID_RE.match(title)
+        if (m.group(1) if m else (title.split()[0] if title else "")) != task:
+            continue
+        bodies.append(part.strip())
+        fl = fields(body)
+        pt = parse_time(fl.get("更新时间", ""))
+        if not t or (pt and pt >= t):
+            st, t = first_state(fl.get("状态", "")), pt or t
+    h = hashlib.sha256("\n".join(bodies).encode("utf-8")).hexdigest()[:16] if bodies else ""
+    return st, t, h
+
+
+def watch_params(c, args):
+    """launch --watch 的参数 → 存进 plan["watch"]，链ID 等到 prepare 定了运行ID 再填。"""
+    try:
+        spec = platform_cfg(load_launchers(c)[0], args.platform) or {}
+    except SystemExit:
+        spec = {}
+    stale = args.stale_minutes if args.stale_minutes is not None else spec.get("progress_stale_minutes", WATCH_STALE_MIN)
+    return {"chain": "", "interval_min": max(args.watch_interval, 0.01), "stale_min": float(stale or 0),
+            "max_retries": max(int(args.max_retries), 0), "max_hours": float(args.watch_hours),
+            "verify": bool(args.verify), "failover": bool(args.failover)}
+
+
+def print_watch(wp):
+    print("看门狗：每 %s 分钟检查一次；%s；连续 %d 次续跑都没有新进度就放弃；一条链最多续 %d 次、%s 小时（等额度另算，最多 %s 小时）"
+          % (wp["interval_min"], "进度 %s 分钟没变判卡死" % wp["stale_min"] if wp["stale_min"] else "不按进度判卡死",
+             wp["max_retries"], WATCH_MAX_RESUMES, wp["max_hours"], wp["max_hours"]))
+
+
+def watch_create(c, plan):
+    """拿看门狗锁、写第一份心跳。已有活着的看门狗时退出。"""
+    wp = plan["watch"]
+    wp["chain"] = plan["watch_chain"] = plan["run_id"]
+    res = watch_lock_name(plan["task"], plan["agent"])
+    ok, msg = acquire_lock(c, res, plan["run_id"], plan["task"], wp["max_hours"] * 2 + 1,
+                           "看门狗：自动续跑 %s 的 %s" % (plan["agent"], plan["task"]), run_id=plan["run_id"])
+    if not ok:
+        lost = [w for w in all_watches(c) if w.get("task") == plan["task"] and w.get("agent") == plan["agent"]
+                and watch_lost(w)]
+        sys.exit("这个任务已经有看门狗：%s%s" % (msg, "\n它看起来已失联（%s），可以 `collab.py watch adopt %s` 接手，或 `watch stop %s` 后再派"
+                                            % (watch_lost(lost[-1]), lost[-1]["chain"], lost[-1]["chain"]) if lost else ""))
+    w = dict(wp, task=plan["task"], agent=plan["agent"], platform=plan["platform"], lock=res, state="running",
+             started=iso(now()), current=plan["run_id"], runs=[plan["run_id"]], resumes=0, fails=0, quota_waits=0,
+             quota_wait_s=0, seq=0, history=[], next="", note="")
+    mark_pid(w)
+    save_watch(c, w)
+    return w
+
+
+def watch_event(c, w, event, **kw):
+    w["seq"] = w.get("seq", 0) + 1
+    row = {"run_id": "%s~w%d" % (w["chain"], w["seq"]), "kind": "watch", "chain": w["chain"], "task": w["task"],
+           "agent": w["agent"], "event": event, "start": iso(now())}
+    row.update({k: v for k, v in kw.items() if v not in (None, "")})
+    ledger_append(c, row)
+    save_watch(c, w)
+
+
+def watch_check(c, plan, state):
+    """运行中每个检查间隔调一次：写心跳；进度 M 分钟没变（能流式输出的平台还要日志也安静）就让 run_streaming 停掉。
+    不是看门狗的运行返回 (None, 0)。"""
+    wp = plan.get("watch")
+    if not wp:
+        return None, 0
+    w = WATCHES.get(wp.get("chain"))
+    stale_s = (wp.get("stale_min") or 0) * 60
+    seen = [task_progress(c, plan["agent"], plan["task"])[2]]
+    changed = [time.time()]
+
+    def check(last_out):
+        st, t, h = task_progress(c, plan["agent"], plan["task"])
+        if h != seen[0]:
+            seen[0], changed[0] = h, time.time()
+        last = changed[0]
+        if t and time.time() + 300 >= t.timestamp() > last:
+            last = t.timestamp()
+        if w is not None:
+            w.update(state="running", current=plan["run_id"],
+                     last_progress=iso(dt.datetime.fromtimestamp(last).astimezone()))
+            save_watch(c, w)
+        if not stale_s or time.time() - last <= stale_s:
+            return ""
+        if plan.get("idle_timeout") and time.time() - last_out < IDLE_THINK_S:
+            return ""  # 能流式输出的平台还在出输出：在干活，只是没写进度
+        state["stall_reason"] = "progress"
+        return "进度文件里 %s 的段落 %s 没有变化，按疑似卡死停止" % (plan["task"], mins(time.time() - last))
+
+    return check, wp["interval_min"] * 60
+
+
+def watch_sleep(c, w, until, why):
+    """等到 until（墙钟，电脑睡眠醒来也对得上）；期间每几秒看一次停止标记，每个检查间隔写一次心跳。被要求停下返回 False。"""
+    w.update(state="waiting", next=iso(until), note=why)
+    save_watch(c, w)
+    beat = time.time()
+    while True:
+        if watch_stop_file(c, w["chain"]).exists():
+            return False
+        left = (until - now()).total_seconds()
+        if left <= 0:
+            break
+        if time.time() - beat >= w["interval_min"] * 60:
+            save_watch(c, w)
+            beat = time.time()
+        time.sleep(min(5.0, max(left, 0.05)))
+    w.update(state="running", next="", note="")
+    save_watch(c, w)
+    return True
+
+
+def quota_free_at(c, w, row):
+    """额度用完后什么时候再试、在哪个平台试：(时间, 平台, 说明)。托管模式（--failover）取账号组里最早能用的账号。"""
+    n = w.get("quota_waits", 0)
+    slack = min(QUOTA_SLACK_S, w["interval_min"] * 60)
+    platforms = [row.get("platform")]
+    if w.get("failover"):
+        try:
+            cfg, _ = load_launchers(c)
+            platforms = account_group(cfg, row.get("platform"))[1] or platforms
+        except SystemExit:
+            pass
+    runs = ledger_runs(c)
+    best = None
+    for p in platforms:
+        done = [r for r in runs if r.get("kind") == "launch" and r.get("platform") == p and r.get("status") == "done"]
+        last = done[-1] if done else {}
+        if last.get("outcome") != "quota":
+            at, why = now(), "%s 没有额度用完的记录" % p
+        elif from_iso(last.get("reset_at")):
+            at = from_iso(last["reset_at"]) + dt.timedelta(seconds=slack)
+            why = "%s 的重置时间 %s" % (p, reset_text(last))
+        else:
+            m = QUOTA_BACKOFF_MIN[min(n, len(QUOTA_BACKOFF_MIN) - 1)]
+            at = (from_iso(last.get("end")) or now()) + dt.timedelta(minutes=m)
+            why = "%s 没给重置时间，按退避等 %s 分钟（第 %d 次）" % (p, m, n + 1)
+        if best is None or at < best[0]:
+            best = (at, p, why)
+    return best
+
+
+def watch_decide(c, w, row):
+    """看一次运行的终态，决定看门狗下一步：(动作, 说明)。动作：done / stop / resume / wait_quota。"""
+    outcome, eclass = row.get("outcome"), row.get("error_class")
+    st = task_progress(c, w["agent"], w["task"])[0]
+    if outcome == "aborted":
+        return "stop", "运行被人工中止（%s），人工中止优先，不自动续跑" % (row.get("abort_reason") or "没写原因")
+    if outcome == "interrupted" and not row.get("error_line"):
+        return "stop", "运行被手动中断（Ctrl+C），不自动续跑"
+    if st in DONE_STATES:
+        return "done", "进度里 %s 的状态是「%s」" % (w["task"], st)
+    if outcome == "disputed" or st == "有异议" or dispute_blockers(c, w["task"], w["agent"]):
+        return "stop", "%s 对指令提了异议，等协调者回应或用户仲裁，原指令不再续跑" % w["agent"]
+    if st in HUMAN_STATES:
+        return "stop", "进度里 %s 的状态是「%s」，要等人处理，续跑没用" % (w["task"], st)
+    if outcome == "launch_failed":
+        return "stop", "平台没拉起来（路径、登录、参数或工作区锁的问题），续跑也一样"
+    if eclass == "auth":
+        return "stop", "看起来是 %s 登录失效（%s），要先在本机重新登录" % (row.get("platform"), row.get("error_line") or "见日志")
+    if outcome == "quota":
+        return "wait_quota", "%s 额度/限流用完" % row.get("platform")
+    if outcome == "ok":
+        if not st:
+            return "stop", "正常结束，但进度文件里没有 %s 的段落，判断不了做完没有，交给协调者看" % w["task"]
+        return "resume", "平台正常退出，但进度里 %s 仍是「%s」，没做完" % (w["task"], st)
+    return "resume", "%s%s" % (OUTCOME_TEXT.get(outcome, outcome or "没有终态"),
+                               "（%s）" % ERROR_CLASS_TEXT.get(eclass, eclass) if eclass else "")
+
+
+def request_watch_stop(c, w, reason):
+    write_json(watch_stop_file(c, w["chain"]), {"reason": reason, "time": iso(now())})
+
+
+def watch_notice(c, w, row, box, label, need, lines=()):
+    name = "%s-watch-%s-%s-%s.md" % (now().strftime("%Y%m%d-%H%M%S"), w["task"], w["agent"], label)
+    eclass = row.get("error_class")
+    body = "\n".join([
+        "# %s %s 看门狗：%s" % (w["task"], w["agent"], label),
+        "",
+        "> 由 collab.py 看门狗自动写入，不是 Agent 或用户写的。",
+        "",
+        "- 发件人：collab.py 看门狗",
+        "- 收件人：%s" % box,
+        "- 时间：%s" % fmt(now()),
+        "- 任务：%s，Agent：%s" % (w["task"], w["agent"]),
+        "- 看门狗链：%s（停：`collab.py watch stop %s`）" % (w["chain"], w["chain"]),
+        "- 这次运行：%s，平台 %s，结果 %s%s" % (row.get("run_id"), row.get("platform"),
+                                         OUTCOME_TEXT.get(row.get("outcome"), row.get("outcome")),
+                                         "，%s（命中：%s）" % (ERROR_CLASS_TEXT.get(eclass, eclass), row.get("error_line"))
+                                         if eclass and row.get("error_line") else ("，%s" % ERROR_CLASS_TEXT.get(eclass, eclass) if eclass else "")),
+        "- 自动续跑：已续 %d 次（上限 %d）；连续没有新进度 %d 次（K=%d）；等过额度 %d 次" % (
+            w.get("resumes", 0), WATCH_MAX_RESUMES, w.get("fails", 0), w["max_retries"], w.get("quota_waits", 0)),
+    ] + ["- " + l for l in lines] + [
+        "- 验收：%s" % (row.get("verdict") or "未跑"),
+        "- 会话：%s" % (row.get("session") or "未取到"),
+        "- 日志：%s" % (row.get("log") or ""),
+        "- 需要对方做什么：%s" % need,
+        "",
+        "日志末尾：",
+        "",
+        "```",
+        tail(read_tail(row.get("log"), 20000), 1500),
+        "```",
+        "",
+    ])
+    try:
+        d = c / "inbox" / box
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text(body, encoding="utf-8")
+        print("已通知%s：%s" % ("协调者" if box == "coordinator" else "用户", d / name))
+    except OSError as e:
+        print("警告：看门狗通知写入失败：%s" % e, file=sys.stderr)
+
+
+def watch_end(c, w, row, state, event, reason, label, need, boxes=("coordinator",), lines=()):
+    w.update(state=state, next="", note=reason)
+    watch_event(c, w, event, of_run=row.get("run_id"), reason=reason)
+    for box in boxes:
+        watch_notice(c, w, row, box, label, need, lines)
+    ok, msg = release_lock(c, w.get("lock") or watch_lock_name(w["task"], w["agent"]), w["chain"], force=True)
+    try:
+        watch_stop_file(c, w["chain"]).unlink()
+    except OSError:
+        pass
+    print("\n看门狗%s：%s" % (WATCH_STATE_TEXT.get(state, state), reason))
+    return row
+
+
+def watch_history_lines(w):
+    out = []
+    for i, h in enumerate(w.get("history") or [], 1):
+        out.append("第 %d 次：%s，%s%s" % (i, h.get("run"), OUTCOME_TEXT.get(h.get("outcome"), h.get("outcome")),
+                                         "，有新进度" if h.get("progressed") else "，没有新进度"))
+    return out
+
+
+def watch_resume(c, w, row, platform=None, quota_ok=False):
+    """续跑一次。返回 (终态行, 空串)，或 (None, 被拒的原因)。"""
+    w["mark"] = task_progress(c, w["agent"], w["task"])[2]
+    wp = {k: w.get(k) for k in ("chain", "interval_min", "stale_min", "max_retries", "max_hours", "verify", "failover")}
+    ns = argparse.Namespace(run_id=row["run_id"], platform=platform, full=False, force=False, model=None, effort=None,
+                            speed=None, readonly=False, timeout=None, idle_timeout=None, background=False, notify=False,
+                            verify=w.get("verify", False), wait_lock=5, session=None, dry_run=False,
+                            failover=w.get("failover", False), failover_tried=[], account_group=None,
+                            watch_info=wp, quota_ok=quota_ok)
+    try:
+        res = retry_run(c, ns)
+    except SystemExit as e:
+        return None, str(e.code if e.code is not None else "")
+    if not res:
+        return None, "续跑没有返回结果"
+    return res[0], ""
+
+
+def watch_run(c, plan, echo=True):
+    """看门狗的第一次运行（launch --watch 在前台，或后台监督进程里）。返回最后一次运行的终态行。"""
+    chain = plan["watch"]["chain"]
+    w = load_watch(c, chain) or watch_create(c, plan)
+    w.update(state="running", mark=task_progress(c, plan["agent"], plan["task"])[2])
+    mark_pid(w)
+    WATCHES[chain] = w
+    watch_event(c, w, "start", of_run=plan["run_id"],
+                reason="间隔 %s 分钟，%s，K=%d" % (w["interval_min"], "进度 %s 分钟没变判卡死" % w["stale_min"] if w["stale_min"] else "不按进度判卡死", w["max_retries"]))
+    try:
+        row = follow_failover(c, execute(c, plan, notify=False, echo=echo), plan)
+        return watch_loop(c, w, row)
+    except KeyboardInterrupt:
+        return watch_interrupted(c, w)
+
+
+def watch_interrupted(c, w):
+    row = find_run(c, w["current"])
+    return watch_end(c, w, row, "stopped", "stopped", "看门狗被手动中断（Ctrl+C）", "已停下",
+                     "看门狗被手动停了，不再自动续跑；运行 %s 的结果见上。" % row["run_id"])
+
+
+def watch_continue(c, chain):
+    """watch adopt 之后接着跑看门狗循环。"""
+    w = load_watch(c, chain)
+    if not w:
+        sys.exit("没有看门狗 %s" % chain)
+    w.update(state="running")
+    mark_pid(w)
+    WATCHES[chain] = w
+    save_watch(c, w)
+    try:
+        return watch_loop(c, w, find_run(c, w["current"]))
+    except KeyboardInterrupt:
+        return watch_interrupted(c, w)
+
+
+def watch_loop(c, w, row):
+    chain = w["chain"]
+    while True:
+        row = find_run(c, row["run_id"])
+        w["current"] = row["run_id"]
+        if row["run_id"] not in w.setdefault("runs", []):
+            w["runs"].append(row["run_id"])
+        cur = task_progress(c, w["agent"], w["task"])[2]
+        progressed = bool(cur) and cur != w.get("mark")
+        w["mark"] = cur
+        action, why = watch_decide(c, w, row)
+        if action == "done":
+            return watch_end(c, w, row, "done", "done", why, "完成",
+                             "看 progress/%s.md 的交付段落%s，再决定验收。" % (w["agent"], "和验收结果" if row.get("verdict") else ""))
+        stop = watch_stop_file(c, chain)
+        if stop.exists():
+            try:
+                why = json.loads(read(stop)).get("reason") or "没写原因"
+            except ValueError:
+                why = "没写原因"
+            return watch_end(c, w, row, "stopped", "stopped", "收到停止请求（%s）" % why, "已停下",
+                             "看门狗已停，不再自动续跑；这次运行 %s 的结果见上，接下来由协调者决定。" % row["run_id"])
+        if action == "stop":
+            boxes = ("coordinator", "user") if row.get("outcome") == "launch_failed" or row.get("error_class") == "auth" \
+                else () if row.get("outcome") == "aborted" else ("coordinator",)   # 中止的通知 finish 已经写过
+            return watch_end(c, w, row, "stopped", "stopped", why, "停下等人",
+                             "看门狗不再自动续跑：%s。处理完后需要的话自己 `collab.py retry %s`。" % (why, row["run_id"]), boxes)
+        active = (now() - from_iso(w["started"])).total_seconds() - w.get("quota_wait_s", 0)
+        if action == "wait_quota":
+            at, platform, how = quota_free_at(c, w, row)
+            left = w["max_hours"] * 3600 - w.get("quota_wait_s", 0)
+            if (at - now()).total_seconds() > left:
+                return watch_end(c, w, row, "gave_up", "gave_up", "额度要到 %s 才恢复，超过看门狗最长等额度时间（还剩 %s）"
+                                 % (fmt(at), mins(max(left, 0))), "放弃",
+                                 "额度恢复太晚，看门狗不等了。到点后自己 `collab.py retry %s`，或换平台。" % row["run_id"],
+                                 ("coordinator", "user"), watch_history_lines(w))
+            watch_event(c, w, "wait", of_run=row["run_id"], until=iso(at), reason=how)
+            print("\n看门狗：%s，等到 %s 再续跑（%s）。" % (why, fmt(at), how))
+            t0 = time.time()
+            ok = watch_sleep(c, w, at, "等额度恢复：%s" % how)
+            w["quota_wait_s"] = w.get("quota_wait_s", 0) + int(time.time() - t0)
+            w["quota_waits"] = w.get("quota_waits", 0) + 1
+            if not ok:
+                continue
+            new, refused = watch_resume(c, w, row, platform=platform if platform != row.get("platform") else None,
+                                        quota_ok=True)
+        else:
+            w.setdefault("history", []).append({"run": row["run_id"], "outcome": row.get("outcome"), "progressed": progressed})
+            w["fails"] = 0 if progressed else w.get("fails", 0) + 1
+            limit = ""
+            if w["fails"] > w["max_retries"]:
+                limit = "连续 %d 次中断都没有新进度（K=%d）" % (w["fails"], w["max_retries"])
+            elif w.get("resumes", 0) >= WATCH_MAX_RESUMES:
+                limit = "已经自动续跑 %d 次，到了上限" % w["resumes"]
+            elif active > w["max_hours"] * 3600:
+                limit = "这条链已经跑了 %s（不算等额度），超过 %s 小时上限" % (mins(active), w["max_hours"])
+            if limit:
+                return watch_end(c, w, row, "gave_up", "gave_up", "%s；最后一次：%s" % (limit, why), "连续失败放弃",
+                                 "看门狗已放弃自动续跑。看下面每次怎么断的和日志末尾，判断是任务本身的问题（拆小、改指令）、"
+                                 "平台问题（换平台、调大超时）还是环境问题，再决定是否 `collab.py retry %s`。" % row["run_id"],
+                                 ("coordinator", "user"), watch_history_lines(w))
+            gap = min(WATCH_RETRY_GAP_S * 2 ** max(0, w["fails"] - 1), w["interval_min"] * 60) if w["fails"] else \
+                min(10, w["interval_min"] * 60)
+            watch_event(c, w, "interrupt", of_run=row["run_id"], reason=why)
+            watch_notice(c, w, row, "coordinator", "中断已自动续跑",
+                         "不用手动 retry，看门狗在管：约 %s 后续跑（有进度发「继续」并续接会话，没有才整段重发）。"
+                         "要接手先 `collab.py watch stop %s`。" % (mins(gap), chain),
+                         ["判定：%s；%s" % (why, "这次有新进度" if progressed else "这次没有新进度")])
+            if not watch_sleep(c, w, now() + dt.timedelta(seconds=gap), "续跑前等待"):
+                continue
+            w["resumes"] = w.get("resumes", 0) + 1
+            new, refused = watch_resume(c, w, row)
+        if new is None:
+            return watch_end(c, w, row, "stopped", "stopped", "续跑被拒：%s" % refused.strip(), "让路",
+                             "看门狗想续跑但被拦下（多半是协调者已经手动 launch / retry，或有人认领了续跑），看门狗让路，不再管这个任务。")
+        watch_event(c, w, "resume", of_run=row["run_id"], new_run=new["run_id"])
+        row = new
+
+
+def find_watch(c, key):
+    ws = all_watches(c)
+    for w in reversed(ws):
+        if key == w.get("chain") or key in (w.get("runs") or []):
+            return w
+    hits = [w for w in ws if w.get("task") == key]
+    if hits:
+        return hits[-1]
+    sys.exit("没找到看门狗 %s（用链ID、链里任一运行ID或任务ID；`collab.py watch list --all` 查看）" % key)
+
+
+def cmd_watch(c, args):
+    {"list": cmd_watch_list, "stop": cmd_watch_stop, "adopt": cmd_watch_adopt}[args.wcmd](c, args)
+
+
+def watch_line(w):
+    lost = watch_lost(w)
+    return "- %s | %s/%s | %s%s | 当前运行 %s | 续跑 %d 次，连续无进展 %d/%d | 心跳 %s%s%s" % (
+        w["chain"], w.get("task"), w.get("agent"), WATCH_STATE_TEXT.get(w.get("state"), w.get("state")),
+        "（%s，到 %s）" % (w.get("note"), fmt(from_iso(w["next"]))) if w.get("next") and from_iso(w["next"]) else
+        ("（%s）" % w["note"] if w.get("note") else ""),
+        w.get("current"), w.get("resumes", 0), w.get("fails", 0), w.get("max_retries", WATCH_MAX_RETRIES),
+        age_text(from_iso(w.get("updated"))), "  [失联：%s]" % lost if lost else "",
+        "" if w.get("state") in WATCH_ACTIVE or not w.get("note") else "")
+
+
+def cmd_watch_list(c, args):
+    ws = all_watches(c)
+    if not args.all:
+        ws = [w for w in ws if w.get("state") in WATCH_ACTIVE
+              or (from_iso(w.get("updated")) or now()) > now() - dt.timedelta(hours=24)]
+    if not ws:
+        print("（没有看门狗）")
+        return
+    for w in ws:
+        print(watch_line(w))
+
+
+def cmd_watch_stop(c, args):
+    w = find_watch(c, args.key)
+    if w.get("state") not in WATCH_ACTIVE:
+        sys.exit("看门狗 %s 已经%s" % (w["chain"], WATCH_STATE_TEXT.get(w.get("state"), w.get("state"))))
+    reason = args.reason or "协调者接手"
+    lost = watch_lost(w)
+    if lost:
+        w.update(state="stopped", next="", note=reason)
+        watch_event(c, w, "stopped", of_run=w.get("current"), reason="%s（看门狗已失联：%s）" % (reason, lost))
+        release_lock(c, w.get("lock") or watch_lock_name(w["task"], w["agent"]), w["chain"], force=True)
+        print("看门狗 %s 已失联（%s），直接记为停下并释放它的锁。当前运行 %s 如果还显示运行中，先看日志再决定 abort。"
+              % (w["chain"], lost, w.get("current")))
+        return
+    request_watch_stop(c, w, reason)
+    print("已请求看门狗 %s 停下（%s）。在等待的会立刻停；正在跑的运行 %s 会照常跑完，之后不再自动续跑。"
+          "要连当前运行一起停，再 `collab.py abort %s`。" % (w["chain"], reason, w.get("current"), w.get("current")))
+
+
+def cmd_watch_adopt(c, args):
+    """看门狗进程死了（重启、注销、被结束）：确认平台进程也停了（还在就杀掉，不会两个会话同时改一个工作区），
+    补记中断、接管锁，再接着跑看门狗循环。"""
+    w = find_watch(c, args.key)
+    if w.get("state") not in WATCH_ACTIVE:
+        sys.exit("看门狗 %s 已经%s，不用接手；要接着做就 retry 或重新 launch --watch" % (w["chain"], WATCH_STATE_TEXT.get(w.get("state"))))
+    lost = watch_lost(w)
+    if not lost and not args.force:
+        sys.exit("看门狗 %s 还活着（PID %s，心跳 %s）；确认它已不在再加 --force" % (w["chain"], w.get("pid"), age_text(from_iso(w.get("updated")))))
+    r = find_run(c, w["current"])
+    if r.get("status") == "running":
+        pid = r.get("child_pid")
+        if pid and pid_is_run_child(pid, r.get("start")):
+            print("平台进程 %s 还在跑（监督进程没了，它成了孤儿），先停掉，免得两个会话同时改同一个工作区。" % pid)
+            kill_tree(pid)
+        elif pid:
+            print("平台进程 %s 已经不在（或 PID 已被别的进程复用），不动它。" % pid)
+        sup = r.get("pid")
+        if sup and sup != os.getpid() and pid_is_run_child(sup, r.get("start")):
+            kill_tree(sup)
+        if r.get("lock"):
+            ok, msg = release_lock(c, r["lock"], r.get("agent", ""), force=True)
+            print(msg)
+        end = now()
+        ledger_append(c, {"run_id": r["run_id"], "status": "done", "outcome": "interrupted", "exit_code": None,
+                          "end": iso(end), "duration_s": int((end - (from_iso(r.get("start")) or end)).total_seconds()),
+                          "error_line": "监督进程失联，看门狗接手（%s）" % lost})
+    acquire_lock(c, w.get("lock") or watch_lock_name(w["task"], w["agent"]), w["chain"], w["task"],
+                 w.get("max_hours", WATCH_MAX_HOURS) * 2 + 1, "看门狗：自动续跑 %s 的 %s" % (w["agent"], w["task"]),
+                 steal=True, run_id=w["chain"])
+    w.update(state="running", adopted=w.get("adopted", 0) + 1)
+    mark_pid(w)
+    watch_event(c, w, "adopt", of_run=r["run_id"], reason=lost or "--force")
+    print("已接手看门狗 %s（%s）。" % (w["chain"], lost or "--force"))
+    if args.foreground:
+        row = watch_continue(c, w["chain"])
+        sys.exit(exit_code(row))
+    spawn_background(c, {"run_id": w["chain"] + "-adopt-%d" % w["adopted"], "root": r.get("root") or str(c.parent),
+                         "watch_adopt": w["chain"]})
 
 
 # ---------- version ----------
@@ -2687,8 +3420,32 @@ def main():
     p.add_argument("--worktree", action="store_true",
                    help="在 <仓库>-worktrees/<任务>-<ID> 开独立 git worktree（分支 collab/<任务>-<ID>）里运行，适合并行写")
     p.add_argument("--root", help="项目根目录（默认 .collab 的上级目录）")
-    p.add_argument("--force", action="store_true", help="该任务有未结异议（待协调者回应 / 待用户仲裁）时也照派")
+    p.add_argument("--force", action="store_true",
+                   help="该任务有未结异议（待协调者回应 / 待用户仲裁）或有看门狗在管时也照派")
+    p.add_argument("--watch", action="store_true",
+                   help="看门狗：意外中断（进程退出没做完、进度长时间不动）自动续跑，额度用完等到点再续，"
+                        "连续没进展超过 --max-retries 次就写信给用户后停。一般和 --background 一起用")
+    p.add_argument("--watch-interval", type=float, default=WATCH_INTERVAL_MIN, help="看门狗检查间隔（分钟，默认 %d）" % WATCH_INTERVAL_MIN)
+    p.add_argument("--stale-minutes", type=float,
+                   help="进度文件里本任务这么多分钟没变就判卡死（默认用 launchers 的 progress_stale_minutes，再没有是 %d；0 关闭）"
+                        % WATCH_STALE_MIN)
+    p.add_argument("--max-retries", type=int, default=WATCH_MAX_RETRIES,
+                   help="K：连续这么多次续跑都没有新进度，再断就放弃（默认 %d；有新进度会清零，另有总共 %d 次的上限）"
+                        % (WATCH_MAX_RETRIES, WATCH_MAX_RESUMES))
+    p.add_argument("--watch-hours", type=float, default=WATCH_MAX_HOURS,
+                   help="一条链最长跑多久（小时，不算等额度，默认 %d）；等额度另算，上限也是这么久" % WATCH_MAX_HOURS)
     add_run_opts(p)
+    p = sub.add_parser("watch", help="看门狗：list 看状态，stop 停（协调者接手前），adopt 接手失联的看门狗")
+    wsub = p.add_subparsers(dest="wcmd", required=True)
+    q = wsub.add_parser("list", help="列出看门狗（默认只列在管的和 24 小时内结束的）")
+    q.add_argument("--all", action="store_true")
+    q = wsub.add_parser("stop", help="让看门狗停下：等待中的立刻停，运行中的等当前运行跑完后不再续")
+    q.add_argument("key", help="链ID、链里任一运行ID，或任务ID")
+    q.add_argument("--reason", default="", help="为什么停（写进账本）")
+    q = wsub.add_parser("adopt", help="看门狗进程没了（重启、注销、被结束）时接手：先确认平台进程已停，再接着看守")
+    q.add_argument("key", help="链ID、链里任一运行ID，或任务ID")
+    q.add_argument("--foreground", action="store_true", help="在当前终端里跑（默认转入后台）")
+    q.add_argument("--force", action="store_true", help="看门狗看起来还活着也接手（确认它已不在才用）")
     p = sub.add_parser("runs", help="看运行账本")
     p.add_argument("--task")
     p.add_argument("--since", help="只看最近一段，如 30m、24h、7d")
@@ -2769,7 +3526,7 @@ def main():
     c = find_collab(args.collab)
     {"status": cmd_status, "prompt": cmd_prompt, "launch": cmd_launch, "runs": cmd_runs, "retry": cmd_retry,
      "verify": cmd_verify, "lock": cmd_lock, "unlock": cmd_unlock, "init": cmd_init, "abort": cmd_abort,
-     "version": cmd_version, "related": cmd_related, "dispute": cmd_dispute,
+     "version": cmd_version, "related": cmd_related, "dispute": cmd_dispute, "watch": cmd_watch,
      "_supervise": cmd_supervise}[args.cmd](c, args)
 
 
