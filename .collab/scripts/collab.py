@@ -1750,6 +1750,14 @@ def run_streaming(argv, cwd, timeout, log_path, echo, idle_timeout=0, stdin_text
         t = threading.Thread(target=pump, daemon=True)
         t.start()
 
+        def close_pipes():
+            for s in (proc.stdin, None if t.is_alive() else proc.stdout):
+                try:
+                    if s:
+                        s.close()
+                except OSError:
+                    pass
+
         def stop(outcome, note=""):
             kill_tree(proc.pid)
             try:
@@ -1758,6 +1766,7 @@ def run_streaming(argv, cwd, timeout, log_path, echo, idle_timeout=0, stdin_text
                 pass
             proc.wait()
             t.join(5)
+            close_pipes()
             if note:
                 log.write(("\n[collab.py] %s\n" % note).encode("utf-8"))
             if raw:
@@ -1782,6 +1791,7 @@ def run_streaming(argv, cwd, timeout, log_path, echo, idle_timeout=0, stdin_text
         except KeyboardInterrupt:
             return stop("interrupted")
         t.join(10)
+        close_pipes()
         if raw:
             raw.close()
         return ("ok" if proc.returncode == 0 else "failed"), proc.returncode
