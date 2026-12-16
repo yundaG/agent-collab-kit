@@ -16,6 +16,11 @@
          [--watch-interval 5] [--stale-minutes 60] [--watch-hours 24]
                                                           看门狗：意外中断自动续跑，额度用完等到点再续，连续失败超过 K 次写信给用户后停
   python .collab/scripts/collab.py watch list | stop <链或运行ID> | adopt <链或运行ID>   看、停、接手看门狗
+  python .collab/scripts/collab.py watch [--quiet]        定时巡检一次（计划任务每 3–5 分钟跑，纯脚本不调模型）：inbox 新信、
+                                                          运行失败/进程已死、进度停滞、锁过期、插话没确认；同一事件只报一次
+  python .collab/scripts/collab.py watch alerts | ack <A-n|all> | schedule [--every 5] [--install]   告警、确认、建计划任务
+  python .collab/scripts/collab.py steer <运行ID或任务ID> "补充要求" [--from 协调者ID]   插话：运行中给 Agent 加要求
+  python .collab/scripts/collab.py steer check [<运行ID>] | ack <运行ID> <n> --text "处理方式" | list | show <运行ID>
   python .collab/scripts/collab.py related T-001 | --text "任务描述"   找相关任务和它们留下的要点（结论、坑、阻塞）
   python .collab/scripts/collab.py dispute open T-001 --agent codex --kind wrong --text "理由" [--proposal "建议"] [--escalate]
   python .collab/scripts/collab.py dispute reply OBJ-T-001-1 --action adopt|revise|rebut|accept|object|withdraw --text "..."
@@ -33,6 +38,7 @@ import argparse
 import datetime as dt
 import glob
 import hashlib
+import io
 import json
 import os
 import re
@@ -42,13 +48,14 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import redirect_stdout
 from pathlib import Path
 
 STALE_HOURS = 4
 ACTIVE_STATES = ("进行中", "阻塞", "有异议")
 LOCK_MARGIN_MIN = 15          # 工作区锁的有效期 = 超时 + 这么多分钟
 DEFAULT_TIMEOUT = 3600
-KIT_VERSION = "3.4.0"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
+KIT_VERSION = "3.5.0"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
 # Windows：后台监督进程是 DETACHED_PROCESS（没有控制台），它再拉起的控制台程序（agy、codex、git 等）
 # 会各自弹出新的控制台窗口。所有子进程都加 CREATE_NO_WINDOW 静默运行（3.1.1）。
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
@@ -525,6 +532,11 @@ def cmd_status(c, args):
                 if warn:
                     warnings.append("运行 %s 已 %s 没有新输出：看日志 %s 和 progress/%s.md" % (
                         r["run_id"], mins(idle), r.get("log", ""), r.get("agent", "?")))
+        sv = load_steer(c, r["run_id"])
+        if sv:
+            todo = steer_unread(sv, progress_steer_acks(c, r.get("agent")))
+            if todo:
+                flag += " | 未读插话 %d 条（最早 steer#%d，%s）" % (len(todo), todo[0]["n"], age_text(from_iso(todo[0].get("time"))))
         print("- 运行中 %s | %s | %s%s" % (r["run_id"], r.get("platform", ""), age_text(start), flag))
     recent = [r for r in runs if r.get("status") != "running" and r.get("kind") == "launch"][-5:]
     for r in recent:
@@ -558,6 +570,34 @@ def cmd_status(c, args):
             if lost:
                 warnings.append("看门狗 %s（%s/%s）失联：%s。`collab.py watch adopt %s` 接手（会先确认平台进程已停），"
                                 "或 `watch stop %s` 自己处理" % (w["chain"], w.get("task"), w.get("agent"), lost, w["chain"], w["chain"]))
+    print("\n## 定时巡检（collab.py watch）")
+    wst = load_watchdog_state(c)
+    if not wst.get("last_run"):
+        print("（从没跑过。设成计划任务每 5 分钟跑一次：`collab.py watch schedule`，见 README「定时巡检」）")
+    else:
+        last = from_iso(wst["last_run"])
+        print("- 最近一次：%s（%s，用时 %s 毫秒，累计 %s 次）%s" % (
+            fmt(last), age_text(last), wst.get("last_duration_ms", "?"), wst.get("scans", "?"),
+            "  [出错：%s]" % wst["last_error"] if wst.get("last_error") else ""))
+        every = float(wst.get("interval_minutes") or SCAN_INTERVAL_MIN)
+        if last and (now() - last).total_seconds() > max(3 * every, 15) * 60:
+            warnings.append("定时巡检已 %s 没跑了（间隔应是 %g 分钟）：计划任务可能停了或电脑睡眠过，`schtasks /Query /TN %s` 看看"
+                            % (mins((now() - last).total_seconds()), every, schedule_name(c)))
+        if wst.get("last_error"):
+            warnings.append("定时巡检上次出错：%s（详情在 runs/watchdog/state.json 的 last_traceback）" % wst["last_error"])
+        ln = wst.get("last_notify") or {}
+        if ln and not ln.get("ok"):
+            warnings.append("巡检的外部通知命令上次失败：%s（会在下次巡检补发；检查 watchdog.json 的 notify.command）" % ln.get("msg"))
+        oa = sorted(open_alerts(wst), key=lambda a: int(a["id"].split("-")[1]))
+        for a in oa[:15]:
+            print(alert_line(a).split("\n")[0])
+        if len(oa) > 15:
+            print("- ……另有 %d 条，`collab.py watch alerts` 查看" % (len(oa) - 15))
+        if oa:
+            warnings.append("定时巡检有 %d 条未处理告警（上面「定时巡检」一节）：处理完 `collab.py watch ack <编号|all>`；"
+                            "条件消失的（信移到 done/、锁释放、进度更新）会自动关掉" % len(oa))
+        else:
+            print("- 没有未处理告警")
     if cfg.get("accounts"):
         print("\n## 账号额度")
         for g, members in cfg["accounts"].items():
@@ -1375,6 +1415,12 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of=""):
         if not args.dry_run:
             prompt_file.parent.mkdir(exist_ok=True)
             prompt_file.write_text(prompt, encoding="utf-8")
+    # 3.5.0：插话信箱。以前运行没处理的插话转进这次，再告诉 Agent 去哪查
+    carry = steer_carry(c, args.task, args.agent, run_id, dry=args.dry_run)
+    prompt = "\n\n".join(x for x in (prompt.rstrip(), carry, STEER_NOTE.format(run_id=run_id, code=STEER_EXIT)) if x) + "\n"
+    if not args.dry_run:
+        Path(prompt_file).parent.mkdir(exist_ok=True)
+        Path(prompt_file).write_text(prompt, encoding="utf-8")
     model = args.model or spec.get("default_model") or ""
     effort = args.effort or spec.get("default_effort") or ""
     speed = getattr(args, "speed", None) or spec.get("default_speed") or ""
@@ -1865,7 +1911,7 @@ def execute(c, plan, notify, echo=True):
     snap = snapshot_protected(c, plan["run_id"], plan["workdir"], plan["task"])
     ver = cli_version(plan["exe"], plan["spec"])
     start_row(c, plan, {"log": str(log_path), "base_commit": base, "snapshot": snap or "", "cli_version": ver,
-                        "lock": lock_res, "pid": os.getpid()})
+                        "lock": lock_res, "pid": os.getpid(), "pid_started": proc_info(os.getpid())[1]})
     idle = plan.get("idle_timeout") or 0
     print("开始运行（超时 %s 秒%s，日志 %s）……\n" % (plan["timeout"], "，无输出 %s 秒判卡死" % idle if idle else "", log_path))
     state = {}
@@ -2751,7 +2797,17 @@ def find_watch(c, key):
 
 
 def cmd_watch(c, args):
-    {"list": cmd_watch_list, "stop": cmd_watch_stop, "adopt": cmd_watch_adopt}[args.wcmd](c, args)
+    {None: cmd_watch_scan, "scan": cmd_watch_scan, "alerts": cmd_watch_alerts, "ack": cmd_watch_ack,
+     "schedule": cmd_watch_schedule, "list": cmd_watch_list, "stop": cmd_watch_stop,
+     "adopt": cmd_watch_adopt}[args.wcmd](c, args)
+
+
+def add_scan_opts(p):
+    p.add_argument("--quiet", action="store_true", help="什么都不输出（计划任务用）；告警照常写 inbox/user 和调外部命令")
+    p.add_argument("--verbose", action="store_true", help="没异常也说一声")
+    p.add_argument("--dry-run", action="store_true", help="只看不动：不写状态、不补记、不通知、不自动续跑")
+    p.add_argument("--no-notify", action="store_true", help="不写汇总、不调外部命令（告警仍记为已报）")
+    p.add_argument("--no-retry", action="store_true", help="这次不自动续跑")
 
 
 def watch_line(w):
@@ -3963,9 +4019,931 @@ def dispute_blockers(c, task, agent):
         for d in task_disputes(c, task, agent, D_BLOCKING)]
 
 
+# ---------- 插话信箱（steer，3.5.0）----------
+# 后台派出的平台 CLI 是一次性命令，运行中收不到新话。插话写进 steer/<运行ID>.json（脚本维护，FileLock 加锁），
+# 同时渲染一份 steer/<运行ID>.md 给 Agent 和人看。长任务、循环任务每完成一步跑 `steer check`，有未读就照做、
+# 在进度里写「已收到 steer#n，处理方式…」并 `steer ack`。编号在同一 Agent 内递增（续跑换了运行 ID、换了任务都不重号），
+# 所以进度里写「已收到 steer#n」也算确认。运行结束时还没处理的插话，下次 launch / retry 同任务同 Agent 时转进新运行。
+
+STEER_EXIT = 10               # steer check 发现未读时的退出码（循环脚本据此唤醒模型）
+STEER_VERBS = ("add", "check", "ack", "list", "show")
+STEER_ACK_RE = re.compile(r"已收到\s*steer\s*#\s*(\d+)", re.I)
+STEER_NOTE = """插话信箱：用户或协调者可能在你运行中补充要求，写在 `.collab/steer/{run_id}.md`（运行 ID `{run_id}`，也在环境变量 COLLAB_RUN_ID 里）。长任务、循环任务每完成一步跑一次 `python .collab/scripts/collab.py steer check {run_id}`（退出码 {code} 表示有未读）：有未读就照做，在进度里写「已收到 steer#n，处理方式…」，再 `python .collab/scripts/collab.py steer ack {run_id} <n> --text "处理方式"` 标记已读。一次就能做完的短任务不用查。"""
+
+
+def steer_dir(c):
+    return c / "steer"
+
+
+def steer_json(c, run_id):
+    return steer_dir(c) / (run_id + ".json")
+
+
+def load_steer(c, run_id):
+    try:
+        s = json.loads(read(steer_json(c, run_id)))
+        return s if isinstance(s, dict) else None
+    except ValueError:
+        return None
+
+
+def all_steers(c):
+    out = []
+    for f in sorted(steer_dir(c).glob("*.json")) if steer_dir(c).exists() else []:
+        try:
+            s = json.loads(read(f))
+        except ValueError:
+            continue
+        if isinstance(s, dict) and s.get("run_id"):
+            out.append(s)
+    return out
+
+
+def steer_render(s):
+    lines = ["# 插话信箱：%s" % s["run_id"], "",
+             "> 由 collab.py steer 维护，不要手改。用户或协调者用 `collab.py steer %s \"内容\"` 追加；"
+             "Agent 照做后在进度里写「已收到 steer#n，处理方式…」，再 `collab.py steer ack %s <n> --text \"处理方式\"`。"
+             % (s["run_id"], s["run_id"]), "",
+             "- 任务：%s" % s.get("task", ""), "- Agent：%s" % s.get("agent", ""), "- 运行：%s" % s["run_id"], ""]
+    for e in s.get("entries", []):
+        if e.get("moved_to"):
+            st = "已转入运行 %s" % e["moved_to"]
+        elif e.get("ack"):
+            a = e["ack"]
+            st = "已读 %s（%s%s）" % (fmt(from_iso(a.get("time")) or now()), a.get("by") or "?",
+                                    "：" + a["note"] if a.get("note") else "")
+        else:
+            st = "未读"
+        lines += ["## steer#%d | %s | %s | 来自 %s" % (e["n"], st, fmt(from_iso(e.get("time")) or now()), e.get("from", "?")),
+                  "", e.get("text", "").rstrip(), ""]
+    return "\n".join(lines)
+
+
+def save_steer(c, s):
+    s["updated"] = iso(now())
+    write_atomic(steer_json(c, s["run_id"]), json.dumps(s, ensure_ascii=False, indent=2) + "\n")
+    write_atomic(steer_dir(c) / (s["run_id"] + ".md"), steer_render(s))
+
+
+def steer_lock(c):
+    return FileLock(steer_dir(c) / "steer")
+
+
+def progress_steer_acks(c, agent):
+    """进度文件里写过「已收到 steer#n」的编号。"""
+    return {int(n) for n in STEER_ACK_RE.findall(read(c / "progress" / (agent + ".md")))} if agent else set()
+
+
+def steer_unread(s, acks=None):
+    """一份信箱里没处理的条目（没 ack、没转走，进度里也没写过「已收到 steer#n」）。"""
+    acks = acks or set()
+    return [e for e in (s or {}).get("entries", []) if not e.get("ack") and not e.get("moved_to") and e["n"] not in acks]
+
+
+def next_steer_n(c, agent):
+    """编号按 Agent 递增：一个 Agent 一个进度文件，进度里写「已收到 steer#n」才不会和它别的任务混。"""
+    return 1 + max([e["n"] for s in all_steers(c) if s.get("agent") == agent for e in s.get("entries", [])] or [0])
+
+
+def steer_target(c, key, agent=None):
+    """运行ID 或任务ID → 运行记录。任务ID 取它正在跑的那次（多个 Agent 在跑要 --agent），没在跑就取最近一次。"""
+    runs = [r for r in ledger_runs(c) if r.get("kind") == "launch"]
+    for r in runs:
+        if r.get("run_id") == key:
+            return r
+    hits = [r for r in runs if r.get("task") == key and (not agent or r.get("agent") == agent)]
+    if not hits:
+        if load_steer(c, key):
+            s = load_steer(c, key)
+            return {"run_id": key, "task": s.get("task"), "agent": s.get("agent"), "status": "done"}
+        sys.exit("没找到运行或任务 %s（用运行ID，或带 --agent 的任务ID；`collab.py runs` 查看）" % key)
+    live = [r for r in hits if r.get("status") == "running"]
+    if len({r.get("agent") for r in live}) > 1:
+        sys.exit("%s 有几个 Agent 在跑（%s），加 --agent 指定，或直接给运行ID"
+                 % (key, "、".join("%s %s" % (r.get("agent"), r["run_id"]) for r in live)))
+    return live[-1] if live else hits[-1]
+
+
+def steer_carry(c, task, agent, new_run_id, dry=False):
+    """新运行开始前：把同任务同 Agent 以前运行里还没处理的插话转进新运行的信箱。返回写进指令的说明（没有返回空串）。"""
+    acks = progress_steer_acks(c, agent)
+    olds = [s for s in all_steers(c) if s.get("task") == task and s.get("agent") == agent and s["run_id"] != new_run_id]
+    pending = [(s, e) for s in olds for e in steer_unread(s, acks)]
+    if not pending:
+        return ""
+    lines = ["上次运行结束前没来得及处理的插话（已转进本次运行的插话信箱 `.collab/steer/%s.md`，照做后按下面插话信箱的说明确认）：" % new_run_id]
+    for s, e in pending:
+        lines.append("- steer#%d（%s，来自 %s）：%s" % (e["n"], fmt(from_iso(e.get("time")) or now()), e.get("from", "?"),
+                                                 re.sub(r"\s+", " ", e.get("text", ""))[:500]))
+    if not dry:
+        with steer_lock(c):
+            new = load_steer(c, new_run_id) or {"run_id": new_run_id, "task": task, "agent": agent, "entries": []}
+            have = {e["n"] for e in new["entries"]}
+            for s, e in pending:
+                cur = load_steer(c, s["run_id"]) or s
+                for ce in cur.get("entries", []):
+                    if ce["n"] == e["n"] and not ce.get("ack") and not ce.get("moved_to"):
+                        ce["moved_to"] = new_run_id
+                save_steer(c, cur)
+                if e["n"] not in have:
+                    new["entries"].append(dict(e, carried_from=s["run_id"]))
+            new["entries"].sort(key=lambda e: e["n"])
+            save_steer(c, new)
+    return "\n".join(lines)
+
+
+def _steer_text(a):
+    if getattr(a, "file", None):
+        return read(a.file).strip()
+    return " ".join(a.text or []).strip() if isinstance(a.text, list) else (a.text or "").strip()
+
+
+def cmd_steer_add(c, a):
+    text = _steer_text(a)
+    if not text:
+        sys.exit("插话内容是空的：`collab.py steer <运行ID或任务ID> \"内容\"`，长内容用 --file")
+    r = steer_target(c, a.target, a.agent)
+    sender = a.sender or os.environ.get("COLLAB_STEER_FROM") or "用户"
+    with steer_lock(c):
+        s = load_steer(c, r["run_id"]) or {"run_id": r["run_id"], "task": r.get("task"), "agent": r.get("agent"), "entries": []}
+        n = next_steer_n(c, s["agent"])
+        s["entries"].append({"n": n, "time": iso(now()), "from": sender, "text": text})
+        save_steer(c, s)
+    print("已追加 steer#%d 到 %s（%s 的 %s）" % (n, steer_dir(c) / (r["run_id"] + ".md"), r.get("agent"), r.get("task")))
+    if r.get("status") == "running":
+        mins_ack = scan_task_cfg(load_watchdog_cfg(c)[0], r.get("task"), "steer_ack_minutes", SCAN_STEER_ACK_MIN)
+        print("Agent 下一步检查信箱时会看到（长任务、循环任务每完成一步查一次）；%s 分钟内没在进度里确认，巡检（collab.py watch）会告警。"
+              % mins_ack)
+    else:
+        print("注意：运行 %s 已经结束（%s），Agent 看不到这条。下次 launch / retry %s 给 %s 时会自动带进指令。"
+              % (r["run_id"], OUTCOME_TEXT.get(r.get("outcome"), r.get("outcome") or "不在运行"), r.get("task"), r.get("agent")))
+
+
+def cmd_steer_check(c, a):
+    run_id = a.run_id or os.environ.get("COLLAB_RUN_ID", "")
+    if not run_id:
+        sys.exit("给运行ID：`collab.py steer check <运行ID>`（被 launch 拉起的会话可以省略，取 COLLAB_RUN_ID）")
+    s = load_steer(c, run_id)
+    todo = steer_unread(s, progress_steer_acks(c, (s or {}).get("agent")))
+    if not todo:
+        if not a.quiet:
+            print("没有未读插话（%s）" % run_id)
+        return
+    if not a.quiet:
+        print("有 %d 条未读插话（%s）：" % (len(todo), steer_dir(c) / (run_id + ".md")))
+        for e in todo:
+            print("\n## steer#%d | %s | 来自 %s\n\n%s" % (e["n"], fmt(from_iso(e.get("time")) or now()), e.get("from", "?"), e.get("text", "")))
+        print("\n照做后在进度里写「已收到 steer#n，处理方式…」，再 `collab.py steer ack %s <n> --text \"处理方式\"`。" % run_id)
+    sys.exit(STEER_EXIT)
+
+
+def cmd_steer_ack(c, a):
+    with steer_lock(c):
+        s = load_steer(c, a.run_id)
+        if not s:
+            sys.exit("运行 %s 没有插话信箱" % a.run_id)
+        want = None if "all" in a.n else {int(x) for x in a.n}
+        done = []
+        for e in s["entries"]:
+            if e.get("ack") or e.get("moved_to") or (want is not None and e["n"] not in want):
+                continue
+            e["ack"] = {"time": iso(now()), "by": a.by or os.environ.get("COLLAB_AGENT") or s.get("agent") or "?",
+                        "note": (a.text or "").strip()}
+            done.append(e["n"])
+        save_steer(c, s)
+    missing = sorted((want or set()) - {e["n"] for e in s["entries"]})
+    if missing:
+        print("警告：%s 里没有 steer#%s" % (a.run_id, "、#".join(map(str, missing))))
+    print("已标记已读：%s" % ("、".join("steer#%d" % n for n in done) if done else "（没有要标的）"))
+    if done:
+        print("别忘了在进度里写「已收到 steer#%d，处理方式…」。" % done[-1])
+
+
+def steer_line(c, s, acks=None):
+    todo = steer_unread(s, acks if acks is not None else progress_steer_acks(c, s.get("agent")))
+    return "- %s | %s/%s | %d 条，未读 %d%s" % (
+        s["run_id"], s.get("task"), s.get("agent"), len(s.get("entries", [])), len(todo),
+        "（最早 steer#%d，%s）" % (todo[0]["n"], age_text(from_iso(todo[0].get("time")))) if todo else "")
+
+
+def cmd_steer_list(c, a):
+    ss = all_steers(c)
+    if not a.all:
+        ss = [s for s in ss if steer_unread(s, progress_steer_acks(c, s.get("agent")))]
+    if not ss:
+        print("（没有%s插话）" % ("" if a.all else "未读的"))
+        return
+    for s in ss:
+        print(steer_line(c, s))
+
+
+def cmd_steer_show(c, a):
+    s = load_steer(c, a.run_id)
+    if not s:
+        sys.exit("运行 %s 没有插话信箱" % a.run_id)
+    print(steer_render(s))
+
+
+def steer_parser():
+    ap = argparse.ArgumentParser(prog="collab.py steer", description="插话信箱：运行中给 Agent 补充要求。"
+                                 "`steer <运行ID或任务ID> \"内容\"` 等同 `steer add ...`")
+    sub = ap.add_subparsers(dest="verb", required=True)
+    p = sub.add_parser("add", help="追加一条插话（默认动作）")
+    p.add_argument("target", help="运行ID；也可以给任务ID（取它正在跑的那次）")
+    p.add_argument("text", nargs="*", help="插话内容")
+    p.add_argument("--file", help="内容写在文件里时给路径（UTF-8）")
+    p.add_argument("--from", dest="sender", help="发送人（默认取环境变量 COLLAB_STEER_FROM，再没有是「用户」；协调者写自己的 ID）")
+    p.add_argument("--agent", help="任务有几个 Agent 在跑时指定")
+    p = sub.add_parser("check", help="Agent / 循环脚本：有没有未读插话（有就打印并以退出码 %d 退出）" % STEER_EXIT)
+    p.add_argument("run_id", nargs="?", help="运行ID（默认取 COLLAB_RUN_ID）")
+    p.add_argument("--quiet", "-q", action="store_true", help="不打印，只看退出码")
+    p = sub.add_parser("ack", help="Agent：标记已读并写处理方式")
+    p.add_argument("run_id")
+    p.add_argument("n", nargs="+", help="编号（可多个），或 all")
+    p.add_argument("--text", default="", help="处理方式一句话")
+    p.add_argument("--as", dest="by", help="确认人（默认 COLLAB_AGENT，再没有是信箱对应的 Agent）")
+    p = sub.add_parser("list", help="列出有未读插话的运行（--all 含全部）")
+    p.add_argument("--all", action="store_true")
+    p = sub.add_parser("show", help="看一个运行的全部插话")
+    p.add_argument("run_id")
+    return ap
+
+
+def cmd_steer(c, args):
+    rest = list(args.rest or [])
+    if rest and rest[0] not in STEER_VERBS and rest[0] not in ("-h", "--help"):
+        rest.insert(0, "add")
+    a = steer_parser().parse_args(rest)
+    {"add": cmd_steer_add, "check": cmd_steer_check, "ack": cmd_steer_ack, "list": cmd_steer_list,
+     "show": cmd_steer_show}[a.verb](c, a)
+
+
+# ---------- 巡检（watch / watch scan，3.5.0）----------
+# 纯脚本、不调模型，给计划任务每 3–5 分钟跑一次，几秒内结束：看 inbox、运行账本（失败、超时、进程已死仍是运行中）、
+# 进行中任务的进度、过期的锁、失联的看门狗、没确认的插话。有新异常才通知（同一事件只报一次，状态在 runs/watchdog/state.json），
+# 写一份汇总到 inbox/user/，可选再调一个用户自己配的外部命令（如 lark-cli 发飞书）。没异常什么都不输出。
+# 配了 retry 的任务，运行被杀或中断后冷却一段时间自动 retry（复用 retry_run 和看门狗的 watch_decide / quota_free_at）。
+# 和 launch --watch 的区别：那是单个任务的监督进程在跑完后接着管；这里是整个工作台的定时巡检，两者互不干扰，
+# 看门狗链在管的运行巡检不自动续跑，看门狗失联时提醒 `watch adopt`。
+
+WATCHDOG_FILE = "watchdog.json"
+SCAN_INTERVAL_MIN = 5         # 计划任务的间隔（只用来判断巡检是不是停了），watchdog.json 的 interval_minutes 可改
+SCAN_STALE_MIN = 60           # 进行中任务进度这么久没更新就告警（每任务可配）
+SCAN_STEER_ACK_MIN = 30       # 插话这么久没确认就告警（每任务可配）
+SCAN_LOOKBACK_H = 24          # 只看这么久内结束的运行
+SCAN_LEDGER_DAYS = 7          # 只读这么多天的账本文件，保证巡检快
+SCAN_RETRY_COOLDOWN_MIN = 10  # 自动续跑默认冷却
+SCAN_RETRY_MAX = 3            # 自动续跑默认上限（同一条续跑链）
+SCAN_NOTIFY_TIMEOUT_S = 30
+SCAN_KEEP_CLOSED_DAYS = 7     # 已消失的告警记录留这么久再清掉
+SCAN_FAILED = ("failed", "timeout", "stalled", "launch_failed", "interrupted", "quota")
+SCAN_KIND_TEXT = {"inbox": "收件箱", "run-dead": "运行已死", "run-orphan": "监督进程没了", "run-overdue": "超时未结束",
+                  "run": "运行失败", "stale": "进度停滞", "lock": "锁过期", "chain-lost": "看门狗失联",
+                  "steer": "插话未确认", "retry": "已自动续跑", "retry-refused": "自动续跑被拒",
+                  "retry-max": "自动续跑用完", "retry-stop": "不自动续跑", "config": "配置错误"}
+SCAN_INFO_KINDS = ("retry",)  # 只是通知，不算待处理告警
+
+
+def watchdog_dir(c):
+    return runs_dir(c) / "watchdog"
+
+
+def watchdog_state_path(c):
+    return watchdog_dir(c) / "state.json"
+
+
+def load_watchdog_state(c):
+    try:
+        s = json.loads(read(watchdog_state_path(c)))
+        return s if isinstance(s, dict) else {}
+    except ValueError:
+        return {}
+
+
+def load_watchdog_cfg(c):
+    """watchdog.json（可选）→ (配置, 错误说明)。没有文件就是空配置：只写 inbox/user，不调外部命令，不自动续跑。"""
+    p = c / WATCHDOG_FILE
+    if not p.exists():
+        return {}, ""
+    try:
+        cfg = json.loads(read(p))
+        return (cfg if isinstance(cfg, dict) else {}), ("" if isinstance(cfg, dict) else "%s 顶层不是对象" % p)
+    except ValueError as e:
+        return {}, "%s 不是合法 JSON：%s" % (p, e)
+
+
+def scan_task_cfg(cfg, task, key, default):
+    """每任务配置：tasks.<任务ID> → tasks.* → 顶层 → 默认值。"""
+    tasks = cfg.get("tasks") or {}
+    for src in (tasks.get(task) or {}, tasks.get("*") or {}, cfg):
+        if isinstance(src, dict) and key in src and src[key] is not None:
+            return src[key]
+    return default
+
+
+def scan_retry_policy(cfg, task):
+    pol = scan_task_cfg(cfg, task, "retry", None)
+    if not pol:
+        return None
+    pol = pol if isinstance(pol, dict) else {}
+    return {"cooldown": float(pol.get("cooldown_minutes", SCAN_RETRY_COOLDOWN_MIN)),
+            "max": int(pol.get("max", SCAN_RETRY_MAX))}
+
+
+def scan_ledger(c, days=SCAN_LEDGER_DAYS):
+    """只读最近几天的账本文件（巡检要快），合并同一运行ID 的行。"""
+    cutoff = (now() - dt.timedelta(days=days)).strftime("%Y-%m-%d")
+    merged = {}
+    for f in sorted(runs_dir(c).glob("*.jsonl")) if runs_dir(c).exists() else []:
+        if f.stem < cutoff:
+            continue
+        for line in read(f).splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("run_id"):
+                merged.setdefault(row["run_id"], {}).update(row)
+    out = list(merged.values())
+    out.sort(key=lambda r: r.get("start") or r.get("ts") or "")
+    return out
+
+
+def _ev(kind, key, title, hint="", detail="", **kw):
+    d = {"kind": kind, "key": key, "title": title, "hint": hint, "detail": detail}
+    d.update(kw)
+    return d
+
+
+def scan_runs(c, runs, watches, dry):
+    """运行账本：进程已死仍是运行中（补记中断）、超时仍没结束、失败或超时的运行。返回 (事件, 刚补记中断的运行ID)。"""
+    events, marked = [], set()
+    live_chains = {w["chain"] for w in watches if w.get("state") in WATCH_ACTIVE and not watch_lost(w)}
+    for r in runs:
+        if r.get("kind") != "launch" or r.get("status") != "running":
+            continue
+        rid, who = r["run_id"], "%s/%s" % (r.get("task"), r.get("agent"))
+        start = from_iso(r.get("start"))
+        pid = r.get("pid")
+        dead = ""
+        if pid:
+            alive_, started = proc_info(pid)
+            if alive_ is False:
+                dead = "监督进程 %s 已不在" % pid
+            elif alive_ and started and ((r.get("pid_started") and abs(started - r["pid_started"]) > 2)
+                                         or (start and started > start.timestamp() + 5)):
+                dead = "监督进程 %s 已不在（PID 已被别的进程复用）" % pid   # 监督进程一定比运行先启动
+        elif not alive(r):
+            dead = "没有记到监督进程，已超过超时仍无终态"
+        chain = r.get("watch_chain")
+        adopt = "看门狗链 %s 失联：`collab.py watch adopt %s` 接手，或 `watch stop %s` 自己处理" % (chain, chain, chain) \
+            if chain else ""
+        if dead:
+            child = r.get("child_pid")
+            if child and pid_is_run_child(child, r.get("start")):
+                events.append(_ev("run-orphan", "run-orphan:" + rid,
+                                  "%s 的运行 %s：%s，平台进程 %s 还在跑（成了孤儿，没人收尾）" % (who, rid, dead, child),
+                                  adopt or "看日志 %s 和 progress/%s.md：要停就 `collab.py abort %s`；让它跑完的话结束后要自己看进度"
+                                  % (r.get("log", ""), r.get("agent"), rid), run=rid, task=r.get("task"), agent=r.get("agent")))
+                continue
+            if not dry:
+                end = now()
+                ledger_append(c, {"run_id": rid, "status": "done", "outcome": "interrupted", "exit_code": None, "end": iso(end),
+                                  "scan_marked": True,
+                                  "duration_s": int((end - (start or end)).total_seconds()),
+                                  "error_line": "%s，账本仍是运行中（collab.py watch 巡检补记）" % dead})
+                if r.get("lock"):
+                    p = lock_path(c, r["lock"])
+                    if p.exists() and fields(read(p)).get("持有者", "") == r.get("agent"):
+                        release_lock(c, r["lock"], r.get("agent", ""))
+            marked.add(rid)
+            events.append(_ev("run-dead", "run-dead:" + rid,
+                              "%s 的运行 %s 已中断：%s，平台进程也不在了，账本里一直是运行中（已补记为被中断%s）"
+                              % (who, rid, dead, "、释放工作区锁" if r.get("lock") else ""),
+                              adopt or "先看 progress/%s.md 再决定 `collab.py retry %s`" % (r.get("agent"), rid),
+                              run=rid, task=r.get("task"), agent=r.get("agent")))
+            continue
+        limit = (r.get("timeout") or DEFAULT_TIMEOUT) + LOCK_MARGIN_MIN * 60
+        if start and (now() - start).total_seconds() > limit:
+            events.append(_ev("run-overdue", "run-overdue:" + rid,
+                              "%s 的运行 %s 已跑 %s，超过超时 %s 仍没结束（监督进程 %s 还在，可能卡住）"
+                              % (who, rid, mins((now() - start).total_seconds()), mins(r.get("timeout") or DEFAULT_TIMEOUT), pid),
+                              "看日志 %s；确认卡住就 `collab.py abort %s`" % (r.get("log", ""), rid),
+                              run=rid, task=r.get("task"), agent=r.get("agent")))
+    since = now() - dt.timedelta(hours=SCAN_LOOKBACK_H)
+    launches = [r for r in runs if r.get("kind") == "launch"]
+    for i, r in enumerate(launches):
+        if r.get("status") == "running" or r.get("outcome") not in SCAN_FAILED or r["run_id"] in marked:
+            continue
+        end = from_iso(r.get("end") or r.get("ts"))
+        if not end or end < since or r.get("watch_chain") in live_chains:
+            continue
+        if any(x.get("retry_of") == r["run_id"] or (x.get("task") == r.get("task") and x.get("agent") == r.get("agent"))
+               for x in launches[i + 1:]):
+            continue  # 已经续跑或重派过
+        eclass = r.get("error_class")
+        if r.get("scan_marked"):   # 巡检补记的中断，沿用当时那条告警，不再按「运行失败」重报
+            events.append(_ev("run-dead", "run-dead:" + r["run_id"], "%s/%s 的运行 %s 已中断：%s" % (
+                r.get("task"), r.get("agent"), r["run_id"], r.get("error_line")),
+                "先看 progress/%s.md 再决定 `collab.py retry %s`" % (r.get("agent"), r["run_id"]),
+                run=r["run_id"], task=r.get("task"), agent=r.get("agent")))
+            continue
+        events.append(_ev("run", "run:" + r["run_id"],
+                          "%s/%s 的运行 %s：%s%s" % (r.get("task"), r.get("agent"), r["run_id"],
+                                                    OUTCOME_TEXT.get(r.get("outcome"), r.get("outcome")),
+                                                    "（%s）" % ERROR_CLASS_TEXT.get(eclass, eclass) if eclass else ""),
+                          ("额度用完，重置时间 %s；到点再 `collab.py retry %s`" % (reset_text(r), r["run_id"]))
+                          if r.get("outcome") == "quota" else
+                          "先看 progress/%s.md 和日志 %s，再决定 `collab.py retry %s`" % (r.get("agent"), r.get("log", ""), r["run_id"]),
+                          detail=r.get("error_line") or "", run=r["run_id"], task=r.get("task"), agent=r.get("agent")))
+    for w in watches:
+        lost = watch_lost(w)
+        if lost and w.get("current") not in marked and not any(e.get("run") == w.get("current") for e in events):
+            events.append(_ev("chain-lost", "chain-lost:%s:%s" % (w["chain"], w.get("updated", "")),
+                              "看门狗 %s（%s/%s）失联：%s" % (w["chain"], w.get("task"), w.get("agent"), lost),
+                              "`collab.py watch adopt %s` 接手，或 `watch stop %s`" % (w["chain"], w["chain"]),
+                              task=w.get("task"), agent=w.get("agent")))
+    return events, marked
+
+
+def scan_inbox(c, cfg, state, run_events):
+    """inbox 里的新信。collab.py 写的运行通知，如果对应运行本次或以前已经报过，就并进那条，不再单独报。"""
+    events = []
+    boxes = cfg.get("inbox_boxes") or ["coordinator", "user"]
+    known_runs = {e["run"] for e in run_events if e.get("run")} | \
+                 {a.get("run") for a in (state.get("alerts") or {}).values() if a.get("run")}
+    for box in boxes:
+        d = c / "inbox" / box
+        for f in sorted(d.glob("*.md")) if d.is_dir() else []:
+            if f.name.lower() == "readme.md" or "-watchdog-" in f.name:
+                continue
+            head = ""
+            try:
+                with open(f, encoding="utf-8", errors="replace") as fh:
+                    head = fh.read(4000)
+            except OSError:
+                pass
+            title = next((l.lstrip("# ").strip() for l in head.splitlines() if l.strip()), f.name)
+            m = re.search(r"运行ID：\s*(\S+)", head)
+            folded = m.group(1) if m and m.group(1) in known_runs else ""
+            events.append(_ev("inbox", "inbox:%s/%s" % (box, f.name), "inbox/%s 有新信：%s（%s）" % (box, f.name, title[:80]),
+                              "去看 .collab/inbox/%s/%s，处理完移到 inbox/%s/done/" % (box, f.name, box) if box == "coordinator"
+                              else "这是给用户的信，看完移到 inbox/user/done/", folded=folded))
+    return events
+
+
+def scan_progress(c, cfg, state):
+    """进行中任务的进度：更新时间和段落内容都超过 N 分钟没变就告警。段落内容的哈希记在状态里，Agent 忘了改「更新时间」也算得出。"""
+    events = []
+    seen = state.setdefault("progress", {})
+    keep = set()
+    manual = bool(cfg.get("stale_include_manual"))
+    for f in sorted((c / "progress").glob("*.md")) if (c / "progress").exists() else []:
+        agent = f.stem
+        if f.name.lower() == "readme.md" or (agent.startswith("manual-") and not manual):
+            continue
+        tids = []
+        for tid, title, fl in progress_sections(read(f)):
+            if tid not in tids:
+                tids.append(tid)
+        for tid in tids:
+            st, t, h = task_progress(c, agent, tid)
+            if st != "进行中":
+                continue
+            k = "%s:%s" % (agent, tid)
+            keep.add(k)
+            prev = seen.get(k) or {}
+            if prev.get("hash") != h:
+                changed = now() if prev else (t or now())
+                prev = {"hash": h, "changed": iso(changed)}
+                seen[k] = prev
+            last = max([x for x in (t, from_iso(prev.get("changed"))) if x] or [now()])
+            limit = float(scan_task_cfg(cfg, tid, "stale_minutes", SCAN_STALE_MIN) or 0)
+            if limit and (now() - last).total_seconds() > limit * 60:
+                events.append(_ev("stale", "stale:%s:%s" % (k, iso(last)),
+                                  "%s 的 %s 进行中，进度已 %s 没更新（阈值 %s 分钟）" % (agent, tid, mins((now() - last).total_seconds()),
+                                                                           ("%g" % limit)),
+                                  "看有没有在跑的运行（`collab.py status`），问 %s 卡在哪；任务本来就慢就在 watchdog.json 调大 stale_minutes"
+                                  % agent, task=tid, agent=agent))
+    for k in list(seen):
+        if k not in keep:
+            del seen[k]
+    return events
+
+
+def scan_locks(c):
+    events = []
+    for f in sorted((c / "locks").glob("*.md")) if (c / "locks").exists() else []:
+        if f.name.lower() == "readme.md":
+            continue
+        fl = fields(read(f))
+        if first_state(fl.get("状态", "")) == "已释放":
+            continue
+        exp = parse_time(fl.get("到期", ""))
+        if exp and exp < now():
+            holder = fl.get("持有者", "?")
+            events.append(_ev("lock", "lock:%s:%s" % (f.stem, fl.get("到期", "")),
+                              "锁 %s 已过期 %s 没释放（持有者 %s，任务 %s）" % (f.stem, mins((now() - exp).total_seconds()),
+                                                                     holder, fl.get("任务", "?")),
+                              "确认 %s 已不用后 `collab.py unlock %s --agent %s --force`，或让持有者续期" % (holder, f.stem, holder)))
+    return events
+
+
+def scan_steers(c, cfg, runs, dry):
+    events = []
+    status = {r["run_id"]: r for r in runs}
+    for s in all_steers(c):
+        acks = progress_steer_acks(c, s.get("agent"))
+        if acks and not dry:  # 进度里写了「已收到 steer#n」也算确认，顺手记进信箱
+            hit = [e for e in s.get("entries", []) if e["n"] in acks and not e.get("ack") and not e.get("moved_to")]
+            if hit:
+                with steer_lock(c):
+                    cur = load_steer(c, s["run_id"]) or s
+                    for e in cur.get("entries", []):
+                        if e["n"] in acks and not e.get("ack") and not e.get("moved_to"):
+                            e["ack"] = {"time": iso(now()), "by": "progress/%s.md" % s.get("agent"), "note": "进度里写了已收到"}
+                    save_steer(c, cur)
+                    s = cur
+        limit = float(scan_task_cfg(cfg, s.get("task"), "steer_ack_minutes", SCAN_STEER_ACK_MIN) or 0)
+        r = status.get(s["run_id"]) or {}
+        for e in steer_unread(s, acks):
+            t = from_iso(e.get("time"))
+            if not limit or not t or (now() - t).total_seconds() <= limit * 60:
+                continue
+            ended = r.get("status") and r.get("status") != "running"
+            events.append(_ev("steer", "steer:%s#%d" % (s["run_id"], e["n"]),
+                              "%s/%s 的 steer#%d 已 %s 没确认%s：%s" % (
+                                  s.get("task"), s.get("agent"), e["n"], mins((now() - t).total_seconds()),
+                                  "（运行已结束）" if ended else "", re.sub(r"\s+", " ", e.get("text", ""))[:80]),
+                              "运行已结束，没看到这条；下次 launch / retry 这个任务会自动带上" if ended else
+                              "Agent 可能卡住或没在查信箱：看 progress/%s.md 和日志；急的话 `collab.py abort %s` 后重派"
+                              % (s.get("agent"), s["run_id"]),
+                              run=s["run_id"], task=s.get("task"), agent=s.get("agent")))
+    return events
+
+
+def retry_root(runs_by_id, r):
+    seen = set()
+    while r.get("retry_of") and r["retry_of"] in runs_by_id and r["run_id"] not in seen:
+        seen.add(r["run_id"])
+        r = runs_by_id[r["retry_of"]]
+    return r["run_id"]
+
+
+def scan_auto_retry(c, cfg, state, runs):
+    """配了 retry 的任务：被杀或中断的运行冷却后自动 retry（转后台），同一条续跑链最多 max 次。"""
+    events = []
+    by_id = {r["run_id"]: r for r in runs}
+    launches = [r for r in runs if r.get("kind") == "launch"]
+    rs = state.setdefault("retries", {})
+    for i, r in enumerate(launches):
+        pol = scan_retry_policy(cfg, r.get("task"))
+        if not pol or r.get("status") == "running" or r.get("outcome") not in SCAN_FAILED or r.get("watch_chain"):
+            continue
+        end = from_iso(r.get("end") or r.get("ts"))
+        if not end or end < now() - dt.timedelta(hours=SCAN_LOOKBACK_H):
+            continue
+        if any(x.get("retry_of") == r["run_id"] or (x.get("task") == r.get("task") and x.get("agent") == r.get("agent"))
+               for x in launches[i + 1:]):
+            continue
+        root = retry_root(by_id, r)
+        rec = rs.setdefault(root, {"count": 0, "runs": [], "last": iso(now())})
+        if rec["count"] >= pol["max"]:
+            events.append(_ev("retry-max", "retry-max:" + r["run_id"],
+                              "%s/%s 自动续跑已用完 %d 次，最后一次 %s 仍是%s，不再自动续" % (
+                                  r.get("task"), r.get("agent"), rec["count"], r["run_id"], OUTCOME_TEXT.get(r.get("outcome"))),
+                              "看日志和进度判断是任务、平台还是环境的问题，再决定 `collab.py retry %s`" % r["run_id"],
+                              run=r["run_id"], task=r.get("task"), agent=r.get("agent")))
+            continue
+        if (now() - end).total_seconds() < pol["cooldown"] * 60:
+            continue
+        action, why = watch_decide(c, {"task": r.get("task"), "agent": r.get("agent")}, r)
+        if action == "done":
+            continue
+        if action == "stop":
+            events.append(_ev("retry-stop", "retry-stop:" + r["run_id"], "%s/%s 不自动续跑 %s：%s" % (
+                r.get("task"), r.get("agent"), r["run_id"], why), "需要人看：处理完后自己 `collab.py retry %s`" % r["run_id"],
+                run=r["run_id"], task=r.get("task"), agent=r.get("agent")))
+            continue
+        quota_ok = False
+        if action == "wait_quota":
+            at = quota_free_at(c, {"quota_waits": rec["count"], "interval_min": SCAN_INTERVAL_MIN,
+                                   "failover": r.get("failover")}, r)[0]
+            if now() < at:
+                continue
+            quota_ok = True
+        ns = argparse.Namespace(run_id=r["run_id"], platform=None, full=False, force=False, model=None, effort=None,
+                                speed=None, readonly=False, timeout=None, idle_timeout=None, background=True, notify=True,
+                                verify=False, wait_lock=0, session=None, dry_run=False, failover=bool(r.get("failover")),
+                                failover_tried=[], account_group=None, quota_ok=quota_ok)
+        buf = io.StringIO()
+        try:
+            with redirect_stdout(buf):
+                retry_run(c, ns)
+            refused = ""
+        except SystemExit as e:
+            refused = str(e.code if e.code is not None else "")
+        if refused:
+            events.append(_ev("retry-refused", "retry-refused:" + r["run_id"], "%s/%s 自动续跑 %s 被拒：%s" % (
+                r.get("task"), r.get("agent"), r["run_id"], refused.strip().splitlines()[0] if refused.strip() else "?"),
+                "`collab.py retry %s` 看完整原因" % r["run_id"], detail=refused.strip()[-800:],
+                run=r["run_id"], task=r.get("task"), agent=r.get("agent")))
+            continue
+        try:
+            new = json.loads(read(runs_dir(c) / "claims" / (r["run_id"] + ".retry"))).get("run_id", "?")
+        except ValueError:
+            new = "?"
+        rec["count"] += 1
+        rec["runs"].append(new)
+        rec["last"] = iso(now())
+        events.append(_ev("retry", "retry:" + r["run_id"], "%s/%s 已自动续跑：%s（%s）→ 新运行 %s（第 %d/%d 次，已转后台）" % (
+            r.get("task"), r.get("agent"), r["run_id"], why, new, rec["count"], pol["max"]),
+            "不用处理；要停就 `collab.py abort %s`" % new, run=r["run_id"], task=r.get("task"), agent=r.get("agent")))
+    return events
+
+
+def scan_notify_text(c, new):
+    head = "collab 巡检：%d 条新告警（%s）" % (len(new), c.parent.name)
+    lines = ["# %s" % head, "", "> 由 collab.py watch 巡检自动写入，不是 Agent 或用户写的；只是提醒，不是任何人的批准。", "",
+             "- 时间：%s" % fmt(now()), "- 工作台：%s" % c, ""]
+    for a in new:
+        lines.append("- [%s] %s：%s" % (a["id"], SCAN_KIND_TEXT.get(a["kind"], a["kind"]), a["title"]))
+        if a.get("detail"):
+            lines.append("  - 详情：%s" % re.sub(r"\s+", " ", a["detail"])[:300])
+        if a.get("hint"):
+            lines.append("  - 处理：%s" % a["hint"])
+    lines += ["", "看全部未处理告警：`python .collab/scripts/collab.py watch alerts`；处理完 `watch ack <编号|all>`。", ""]
+    short = "；".join("[%s] %s" % (a["id"], re.sub(r"\s+", " ", a["title"])[:120]) for a in new)
+    return head, "\n".join(lines), "%s：%s" % (head, short)
+
+
+def scan_run_command(cmd, values, timeout):
+    """跑用户配的外部通知命令。返回 (成功, 说明)。列表按参数传（不经 shell），字符串在 Windows 原样交给 CreateProcess、别处按 shlex 拆。"""
+    import shlex
+    if isinstance(cmd, str):
+        argv = cmd if os.name == "nt" else shlex.split(cmd)
+    else:
+        argv = [str(x) for x in cmd]
+    if not argv:
+        return False, "notify.command 是空的"
+    if isinstance(argv, list) and argv:
+        exe = shutil.which(argv[0])
+        if exe:
+            argv[0] = exe
+    if os.name == "nt" and (isinstance(argv, str) or str(argv[0]).lower().endswith((".cmd", ".bat"))):
+        # npm 装的 CLI（如 lark-cli）在 Windows 上是 .cmd，参数要过 cmd.exe：告警正文里的 & | < > ^ % " 换成全角，
+        # 换行换成空格，免得正文（信的标题、插话内容）被当成命令执行
+        safe = str.maketrans({"&": "＆", "|": "｜", "<": "＜", ">": "＞", "^": "＾", "%": "％", '"': "”", "\r": " ", "\n": " "})
+        values = {k: (v.translate(safe) if k != "file" else v) for k, v in values.items()}
+    fill = (lambda s: re.sub(r"\{(title|text|body|file|count|project)\}", lambda m: values.get(m.group(1), ""), s))
+    argv = fill(argv) if isinstance(argv, str) else [argv[0]] + [fill(a) for a in argv[1:]]
+    env = dict(os.environ, COLLAB_ALERT_TITLE=values["title"], COLLAB_ALERT_TEXT=values["text"],
+               COLLAB_ALERT_FILE=values["file"], COLLAB_ALERT_COUNT=values["count"])
+    try:
+        p = subprocess.run(argv, capture_output=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL, **NO_WINDOW)
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        return False, "外部通知命令没跑起来：%s" % e
+    if p.returncode != 0:
+        out = (p.stderr or p.stdout or b"").decode("utf-8", "replace").strip()
+        return False, "外部通知命令退出码 %s：%s" % (p.returncode, out[-300:])
+    return True, "外部通知命令已发送"
+
+
+def scan_notify(c, cfg, state, new, dry):
+    """有新告警时：写一份汇总到 inbox/<box>/（默认 user），再调外部命令（配了才调）。外部命令失败下次巡检重发。"""
+    ncfg = cfg.get("notify") or {}
+    head, body, short = scan_notify_text(c, new)
+    if dry:
+        return "", body
+    boxes = ncfg.get("inbox", "user")
+    boxes = [boxes] if isinstance(boxes, str) and boxes else (boxes or [])
+    written = ""
+    for box in boxes:
+        d = c / "inbox" / box
+        name = "%s-watchdog-%d条.md" % (now().strftime("%Y%m%d-%H%M%S"), len(new))
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            p = d / name
+            n = 2
+            while p.exists():
+                p = d / name.replace(".md", "-%d.md" % n)
+                n += 1
+            p.write_text(body, encoding="utf-8")
+            written = written or str(p)
+        except OSError as e:
+            state["last_notify_error"] = "汇总写入 inbox/%s 失败：%s" % (box, e)
+    cmd = ncfg.get("command")
+    if cmd:
+        pend = state.get("pending_command") or []
+        values = {"title": head, "text": short, "body": body, "file": written, "count": str(len(new)), "project": c.parent.name}
+        if pend:
+            values["text"] = "%s（另有上次没发出去的：%s）" % (short, "；".join(x[:200] for x in pend))[:3000]
+        ok, msg = scan_run_command(cmd, values, float(ncfg.get("timeout_seconds", SCAN_NOTIFY_TIMEOUT_S)))
+        state["last_notify"] = {"time": iso(now()), "ok": ok, "msg": msg}
+        state["pending_command"] = [] if ok else (pend + [short])[-10:]
+    return written, body
+
+
+def scan_retry_pending(c, cfg, state, dry):
+    """上次外部命令没发出去、这次又没有新告警时，单独补发一次。"""
+    cmd = (cfg.get("notify") or {}).get("command")
+    pend = state.get("pending_command") or []
+    if not cmd or not pend or dry:
+        return
+    text = "collab 巡检（补发）：" + "；".join(pend)[:3000]
+    ok, msg = scan_run_command(cmd, {"title": "collab 巡检（补发）", "text": text, "body": text, "file": "",
+                                     "count": str(len(pend)), "project": c.parent.name},
+                               float((cfg.get("notify") or {}).get("timeout_seconds", SCAN_NOTIFY_TIMEOUT_S)))
+    state["last_notify"] = {"time": iso(now()), "ok": ok, "msg": msg}
+    if ok:
+        state["pending_command"] = []
+
+
+def watch_scan(c, dry=False, retry=True, notify=True):
+    """巡检一次，返回 (新告警列表, 汇总文件路径, 汇总正文)。状态写在 runs/watchdog/state.json。"""
+    t0 = time.time()
+    cfg, cfg_err = load_watchdog_cfg(c)
+    state = load_watchdog_state(c)
+    alerts = state.setdefault("alerts", {})
+    runs = scan_ledger(c)
+    watches = all_watches(c)
+    events = []
+    if cfg_err:
+        events.append(_ev("config", "config:" + hashlib.sha256(cfg_err.encode("utf-8")).hexdigest()[:12], cfg_err,
+                          "改好 .collab/%s；改好前按默认值巡检（不调外部命令、不自动续跑）" % WATCHDOG_FILE))
+    run_events, marked = scan_runs(c, runs, watches, dry)
+    events += run_events
+    if marked:
+        runs = scan_ledger(c)
+    events += scan_inbox(c, cfg, state, run_events)
+    events += scan_progress(c, cfg, state)
+    events += scan_locks(c)
+    events += scan_steers(c, cfg, runs, dry)
+    if retry and not dry:
+        events += scan_auto_retry(c, cfg, state, runs)
+    new, keys = [], set()
+    for e in events:
+        keys.add(e["key"])
+        a = alerts.get(e["key"])
+        if a and not a.get("closed"):
+            a["seen"] = iso(now())
+            continue
+        state["seq"] = state.get("seq", 0) + 1
+        a = dict(e, id="A-%d" % state["seq"], first=iso(now()), seen=iso(now()), closed="", acked="")
+        if e["kind"] in SCAN_INFO_KINDS:
+            a["acked"] = iso(now())
+        alerts[e["key"]] = a
+        if e.get("folded"):
+            a["acked"] = iso(now())   # 运行那条已经报了，这封信不单独报
+            continue
+        new.append(a)
+    for k, a in alerts.items():
+        if k not in keys and not a.get("closed"):
+            a["closed"] = iso(now())
+    cutoff = now() - dt.timedelta(days=SCAN_KEEP_CLOSED_DAYS)
+    for k in [k for k, a in alerts.items() if a.get("closed") and (from_iso(a["closed"]) or now()) < cutoff]:
+        del alerts[k]
+    rs = state.get("retries") or {}
+    for k in [k for k, v in rs.items() if (from_iso(v.get("last")) or now()) < cutoff]:
+        del rs[k]
+    written, body = "", ""
+    if new and notify:
+        written, body = scan_notify(c, cfg, state, new, dry)
+    elif notify:
+        scan_retry_pending(c, cfg, state, dry)
+    if new and not body:
+        body = scan_notify_text(c, new)[1]
+    state.update(last_run=iso(now()), last_duration_ms=int((time.time() - t0) * 1000), last_error="",
+                 last_new=len(new), interval_minutes=float(cfg.get("interval_minutes") or SCAN_INTERVAL_MIN),
+                 scans=state.get("scans", 0) + 1, kit_version=KIT_VERSION)
+    if not dry:
+        write_atomic(watchdog_state_path(c), json.dumps(state, ensure_ascii=False, indent=1) + "\n")
+    return new, written, body
+
+
+def open_alerts(state):
+    return [a for a in (state.get("alerts") or {}).values() if not a.get("closed") and not a.get("acked")]
+
+
+def cmd_watch_scan(c, args):
+    if sys.stdout is None:   # pythonw（计划任务不弹窗）下没有控制台
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = sys.stdout
+    quiet = getattr(args, "quiet", False)
+    try:
+        lock = FileLock(watchdog_dir(c) / "scan", wait=0, stale=600)
+        lock.__enter__()
+    except SystemExit:
+        if getattr(args, "verbose", False):
+            print("另一次巡检还在跑，这次跳过")
+        return
+    try:
+        new, written, body = watch_scan(c, dry=getattr(args, "dry_run", False), retry=not getattr(args, "no_retry", False),
+                                        notify=not getattr(args, "no_notify", False))
+    except Exception as e:  # 计划任务里没人看输出：把错误记进状态，status 能看到
+        import traceback
+        st = load_watchdog_state(c)
+        st.update(last_run=iso(now()), last_error="%s: %s" % (type(e).__name__, e),
+                  last_traceback=traceback.format_exc()[-2000:])
+        try:
+            write_atomic(watchdog_state_path(c), json.dumps(st, ensure_ascii=False, indent=1) + "\n")
+        except OSError:
+            pass
+        lock.__exit__(None, None, None)
+        if not quiet:
+            raise
+        sys.exit(1)
+    lock.__exit__(None, None, None)
+    if quiet:
+        return
+    if new:
+        print(body.rstrip())
+        if written:
+            print("\n（已写入 %s）" % written)
+    elif getattr(args, "verbose", False):
+        st = load_watchdog_state(c)
+        print("巡检完成：没有新异常（未处理告警 %d 条，用时 %d 毫秒）" % (len(open_alerts(st)), st.get("last_duration_ms", 0)))
+
+
+def alert_line(a):
+    return "- %s | %s | %s | 首次 %s%s" % (a["id"], SCAN_KIND_TEXT.get(a["kind"], a["kind"]), a["title"],
+                                         age_text(from_iso(a.get("first"))), "\n  处理：%s" % a["hint"] if a.get("hint") else "")
+
+
+def cmd_watch_alerts(c, args):
+    st = load_watchdog_state(c)
+    al = list((st.get("alerts") or {}).values()) if args.all else open_alerts(st)
+    al.sort(key=lambda a: int(a["id"].split("-")[1]))
+    if not al:
+        print("（没有%s告警）" % ("" if args.all else "未处理的"))
+        return
+    for a in al:
+        flag = "" if not args.all else ("  [已消失]" if a.get("closed") else "  [已确认]" if a.get("acked") else "  [未处理]")
+        print(alert_line(a) + flag)
+
+
+def cmd_watch_ack(c, args):
+    with FileLock(watchdog_dir(c) / "scan", stale=600):
+        st = load_watchdog_state(c)
+        hit = []
+        for a in (st.get("alerts") or {}).values():
+            if ("all" in args.ids or a["id"] in args.ids) and not a.get("acked"):
+                a["acked"] = iso(now())
+                a["ack_note"] = args.note or ""
+                hit.append(a["id"])
+        write_atomic(watchdog_state_path(c), json.dumps(st, ensure_ascii=False, indent=1) + "\n")
+    print("已确认：%s" % ("、".join(hit) if hit else "（没有匹配的未处理告警）"))
+    print("条件还在的告警不会再报；条件消失后重新出现（比如锁续期后又过期）会当新告警报。")
+
+
+def schedule_name(c):
+    return "collab-watch-" + (re.sub(r"[^A-Za-z0-9._-]+", "-", c.parent.name).strip("-") or "project")
+
+
+def cmd_watch_schedule(c, args):
+    """打印（--install 时直接执行）定时巡检的计划任务命令。Windows 用 pythonw.exe，跑的时候不弹黑窗。"""
+    every = max(1, int(args.every))
+    script = str(Path(__file__).resolve())
+    name = args.name or schedule_name(c)
+    if os.name == "nt":
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        py = str(pyw if pyw.exists() else sys.executable)
+        tr = '"%s" "%s" --collab "%s" watch --quiet' % (py, script, c)
+        create = ["schtasks", "/Create", "/F", "/SC", "MINUTE", "/MO", str(every), "/TN", name, "/TR", tr]
+        remove = ["schtasks", "/Delete", "/F", "/TN", name]
+        if args.remove:
+            cmd = remove
+        else:
+            cmd = create
+            if len(tr) > 261:
+                print("警告：/TR 有 %d 字符，超过 schtasks 的 261 字符上限。把 Python 或项目放到短一点的路径，或按 README 用 "
+                      "PowerShell 的 Register-ScheduledTask 建。" % len(tr))
+        print(subprocess.list2cmdline(cmd))
+        if args.install or args.remove:
+            p = subprocess.run(cmd, capture_output=True, **NO_WINDOW)
+            out = (p.stdout or b"") + (p.stderr or b"")
+            for enc in ("utf-8", "gbk"):
+                try:
+                    print(out.decode(enc).strip())
+                    break
+                except UnicodeDecodeError:
+                    continue
+            if p.returncode != 0:
+                sys.exit("schtasks 退出码 %s" % p.returncode)
+            print("已%s计划任务 %s。查看：schtasks /Query /TN %s /V /FO LIST" % ("删除" if args.remove else "创建", name, name))
+        else:
+            print("\n（只打印没执行。确认后加 --install 创建；删除用 --remove --install 或上面的 /Delete 命令：%s）"
+                  % subprocess.list2cmdline(remove))
+        return
+    line = "*/%d * * * * %s %s --collab %s watch --quiet" % (every, sys.executable, script, c)
+    print(line)
+    print("\n（cron：`crontab -e` 加上面这一行。--install 只支持 Windows 的计划任务）")
+
+
 # ---------- init ----------
 
-KEEP_EMPTY = {"progress", "locks", "comms", "dispatch", "results", "inbox", "runs", "checks", "disputes"}
+KEEP_EMPTY = {"progress", "locks", "comms", "dispatch", "results", "inbox", "runs", "checks", "disputes", "steer"}
 
 
 def cmd_init(c, args):
@@ -3978,7 +4956,7 @@ def cmd_init(c, args):
         top = rel.parts[0] if rel.parts else ""
         skip = {n for n in names if n == "__pycache__"}
         if not rel.parts:
-            skip |= {n for n in names if n in ("launchers.json", "knowledge", "skills", "worktrees", ADHOC_FILE)
+            skip |= {n for n in names if n in ("launchers.json", WATCHDOG_FILE, "knowledge", "skills", "worktrees", ADHOC_FILE)
                      or n.endswith(".lock") or n.endswith(".tmp")}
         if top in KEEP_EMPTY:
             # 只带走 README 和 example，丢掉项目数据
@@ -3986,7 +4964,7 @@ def cmd_init(c, args):
                      and not n.lower().startswith("example")}
             if top == "inbox":
                 skip |= {n for n in names if (Path(d) / n).is_dir() and n not in ("coordinator", "user")}
-            elif top in ("runs", "results", "progress", "dispatch", "comms", "locks", "checks", "disputes"):
+            elif top in ("runs", "results", "progress", "dispatch", "comms", "locks", "checks", "disputes", "steer"):
                 skip |= {n for n in names if (Path(d) / n).is_dir()}
         return skip
 
@@ -4062,8 +5040,22 @@ def main():
     p.add_argument("--watch-hours", type=float, default=WATCH_MAX_HOURS,
                    help="一条链最长跑多久（小时，不算等额度，默认 %d）；等额度另算，上限也是这么久" % WATCH_MAX_HOURS)
     add_run_opts(p)
-    p = sub.add_parser("watch", help="看门狗：list 看状态，stop 停（协调者接手前），adopt 接手失联的看门狗")
-    wsub = p.add_subparsers(dest="wcmd", required=True)
+    p = sub.add_parser("watch", help="不带子命令：定时巡检一次（给计划任务用，纯脚本不调模型，没异常不输出）；"
+                                     "alerts/ack/schedule 管巡检告警和计划任务；list/stop/adopt 管 launch --watch 的看门狗")
+    add_scan_opts(p)
+    wsub = p.add_subparsers(dest="wcmd")
+    q = wsub.add_parser("scan", help="巡检一次（和不带子命令一样）")
+    add_scan_opts(q)
+    q = wsub.add_parser("alerts", help="列出巡检的未处理告警（--all 含已确认和已消失的）")
+    q.add_argument("--all", action="store_true")
+    q = wsub.add_parser("ack", help="确认告警（处理完了），不再出现在看板")
+    q.add_argument("ids", nargs="+", help="告警编号 A-n，可多个，或 all")
+    q.add_argument("--note", default="", help="怎么处理的（记进状态）")
+    q = wsub.add_parser("schedule", help="打印建 Windows 计划任务（或 cron）的命令；--install 直接建")
+    q.add_argument("--every", type=int, default=SCAN_INTERVAL_MIN, help="每几分钟跑一次（默认 %d）" % SCAN_INTERVAL_MIN)
+    q.add_argument("--name", help="计划任务名（默认 collab-watch-<项目目录名>）")
+    q.add_argument("--install", action="store_true", help="直接执行 schtasks（Windows）")
+    q.add_argument("--remove", action="store_true", help="删除计划任务（和 --install 一起用才执行）")
     q = wsub.add_parser("list", help="列出看门狗（默认只列在管的和 24 小时内结束的）")
     q.add_argument("--all", action="store_true")
     q = wsub.add_parser("stop", help="让看门狗停下：等待中的立刻停，运行中的等当前运行跑完后不再续")
@@ -4146,6 +5138,9 @@ def main():
     p = sub.add_parser("adhoc", help="手动提问登记：adhoc \"<描述>\" --id manual-codex；note / done / list / promote / setup，"
                                      "`adhoc -h` 看细节", add_help=False)
     p.add_argument("rest", nargs=argparse.REMAINDER)
+    p = sub.add_parser("steer", help="插话信箱：steer <运行ID或任务ID> \"内容\" 给运行中的 Agent 补充要求；check / ack / list / show，"
+                                     "`steer -h` 看细节", add_help=False)
+    p.add_argument("rest", nargs=argparse.REMAINDER)
     p = sub.add_parser("version", help="打印版本和哈希；--check 核对其他副本（文件或目录，目录会递归找 collab.py）")
     p.add_argument("--check", nargs="*", help="要核对的 collab.py 文件或目录")
     p = sub.add_parser("init", help="把干净的 .collab 装到别的项目")
@@ -4162,7 +5157,7 @@ def main():
         if argv[i].startswith("--collab="):
             i += 1
             continue
-        if argv[i] == "adhoc":
+        if argv[i] in ("adhoc", "steer"):
             argv, rest = argv[:i + 1], argv[i + 1:]
         break
     args = ap.parse_args(argv)
@@ -4172,7 +5167,7 @@ def main():
     {"status": cmd_status, "prompt": cmd_prompt, "launch": cmd_launch, "runs": cmd_runs, "retry": cmd_retry,
      "verify": cmd_verify, "lock": cmd_lock, "unlock": cmd_unlock, "init": cmd_init, "abort": cmd_abort,
      "version": cmd_version, "related": cmd_related, "dispute": cmd_dispute, "watch": cmd_watch, "adhoc": cmd_adhoc,
-     "_supervise": cmd_supervise}[args.cmd](c, args)
+     "steer": cmd_steer, "_supervise": cmd_supervise}[args.cmd](c, args)
 
 
 if __name__ == "__main__":
