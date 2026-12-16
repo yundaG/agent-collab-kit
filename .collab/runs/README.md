@@ -22,6 +22,8 @@
 
 `retry` 续跑前查账本防重复：同一次运行只续一次（之后要续就对最新那次 retry），同一任务同一 Agent 正在跑或之后已有新运行时也拒绝；另在 `claims/<运行ID>.retry` 原子认领，两个 retry 同时开跑只有一个能拉起。确认情况后可加 `--force` 跳过这些检查。查看：`python .collab/scripts/collab.py runs --since 24h`。
 
+唤醒协调者（3.6.0，`watchdog.json` 的 `wake_coordinator`）的运行 `kind` 为 `wake`、任务 `WAKE`，指令存在 `watchdog/wakes/<运行ID>.md`；巡检状态 `watchdog/state.json` 的 `wake` 记着冷却、今天的次数、正在跑的和上一次结果。
+
 看门狗的事件（开始看守、判定中断、自动续跑、等额度恢复、完成、停下、放弃、接手）也记在 `YYYY-MM-DD.jsonl`，`kind` 为 `watch`，运行 ID 写成 `<链ID>~w<序号>`；它续跑出来的运行带 `watch_chain`。
 
 定时巡检发现「进程已死但账本还是运行中」（监督进程和平台进程都不在了）时，会替它补记一行终态：结果「被中断」，`error_line` 写明是巡检补记，`scan_marked` 为 true，并释放它的工作区锁。平台进程还活着（成了孤儿）的不动，只告警。3.5.0 起运行行多记 `pid_started`（监督进程启动时间），用来识别 PID 被复用。

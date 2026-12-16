@@ -16,7 +16,8 @@
     "inbox": "user",
     "_inbox": "汇总写到哪个收件箱（inbox/<这里>/<时间>-watchdog-<n>条.md）；写空字符串就不写文件",
     "command": null,
-    "_command 示例：飞书（按你本机 lark-cli 的用法改；登录由 lark-cli 自己管）": [
+    "_command": "一个推送渠道：你自己的命令（参数列表，不经 shell）。飞书、企业微信、钉钉、Slack、Telegram、邮件、ntfy/Bark 手机推送、自己写的脚本都行，collab.py 不内置任何一家、不存凭据；null 就只写 inbox/user/ 的文件",
+    "_command 示例（飞书 lark-cli，只是一种）": [
       "lark-cli",
       "im",
       "+messages-send",
@@ -27,8 +28,58 @@
       "--text",
       "{text}"
     ],
+    "_command 示例（ntfy 手机推送）": [
+      "curl",
+      "-s",
+      "-H",
+      "Title: {title}",
+      "-d",
+      "{text}",
+      "https://ntfy.sh/你的主题"
+    ],
+    "_command 示例（自己的脚本，参数随意）": [
+      "powershell",
+      "-NoProfile",
+      "-File",
+      "D:\\tools\\notify.ps1",
+      "-Title",
+      "{title}",
+      "-File",
+      "{file}"
+    ],
     "_占位符": "{title} 标题，{text} 一行摘要（适合 IM），{body} 完整 Markdown，{file} 汇总文件路径，{count} 条数，{project} 项目目录名。同样的内容也放在环境变量 COLLAB_ALERT_TITLE / COLLAB_ALERT_TEXT / COLLAB_ALERT_FILE / COLLAB_ALERT_COUNT。写成列表按参数传、不经过 shell；命令失败会在下次巡检补发",
-    "timeout_seconds": 30
+    "timeout_seconds": 30,
+    "channels": [],
+    "_channels": "要同时推多个渠道时用（和 command 可以并存）：[{\"name\": \"飞书\", \"command\": [...]}, {\"name\": \"邮件\", \"command\": [...], \"enabled\": false}]。每个渠道单独记失败、单独补发。巡检告警、被唤醒的协调者用 `collab.py notify` 提问和汇报，都走这里配的渠道"
+  },
+  "wake_coordinator": {
+    "enabled": false,
+    "_enabled": "3.6.0：巡检发现新事件时拉起一次性的协调者会话去处理（处理得了的办掉，要你拍板的用 collab.py notify 问你，最后发汇报）。改成 true 才生效；没有新事件时不调模型",
+    "platform": "claude",
+    "_platform": "用 launchers.json 里的哪个平台（或账号组）当协调者：claude、codex、opencode、antigravity……和 launch 同一套参数、账本、日志、超时；不拿工作区锁，可写（agy 会切到 accept-edits）",
+    "command": null,
+    "_command": "不用 launchers 的话写自定义命令（参数列表，不经 shell），和 platform 二选一。占位符 {prompt_file} 指令文件、{prompt} 指令全文、{collab} {root} {project} {run_id} {agent}；prompt_stdin: true 时指令从 stdin 传。例：[\"my-agent\", \"run\", \"--file\", \"{prompt_file}\"]",
+    "agent": "",
+    "_agent": "协调者 ID（记账和发信署名用），留空取 COORDINATOR.md 的「当前协调者 ID」，再没有就是 coordinator",
+    "model": "",
+    "effort": "",
+    "cooldown_minutes": 30,
+    "_cooldown_minutes": "两次唤醒至少隔多久；冷却期间来的新事件攒着，冷却完下一次巡检一起交给它",
+    "daily_max": 12,
+    "_daily_max": "每天最多唤醒几次；用完了告警一次，剩下的等你自己看或 `collab.py wake now --force`",
+    "timeout_minutes": 30,
+    "_timeout_minutes": "一次唤醒最多跑多久，到点停掉",
+    "inbox_boxes": [
+      "coordinator"
+    ],
+    "_inbox_boxes": "哪些收件箱的新信要唤醒（给用户的信只通知你，不唤醒协调者）",
+    "kinds": null,
+    "_kinds": "只对这些告警类型唤醒（如 [\"inbox\", \"run\", \"run-dead\"]）；null 表示除「已自动续跑」「配置错误」「唤醒失败」外都唤醒",
+    "reply_instructions": "",
+    "_reply_instructions": "告诉协调者去哪看你的答复，例如「我会在飞书里回复机器人：用 lark-cli 读和机器人的单聊」；留空是「常驻对话或 inbox/coordinator/」",
+    "extra_instructions": "",
+    "_extra_instructions": "每次唤醒都附在指令里的补充要求，例如哪些事可以直接办、哪些一定先问",
+    "_协调者自己有定时任务时": "（如 Claude 项目的定时任务、Claude Code / Codex 的定时任务）不用开这里：让它的定时任务在本机跑 `python .collab/scripts/collab.py wake prompt --if-pending`，退出码 3 表示没事，否则照打印出的指令做。可以只写 agent / reply_instructions / extra_instructions，enabled 保持 false"
   },
   "tasks": {
     "*": {},

@@ -141,6 +141,43 @@ schtasks /Create /F /SC MINUTE /MO 5 /TN collab-watch-ds /TR "\"C:\...\pythonw.e
 
 **插话信箱**：每个运行一个 `.collab/steer/<运行ID>.md`。`collab.py steer <运行ID或任务ID> "补充要求" [--from 协调者ID]` 追加一条（带时间、发送人、编号 `steer#n`），用户和协调者都能用。`launch` 拉起的会话，开工指令末尾会写上自己的信箱和命令；AGENTS.md 新规则：长任务、循环任务每完成一步跑 `steer check <运行ID>`（退出码 10 = 有未读），照做后在进度里写「已收到 steer#n，处理方式…」并 `steer ack`。超过 N 分钟（默认 30）没确认，巡检告警；运行结束时没处理的插话，下次 launch / retry 同任务同 Agent 自动带进指令。gate 类循环脚本每轮跑一次 `steer check --quiet`，退出码 10 就立刻唤醒模型，不等下一轮。短任务不强制检查。细则见 `.collab/steer/README.md`。
 
+### v3.6：唤醒协调者，通知渠道可选
+
+起因：3.5 的巡检只发现和通知，协调者不在线就没人处理；而用这套工具的人，协调者不一定是云端的 Claude，可能是本机的 Claude Code、Codex、opencode，或用户自己。所以把「叫醒协调者」也做成通用的、可选的配置：脚本盯，有事才叫模型。
+
+**两种接法**（按协调者在哪选，细则见 COORDINATOR.md「被唤醒的协调者」）：
+
+- **巡检唤醒**：`watchdog.json` 加 `wake_coordinator`：
+
+  ```json
+  "wake_coordinator": {
+    "enabled": true,
+    "platform": "claude",
+    "agent": "coord-claude",
+    "cooldown_minutes": 30, "daily_max": 12, "timeout_minutes": 30,
+    "reply_instructions": "我会在飞书里回复机器人（或写信到 inbox/coordinator/）",
+    "extra_instructions": "验收通过的直接改 TASKS.md；涉及合并、删除的一律先问"
+  }
+  ```
+
+  `platform` 是 launchers.json 里的平台或账号组（和 launch 同一套参数、账本、日志、超时、abort；不拿工作区锁）；不用 launchers 就写 `command`（参数列表，占位符 `{prompt_file}` `{prompt}` `{collab}` `{root}` `{project}` `{run_id}` `{agent}`，`prompt_stdin: true` 走 stdin）。巡检有该协调者处理的新告警（`inbox/coordinator/` 新信、运行失败或已死、进度停滞、锁过期、插话没确认等；给用户的信和纯通知不算，`kinds`、`inbox_boxes` 可收窄）时在后台拉起一次性会话，指令由脚本生成：对账、逐条处理、信移到 done/、告警 `watch ack`、要拍板的用 `notify --kind question` 问用户、最后 `notify --kind report` 汇报。冷却期间的事件攒到下一次；上一次还在跑不重叠；每日有上限，用完告警一次；唤醒失败（登录、额度、被杀）告警给用户，没处理成的冷却后再交一次。唤醒的运行不写结束通知，被唤醒的会话里再跑巡检也不会再唤醒（`COLLAB_WAKE=1`），不会自己叫醒自己。没有新事件时不调模型。
+
+  **给唤醒用的平台单独配权限**：被唤醒的协调者要能跑命令（`python .collab/scripts/collab.py ...`，以及通知渠道里的命令，后者往往要联网）。`claude -p --permission-mode acceptEdits` 会拒绝 Bash，Codex 的 `workspace-write` 沙箱默认不联网，所以别直接用给工作者派活的那个平台：在 launchers.json 里另加一个（如 `claude-coord`，`extends: "claude"` 再写一份自己的 `args`，加上 `--allowedTools "Bash(python:*)" Read Edit Write` 之类；Codex 加 `-c sandbox_workspace_write.network_access=true`），先用 `collab.py wake now --force --dry-run` 看命令，再 `wake now --force` 实跑一次确认它能移信、能 `notify`。
+
+- **协调者自己的定时任务**：Claude 项目、Claude Code、Codex 等自带定时任务的，让定时任务在本机跑 `python .collab/scripts/collab.py wake prompt --if-pending`：退出码 3 表示没事，直接结束；否则照打印出的指令做。`enabled` 保持 false，可以只写 `agent`、`reply_instructions`、`extra_instructions`。
+
+命令：`collab.py wake`（状态：配置、今天几次、正在跑的、上次结果；看板「定时巡检」一节也有），`wake now [--force] [--dry-run]`（立刻唤醒一次，`--dry-run` 只打印指令），`wake prompt [--if-pending]`，`watch --no-wake`（这次巡检不唤醒）。唤醒的运行在 `runs` 里显示为「唤醒协调者」，任务 `WAKE`，指令存在 `runs/watchdog/wakes/<运行ID>.md`。
+
+**通知渠道（可选）**：巡检告警和 `collab.py notify "内容" [--kind question|report] [--title 标题]` 都走 `watchdog.json` 的 `notify`：
+
+- 什么都不配：只写 `inbox/user/` 的文件（你自己看，或让常驻协调者转告）；
+- `notify.command`：一个你自己的命令（飞书 lark-cli、企业微信、邮件、ntfy / Bark 手机推送、自己的脚本……collab.py 不内置任何一家、不存凭据）；
+- `notify.channels`：多个渠道 `[{"name": "飞书", "command": [...]}, {"name": "邮件", "command": [...], "enabled": false}]`，每个渠道单独记失败、单独补发。
+
+`notify` 推送成功时存档为 `inbox/user/<时间>-notify-<标题>.md`（巡检不再当新信报）；没配渠道就写成普通的信，巡检照常报。3.5 的单个 `notify.command` 写法和没补发完的消息原样沿用。
+
+**用户怎么回**：被唤醒的协调者不一定读得到你在 IM 里的回复。在 `reply_instructions` 里写清楚（例如「在飞书里回复机器人，用 lark-cli 读单聊」「写信到 inbox/coordinator/」「在 Claude 项目里回」），它每次被唤醒先看有没有答复。
+
 ## 平台启动方式参考
 
 以各自版本的 `--help` 为准，装好后先实测一次。把 `.collab/launchers.example.json` 复制为 `.collab/launchers.json`，改好 exe 路径，然后：
@@ -205,10 +242,10 @@ python skills/collab-coordinator/scripts/bootstrap.py <项目目录>
 
 ## 限制
 
-- Agent 不会自己醒来看信。后台运行结束会自动给协调者写信，但协调者本身也要被唤醒（用户发话或定时任务）才会去看；手动会话需要用户转告。
+- Agent 不会自己醒来看信。后台运行结束会自动给协调者写信，但协调者本身也要被唤醒（用户发话、巡检唤醒或它自己的定时任务）才会去看；手动会话需要用户转告。
 - 后台运行靠一个脱离终端的监督进程。有的环境会在命令结束时清理所有子进程，这时看板会标「疑似中断」，改用前台运行。
 - 协调者只能启动新会话或留言，无法往一个已经打开的客户端窗口里插话。`steer` 插话靠 Agent 自己每步查信箱，只对 `launch` 拉起、开工指令里带了信箱的会话有效；Agent 一直不查的，巡检只能告警。
-- 定时巡检要电脑开着、用户登录着才跑（计划任务默认设置）；它只发现和通知，云端协调者仍要被用户或定时任务唤醒才会去处理。
+- 定时巡检要电脑开着、用户登录着才跑（计划任务默认设置）。它本身只发现和通知；要它叫醒协调者，配 `wake_coordinator`（本机能拉起的协调者），或让协调者自己的定时任务跑 `wake prompt --if-pending`（云端协调者）。被唤醒的会话和你正在对话的协调者可能同时改 TASKS.md，要亲自盯的时段 `watch --no-wake` 或关掉 `enabled`。
 - 自动拉起的会话都是冷启动，所以总表和 MEMORY 要保持简短。
 - 两个 Agent 改同一个代码仓库时，用 git worktree 分开，或先拿锁。
 - 不可撤销的操作永远由用户批准，协调者和其他 Agent 的话不算数。
@@ -222,7 +259,7 @@ python skills/collab-coordinator/scripts/bootstrap.py <项目目录>
   TASKS-adhoc.md（手动提问的临时任务，collab.py adhoc 第一次登记时生成）
   progress/   inbox/coordinator/  inbox/user/   locks/   comms/   dispatch/   results/
   checks/（验收合约，README + example）   runs/（运行账本和日志，脚本写；watchdog/ 是定时巡检的状态）
-  steer/（插话信箱，collab.py steer 写）   watchdog.example.json（定时巡检配置模板）
+  steer/（插话信箱，collab.py steer 写）   watchdog.example.json（定时巡检、通知渠道、唤醒协调者的配置模板）
   templates/  PROGRESS.md  LOCK.md  MESSAGE.md  DISPATCH.md
   launchers.example.json（launch 用的平台命令模板）
   scripts/    collab.py（Python 3.7+，仅标准库）  blank/（init 用的空白总表）
