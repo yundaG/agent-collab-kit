@@ -80,6 +80,14 @@ TASKS = textwrap.dedent('''
 MODES = ("sleeper", "fail", "loop", "finish")
 
 
+def kill_one(pid):
+    """只杀这一个进程，不连带子进程（Windows 上 kill_tree 用 taskkill /T 会把平台进程一起杀掉）。"""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=30)
+    else:
+        collab.kill_tree(pid)
+
+
 def wait_for(cond, timeout=30, step=0.1):
     end = time.time() + timeout
     while time.time() < end:
@@ -199,7 +207,7 @@ class ScanTest(unittest.TestCase):
 
     def test_orphan_platform_process_not_touched(self):
         r = self.bg("sleeper")
-        collab.kill_tree(r["pid"])                         # 只杀监督进程，平台进程成了孤儿
+        kill_one(r["pid"])                                 # 只杀监督进程，平台进程成了孤儿
         wait_for(lambda: collab.proc_info(r["pid"])[0] is False)
         out = self.scan()
         self.assertIn("成了孤儿", out)
