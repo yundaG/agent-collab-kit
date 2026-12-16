@@ -19,11 +19,23 @@
 
 1. 读 [COORDINATOR.md](COORDINATOR.md)、[PROJECT.md](PROJECT.md)（尤其「共同约束」）、[TASKS.md](TASKS.md) 中自己的任务、[DECISIONS.md](DECISIONS.md)、[MEMORY.md](MEMORY.md)。
 2. 看 `inbox/<你的ID>/` 里未处理的消息（`done/` 以外的文件）。
-3. 看 `locks/`，确认你要用的共享资源没被别人占着。
+3. 看 `locks/`，确认你要用的共享资源没被别人占着；再看一眼 `python .collab/scripts/collab.py status` 的「临时任务」一节（或 `adhoc list`），那是用户在各客户端里手动让人正在做的事，范围和你重叠就先告诉协调者或用户，避免撞车。
 4. 查相关任务，别重复走别人走过的路：看 TASKS.md 里的其他任务、MEMORY.md、DECISIONS.md、别人进度里同类任务的「已完成」「验证与待验证」「踩过的坑」，以及 `results/` 里的产物。开工指令里 collab.py 按字面相似度列出的相关任务只是线索，换了说法的它找不到，自己再查一遍（`python .collab/scripts/collab.py related --text "关键词"` 可以帮着找）。已验证的结论直接用，别人走不通的路别再走，在进度「参考了」一栏写明借鉴了什么。发现和别的任务实质重复，按下面「对指令有异议」提出来，类型写 `duplicate`。
 5. 在 `progress/<你的ID>.md` 按 [进度模板](templates/PROGRESS.md) 新建或更新任务段落。
-   - 任务不在 TASKS.md：用临时编号 `<你的ID>-<YYYYMMDD-HHMM>`，并给 `inbox/coordinator/` 发消息请求登记。
+   - 没有开工指令、是用户在客户端里直接提的请求：按下面「手动请求」先用 `collab.py adhoc` 登记，不用自己编临时编号。
    - TASKS.md 显示该任务负责人已不是你：把你的段落状态改为「已移交 → <新负责人>」，写清接手第一步，然后停止该任务。
+
+## 手动请求（没有开工指令时）
+
+用户直接在客户端（Codex、Claude、opencode、Antigravity 等）里提的请求，没有 collab.py 生成的开工指令，也要进账本，不然协调者和别的 Agent 看不到，可能重复做、改同一个文件、结果找不到。
+
+- 纯问答（不改文件、几句话答完）可以跳过。其余的先登记再动手。
+- 用本客户端的**常驻 ID**，不用问用户：Codex `manual-codex`、Claude Code / Claude 桌面端 `manual-claude`、opencode `manual-opencode`、Antigravity `manual-agy`（名册见 PROJECT.md，新客户端用 `manual-<客户端名>`，请协调者 `adhoc setup --extra` 登记）。被 `collab.py launch` 拉起的派活会话不登记，按开工指令做。
+- 登记：`python .collab/scripts/collab.py adhoc "<一句话描述>" --id <常驻ID> --prompt "<用户原话>" --scope "<要动的文件或资源>"`。原话很长或带引号时先写进一个 UTF-8 文件，用 `--prompt-file <路径>`。脚本加锁分配编号 `M-YYYYMMDD-NN`，写进 `TASKS-adhoc.md`（状态 进行中），把提示词和原话存到 `dispatch/<编号>-<常驻ID>.md`，在 `progress/<常驻ID>.md` 建好段落，建 `results/<编号>/<常驻ID>/`。
+- 遵守锁：项目目录有派活会话的工作区锁、或 `--lock` 要的资源被占时，脚本不登记并退出码 4，把谁占着告诉用户，等释放；只读的事加 `--readonly`；用户坚持现在改才加 `--ignore-lock`（记进备注）。要独占共享资源就登记时加 `--lock <资源>`，`adhoc done` 自动释放。脚本输出里列着别的客户端正在手动做的事，范围重叠先告诉用户。
+- 同一个客户端开几个窗口会共用常驻 ID 和进度文件，所以进度不要手改，用脚本写：`adhoc note <编号> "一句话进展" [--set 踩过的坑=...] [--state 阻塞]`。
+- 做完：`adhoc done <编号> --summary "结果一句话" [--result 产物路径]`；用户说不做了用 `--abandon`。
+- 用户的话就是这次的指令，不用给协调者写信请示。协调者要派给别人或长期跟踪时会 `adhoc promote` 转成正式任务；转正后按 TASKS.md 的新编号做。
 
 ## 进行中
 
@@ -59,6 +71,7 @@
 | 位置 | 写入人 | 其他人怎么参与 |
 | --- | --- | --- |
 | `COORDINATOR.md`、`PROJECT.md`、`TASKS.md`、`DECISIONS.md`、`MEMORY.md` | 当前协调者 | 写信到 `inbox/coordinator/` |
+| `TASKS-adhoc.md`、`progress/manual-*.md` | `collab.py adhoc`（加文件锁写，客户端经它登记和记进展） | 只读；协调者用 `adhoc promote` 转正 |
 | `progress/<ID>.md` | 该 ID 的当前会话 | 只读 |
 | `inbox/<收件人>/` | 发件方各建一个新文件 | 收件人处理后移到 `inbox/<收件人>/done/` |
 | `locks/<资源>.md` | 当前持有者创建，释放时删除 | 只读；过期后按锁规则接管 |

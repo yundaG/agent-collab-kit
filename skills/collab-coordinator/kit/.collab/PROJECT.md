@@ -23,3 +23,7 @@
 | Agent ID | 平台 | 在哪运行 | 启动方式 | 能用的资源 | 进度文件 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `coordinator` | | | | | 不写进度，写总表 | 当前协调者见 COORDINATOR.md |
+| `manual-codex` | Codex | 用户本机客户端 | 用户在客户端里直接提问（常驻 ID，`collab.py adhoc` 登记） | 按用户当次要求 | progress/manual-codex.md（经 collab.py adhoc 写） | 无派活单的手动请求默认用它 |
+| `manual-claude` | Claude Code / Claude 桌面端 | 用户本机客户端 | 用户在客户端里直接提问（常驻 ID，`collab.py adhoc` 登记） | 按用户当次要求 | progress/manual-claude.md（经 collab.py adhoc 写） | 无派活单的手动请求默认用它 |
+| `manual-opencode` | opencode | 用户本机客户端 | 用户在客户端里直接提问（常驻 ID，`collab.py adhoc` 登记） | 按用户当次要求 | progress/manual-opencode.md（经 collab.py adhoc 写） | 无派活单的手动请求默认用它 |
+| `manual-agy` | Antigravity | 用户本机客户端 | 用户在客户端里直接提问（常驻 ID，`collab.py adhoc` 登记） | 按用户当次要求 | progress/manual-agy.md（经 collab.py adhoc 写） | 无派活单的手动请求默认用它 |
