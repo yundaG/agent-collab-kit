@@ -8,6 +8,7 @@
 | [COORDINATOR.md](COORDINATOR.md) | 当前协调者、职责、派活方式、切换流程 | 协调者 |
 | [PROJECT.md](PROJECT.md) | 目标、共同约束、Agent 名册 | 协调者 |
 | [TASKS.md](TASKS.md) | 任务总表 | 协调者 |
+| `TASKS-adhoc.md` | 用户在客户端里手动提的临时任务（`M-YYYYMMDD-NN`），第一次 `collab.py adhoc` 时生成 | collab.py（加锁） |
 | [DECISIONS.md](DECISIONS.md) | 用户已确认的决定 | 协调者 |
 | [MEMORY.md](MEMORY.md) | 稳定、可复用的已验证事实 | 协调者 |
 | [progress/](progress/) | 各 Agent 的进度和日志 | 各 Agent 只写自己的 |
@@ -22,4 +23,4 @@
 | [runs/](runs/README.md) | 运行账本、日志（launch / retry / verify 自动写） | collab.py |
 | [templates/](templates/) | 进度、锁、消息、开工指令模板 | — |
 
-一眼看全局：`python .collab/scripts/collab.py status`。看最近的运行：`python .collab/scripts/collab.py runs --since 24h`。找相关任务和它们留下的要点：`python .collab/scripts/collab.py related T-001`。
+一眼看全局：`python .collab/scripts/collab.py status`。看最近的运行：`python .collab/scripts/collab.py runs --since 24h`。找相关任务和它们留下的要点：`python .collab/scripts/collab.py related T-001`。客户端收到没有开工指令的手动请求：`python .collab/scripts/collab.py adhoc "<描述>" --id manual-<客户端>`（见 AGENTS.md「手动请求」）。

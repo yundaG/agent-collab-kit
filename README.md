@@ -36,6 +36,7 @@
 | 并行改同一个仓库 | `launch ... --worktree`，每个会话一个独立分支和目录；只读任务加 `--readonly` 不占锁 |
 | 占用共享环境 | `python .collab/scripts/collab.py lock <资源> --agent <ID> --task <任务> --hours 2`，用完 `unlock` |
 | 工作者觉得指令不对 | 工作者 `collab.py dispute open <任务> --agent <ID> --kind ... --text "理由"`；协调者 `dispute reply <异议ID> --action adopt\|revise\|rebut`；谈不拢自动写 `inbox/user/` 请你仲裁，协调者用 `dispute rule` 记下你的裁决 |
+| 在客户端里直接让 Agent 干活（没派活单） | 客户端按根目录 AGENTS.md / CLAUDE.md / GEMINI.md 的规则自己先跑 `collab.py adhoc "<描述>" --id manual-<客户端>` 登记成临时任务 `M-YYYYMMDD-NN`，你不用指定 ID；`status` 看板单列显示，协调者可 `adhoc promote` 转正 |
 | 查重、找可参考的任务 | `python .collab/scripts/collab.py related T-001` 或 `related --text "任务描述"` |
 | 给某个 Agent 留言 | 在 `inbox/<ID>/` 新建一个文件，模板见 `templates/MESSAGE.md` |
 | 换人接手任务 | 协调者改 `TASKS.md` 负责人；新负责人沿用任务 ID，在自己进度里写「接自 X」 |
@@ -82,6 +83,19 @@
 `launch ... --background --watch`：后台监督进程跑完一次后不退出，判断任务做完没有（看进度里本任务的状态）。意外中断（超时、卡死、网络错误、进程退出但还是「进行中」、进度长时间不动）就按 retry 的规则自动续跑，有进度发「继续」并续接会话；额度用完先按 `--failover` 换号，否则等到重置时间（解析不出就退避）再续；连续 K 次（`--max-retries`，默认 3）续跑都没有新进度就写信到 `inbox/user/` 并停下。等人的情况（阻塞、有异议、人工中止、登录失效）不续。每次中断和续跑都记账本并通知协调者；同一任务一个看门狗，看门狗在管时手动 launch / retry 会被拒，`watch stop` 交还给协调者，重启后看门狗失联用 `watch adopt` 接手（先停掉孤儿平台进程）。细则见 `.collab/COORDINATOR.md`。
 
 `runs/` 和 `dispatch/` 里有开工指令全文，项目要发给别人时不要带上这两个目录；`collab.py init` 装新项目时不会复制它们。
+
+### v3.4：客户端手动提问自动登记
+
+以前只有协调者派的活（`launch` / `prompt`）进账本；用户直接在 Codex、Claude、opencode、Antigravity 里提的事，协调者和别的 Agent 都看不到。现在根目录三个片段里多了一条规则：没有开工指令的手动请求（纯问答除外），客户端先用自己的常驻 ID 跑
+
+```
+python .collab/scripts/collab.py adhoc "<一句话描述>" --id manual-codex --prompt "<用户原话>" --scope "<要动的文件>"
+```
+
+- 常驻 ID：`manual-codex`、`manual-claude`、`manual-opencode`、`manual-agy`，写在 PROJECT.md 名册里（老项目跑一次 `adhoc setup` 补上）。
+- 脚本加文件锁分配编号 `M-YYYYMMDD-NN`，追加到 `.collab/TASKS-adhoc.md`（TASKS.md 仍只归协调者），提示词和用户原话存 `dispatch/M-...-<ID>.md`（同一模板），进度段落写进 `progress/<常驻ID>.md`，产物目录 `results/M-.../<ID>/`。几个客户端同时登记、同一客户端开几个窗口都不会冲突或丢条目。
+- 遵守锁：项目目录有派活会话的工作区锁、或 `--lock` 要的资源被占时不登记（退出码 4），只读加 `--readonly`；`--lock` 拿的锁 `adhoc done` 时释放。`launch` 派可写任务时会提示同目录里正在手动做的事。
+- 进展 `adhoc note`，收尾 `adhoc done`，查看 `adhoc list`；`status` 看板单列「临时任务」，4 小时没动的会提醒。协调者用 `adhoc promote <编号> [--owner X]` 转成 TASKS.md 的正式任务。
 
 ## 平台启动方式参考
 
@@ -160,6 +174,7 @@ python skills/collab-coordinator/scripts/bootstrap.py <项目目录>
 ```
 .collab/
   README.md  AGENTS.md  COORDINATOR.md  PROJECT.md  TASKS.md  DECISIONS.md  MEMORY.md
+  TASKS-adhoc.md（手动提问的临时任务，collab.py adhoc 第一次登记时生成）
   progress/   inbox/coordinator/  inbox/user/   locks/   comms/   dispatch/   results/
   checks/（验收合约，README + example）   runs/（运行账本和日志，脚本写）
   templates/  PROGRESS.md  LOCK.md  MESSAGE.md  DISPATCH.md

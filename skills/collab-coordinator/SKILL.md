@@ -65,6 +65,7 @@ python <skill>/scripts/bootstrap.py <项目根目录> --coordinator-id <你的ID
   - 超过 4 小时没更新的进行中任务，标「疑似停滞」并去问负责人
   - 看看板「运行」一节和 collab.py 自动写的运行结束通知：超时不算失败，先看负责人进度，再 `collab.py retry <运行ID>`；结果是「额度/限流用完」的不要 retry，把平台、任务和重置时间报给用户，到点再续或经用户同意换平台（托管模式加了 `--failover` 的会自动换账号）；「空闲预警」「疑似循环」的看日志，跑偏就 `collab.py abort <运行ID> --reason ...`，中止过的不自动续跑；看板「看门狗」一节在管的任务不要手动 retry，「失联」的 `collab.py watch adopt <链>` 接手，看门狗「连续失败放弃」的信要转告用户；同一缺陷打回 3 轮不过就停下问用户；有验收合约的任务交付后跑 `collab.py verify <任务>`
   - 看板「异议」一节：「待协调者回应」的必须先回应，`collab.py dispute show <异议ID>` 看理由后 `dispute reply <异议ID> --action adopt|revise|rebut --text ...`（坚持要讲理由），再用 `launch <任务> <ID> --platform <平台> --session auto` 把回应带过去；「待用户仲裁」的在对话里提醒用户，用户拍板后 `dispute rule <异议ID> --side worker|coordinator|other --text "用户原话"`（自动写 DECISIONS.md）。规则见 COORDINATOR.md「异议与仲裁」
+  - 看板「临时任务」一节：用户在各客户端里手动提的事（`collab.py adhoc` 登记在 TASKS-adhoc.md，你不手改）。派可写任务前看有没有撞范围；4 小时没动的问用户；要派给别人或长期跟踪的 `collab.py adhoc promote <编号> [--owner <ID>]` 转正。名册缺常驻 ID（manual-codex 等）时跑 `collab.py adhoc setup`。规则见 COORDINATOR.md「手动提问」
   - 上下文被压缩或隔了很久回来，先跑 `status` 再动手
 - **拆任务**：先 `collab.py related --text "任务描述"` 查有没有重复或可参考的任务。写进 TASKS.md，编号 `T-001` 起。每条写明负责人、目标与交付物、范围与资源、对外渠道发送人。能用脚本判定完成的，同时写验收合约 `.collab/checks/<任务ID>.json`（见 `checks/README.md`）。
 - **派活**：
