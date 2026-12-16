@@ -1,13 +1,13 @@
 {
-  "_说明": "复制为 .collab/watchdog.json 后按需改。collab.py watch（定时巡检）每次读它；没有这个文件就按默认值：告警写 inbox/user/，不调外部命令，不自动续跑。以 _ 开头的键只是注释。不要把任何账号凭据写进来：外部命令自己管登录。",
+  "_说明": "复制为 .collab/watchdog.json 后按需改。collab.py watch（定时巡检）每次读它；没有这个文件就按默认值：消息写 inbox/user/，不调外部命令，不自动续跑。以 _ 开头的键只是注释。不要把任何账号凭据写进来：外部命令自己管登录。",
   "interval_minutes": 5,
   "_interval_minutes": "计划任务多久跑一次。只用来判断巡检是不是停了：超过 3 倍间隔没跑，看板会提醒",
   "stale_minutes": 60,
-  "_stale_minutes": "「进行中」的任务，进度这么多分钟没更新（「更新时间」和段落内容都没变）就告警；0 关闭。tasks 里可以按任务改",
+  "_stale_minutes": "「进行中」的任务，进度这么多分钟没更新（「更新时间」和段落内容都没变）就报一条消息；0 关闭。tasks 里可以按任务改",
   "steer_ack_minutes": 30,
-  "_steer_ack_minutes": "插话这么多分钟没被确认就告警（Agent 可能卡住或没在查信箱）；tasks 里可以按任务改",
+  "_steer_ack_minutes": "插话这么多分钟没被确认就报一条消息（Agent 可能卡住或没在查信箱）；tasks 里可以按任务改",
   "stale_include_manual": false,
-  "_stale_include_manual": "手动客户端（progress/manual-*.md）默认不按进度停滞告警，它们由看板的 4 小时提醒管",
+  "_stale_include_manual": "手动客户端（progress/manual-*.md）默认不按进度停滞消息，它们由看板的 4 小时提醒管",
   "inbox_boxes": [
     "coordinator",
     "user"
@@ -25,8 +25,8 @@
       "bot",
       "--user-id",
       "ou_你的open_id",
-      "--text",
-      "{text}"
+      "--markdown",
+      "{body}"
     ],
     "_command 示例（ntfy 手机推送）": [
       "curl",
@@ -47,10 +47,10 @@
       "-File",
       "{file}"
     ],
-    "_占位符": "{title} 标题，{text} 一行摘要（适合 IM），{body} 完整 Markdown，{file} 汇总文件路径，{count} 条数，{project} 项目目录名。同样的内容也放在环境变量 COLLAB_ALERT_TITLE / COLLAB_ALERT_TEXT / COLLAB_ALERT_FILE / COLLAB_ALERT_COUNT。写成列表按参数传、不经过 shell；命令失败会在下次巡检补发",
+    "_占位符": "{title} 标题，{text} 一行摘要（适合 IM），{body} 完整 Markdown，{file} 汇总文件路径，{count} 条数，{project} 项目目录名。同样的内容也放在环境变量 COLLAB_ALERT_TITLE / COLLAB_ALERT_TEXT / COLLAB_ALERT_FILE / COLLAB_ALERT_COUNT。写成列表按参数传、不经过 shell；命令失败会在下次巡检补发。推荐发 {body}（完整汇总：每条消息带信的摘要，最多 800 字，不截成一行）；支持 Markdown 的渠道用它的 markdown 参数（如 lark-cli 的 --markdown），只收纯文本的渠道也可以发 {body}；{text} 是压成一行的短版，标题会截断，适合短信、手机推送",
     "timeout_seconds": 30,
     "channels": [],
-    "_channels": "要同时推多个渠道时用（和 command 可以并存）：[{\"name\": \"飞书\", \"command\": [...]}, {\"name\": \"邮件\", \"command\": [...], \"enabled\": false}]。每个渠道单独记失败、单独补发。巡检告警、被唤醒的协调者用 `collab.py notify` 提问和汇报，都走这里配的渠道"
+    "_channels": "要同时推多个渠道时用（和 command 可以并存）：[{\"name\": \"飞书\", \"command\": [...]}, {\"name\": \"邮件\", \"command\": [...], \"enabled\": false}]。每个渠道单独记失败、单独补发。巡检消息、被唤醒的协调者用 `collab.py notify` 提问和汇报，都走这里配的渠道"
   },
   "wake_coordinator": {
     "enabled": false,
@@ -66,7 +66,7 @@
     "cooldown_minutes": 30,
     "_cooldown_minutes": "两次唤醒至少隔多久；冷却期间来的新事件攒着，冷却完下一次巡检一起交给它",
     "daily_max": 12,
-    "_daily_max": "每天最多唤醒几次；用完了告警一次，剩下的等你自己看或 `collab.py wake now --force`",
+    "_daily_max": "每天最多唤醒几次；用完了消息一次，剩下的等你自己看或 `collab.py wake now --force`",
     "timeout_minutes": 30,
     "_timeout_minutes": "一次唤醒最多跑多久，到点停掉",
     "inbox_boxes": [
@@ -74,7 +74,7 @@
     ],
     "_inbox_boxes": "哪些收件箱的新信要唤醒（给用户的信只通知你，不唤醒协调者）",
     "kinds": null,
-    "_kinds": "只对这些告警类型唤醒（如 [\"inbox\", \"run\", \"run-dead\"]）；null 表示除「已自动续跑」「配置错误」「唤醒失败」外都唤醒",
+    "_kinds": "只对这些消息类型唤醒（如 [\"inbox\", \"run\", \"run-dead\"]）；null 表示除「已自动续跑」「配置错误」「唤醒失败」外都唤醒",
     "reply_instructions": "",
     "_reply_instructions": "告诉协调者去哪看你的答复，例如「我会在飞书里回复机器人：用 lark-cli 读和机器人的单聊」；留空是「常驻对话或 inbox/coordinator/」",
     "extra_instructions": "",

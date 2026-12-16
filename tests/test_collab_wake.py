@@ -3,7 +3,7 @@
 运行：python tests/test_collab_wake.py
 在临时目录里装一套 .collab，用假协调者（本机 Python）当平台，跑真实的 watch / wake / notify，不碰真实项目。
 覆盖：有新事件才唤醒（没有就不调模型）；冷却、每日上限、不重叠；唤醒的运行不写信（不会自己唤醒自己）；
-失败时告警给用户、没处理的下次再交；给用户的信不唤醒；自定义命令；协调者自己的定时任务用 wake prompt --if-pending；
+失败时通知用户、没处理的下次再交；给用户的信不唤醒；自定义命令；协调者自己的定时任务用 wake prompt --if-pending；
 通知渠道可选（不配只写文件，配一个或多个命令，失败的渠道单独补发）。
 """
 import datetime as dt
@@ -202,7 +202,7 @@ class WakeTest(unittest.TestCase):
         collab.kill_tree(self.wakes()[0]["pid"])
         wait_for(lambda: collab.proc_info(self.wakes()[0]["pid"])[0] is False)
         out = self.scan()
-        self.assertIn("唤醒协调者失败", out)                     # 进程死了：补记，告警给用户
+        self.assertIn("唤醒协调者失败", out)                     # 进程死了：补记，通知用户
         self.assertEqual(self.wakes()[0]["outcome"], "interrupted")
         self.assertEqual(len(self.wakes()), 1)                  # 冷却中
         self.assertEqual(len(self.state()["wake"]["pending"]), 2)   # 没处理的 a 也排回去
@@ -298,7 +298,7 @@ class WakeTest(unittest.TestCase):
     def test_wake_now_dry_run_and_status(self):
         self.cfg(wake={})
         rc, out = self.cli("wake", "now")
-        self.assertIn("没有未处理告警", out)
+        self.assertIn("没有未处理消息", out)
         self.letter("a.md")
         self.cli("watch", "--no-wake")
         self.assertEqual(self.wakes(), [])

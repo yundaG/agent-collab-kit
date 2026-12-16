@@ -3,7 +3,7 @@
 运行：python tests/test_collab_scan.py
 在临时目录里装一套 .collab，用假平台（本机 Python）跑真实的 launch / steer / watch，不碰真实项目。
 覆盖验收项：杀掉后台运行一个周期内只报一次；inbox/coordinator 放信一个周期内报；循环任务收到插话下一步就在进度里确认，
-不确认时巡检告警；巡检空跑很快、不起任何子进程（不调模型）。
+不确认时巡检消息；巡检空跑很快、不起任何子进程（不调模型）。
 """
 import datetime as dt
 import importlib.util
@@ -172,7 +172,7 @@ class ScanTest(unittest.TestCase):
         done.mkdir()
         (self.c / "inbox" / "coordinator" / "20261216-1000-codex-T-001.md").rename(done / "x.md")
         self.scan()
-        self.assertEqual(collab.open_alerts(self.state()), [])   # 信处理掉，告警自动关
+        self.assertEqual(collab.open_alerts(self.state()), [])   # 信处理掉，消息自动关
 
     # ---- 验收：手动杀掉后台运行 ----
 
@@ -305,7 +305,7 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(self.scan(), "")
         self.cfg({"tasks": {"T-001": {"stale_minutes": 600}}})
         self.scan()
-        self.assertEqual([a["kind"] for a in collab.open_alerts(self.state())], ["lock"])  # 每任务阈值生效，旧告警关掉
+        self.assertEqual([a["kind"] for a in collab.open_alerts(self.state())], ["lock"])  # 每任务阈值生效，旧消息关掉
 
     def test_bad_config_reported(self):
         (self.c / "watchdog.json").write_text("{坏", encoding="utf-8")
@@ -333,11 +333,34 @@ class ScanTest(unittest.TestCase):
         rc, out = self.cli("status")
         self.assertIn("外部通知命令上次失败", out)
         flag.unlink()
-        self.scan()                                       # 没有新告警，也补发上次没发出去的
+        self.scan()                                       # 没有新消息，也补发上次没发出去的
         lines = sink.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 2)
         self.assertIn("信 B", lines[1])
         self.assertTrue(self.state()["last_notify"]["ok"])
+
+    def test_inbox_summary_not_truncated_in_body(self):
+        """3.6.1：汇总 {body} 带信的摘要（首行超长放整段首行；首行是标题放正文第一段，跳过 > 说明行），最多 800 字。"""
+        sink = Path(self.tmp.name) / "body.txt"
+        code = "import sys;open(sys.argv[1],'w',encoding='utf-8').write(sys.argv[2])"
+        self.cfg({"notify": {"command": [sys.executable, "-c", code, str(sink), "{body}"]}})
+        long_line = "请同步 TASKS：" + "第十六柜 4×4 S1-2 单次通过，四 Pod 退出 0、零分配，已释放；" * 8 + "尾巴标记"
+        (self.c / "inbox" / "coordinator" / "a.md").write_text(long_line + "\n\n- 别的", encoding="utf-8")
+        body = "正文第一段：" + "需要你决定是否切到 4×4，" * 20 + "末尾标记"
+        (self.c / "inbox" / "coordinator" / "b.md").write_text(
+            "# T-017 资源范围更新\n\n> 由某某转来\n\n%s\n\n第二段不要" % body, encoding="utf-8")
+        huge = "# 超长\n\n" + "很长" * 1000
+        (self.c / "inbox" / "coordinator" / "c.md").write_text(huge, encoding="utf-8")
+        self.scan()
+        sent = sink.read_text(encoding="utf-8")
+        self.assertIn("尾巴标记", sent)                     # 首行超长：整段首行都在（不截在 80 或 300 字）
+        self.assertIn("末尾标记", sent)                     # 标题信：正文第一段完整
+        self.assertNotIn("由某某转来", sent)
+        self.assertNotIn("第二段不要", sent)
+        detail = next(l for l in sent.splitlines() if "详情" in l and "很长" in l)
+        self.assertLessEqual(detail.count("很长"), collab.SCAN_DETAIL_MAX // 2)   # 有上限
+        rc, out = self.cli("watch", "alerts")
+        self.assertNotIn("尾巴标记", out)                   # 消息列表仍简短
 
     def test_inbox_box_configurable(self):
         self.cfg({"notify": {"inbox": ""}})
@@ -386,13 +409,13 @@ class ScanTest(unittest.TestCase):
         self.assertIn("## 定时巡检", out)
         self.assertIn("最近一次", out)
         self.assertIn("A-1", out)
-        self.assertIn("未处理告警", out)
+        self.assertIn("未处理消息", out)
         rc, out = self.cli("watch", "alerts")
         self.assertIn("A-1", out)
         rc, out = self.cli("watch", "ack", "A-1", "--note", "看过了")
         self.assertEqual(rc, 0, out)
         rc, out = self.cli("status")
-        self.assertIn("没有未处理告警", out)
+        self.assertIn("没有未处理消息", out)
         self.assertEqual(self.scan(), "")                 # 确认过的不再报
 
     def test_stale_scan_warned_in_status(self):

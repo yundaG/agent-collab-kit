@@ -49,5 +49,5 @@ if r.returncode == 10:
 
 ## 没处理的插话
 
-- 超过 `steer_ack_minutes`（默认 30 分钟，`watchdog.json` 可按任务改）没被确认，定时巡检（`collab.py watch`）会告警，说明 Agent 可能卡住或没在看信箱。
+- 超过 `steer_ack_minutes`（默认 30 分钟，`watchdog.json` 可按任务改）没被确认，定时巡检（`collab.py watch`）会报一条消息，说明 Agent 可能卡住或没在看信箱。
 - 运行结束时还没处理的插话，下次 `launch` / `retry` 同一任务同一 Agent 时会自动转进新运行的信箱，并写进开工指令。
