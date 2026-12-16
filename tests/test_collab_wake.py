@@ -84,11 +84,18 @@ class WakeTest(unittest.TestCase):
         self.sink = Path(self.tmp.name) / "sent.txt"
 
     def tearDown(self):
-        for r in collab.ledger_runs(self.c):
-            if r.get("status") == "running" and r.get("pid"):
-                collab.kill_tree(r["pid"])
-        time.sleep(0.2)
-        self.tmp.cleanup()
+        # 巡检刚拉起的唤醒可能还没登记进账本；Windows 上它开着的日志会让删目录失败，所以重试几轮、每轮再杀一遍
+        for attempt in range(50):
+            for r in collab.ledger_runs(self.c):
+                if r.get("status") == "running" and r.get("pid"):
+                    collab.kill_tree(r["pid"])
+            time.sleep(0.2)
+            try:
+                self.tmp.cleanup()
+                return
+            except PermissionError:
+                if attempt == 49:
+                    raise
 
     # ---- 工具 ----
 
