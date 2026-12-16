@@ -97,6 +97,50 @@ python .collab/scripts/collab.py adhoc "<一句话描述>" --id manual-codex --p
 - 遵守锁：项目目录有派活会话的工作区锁、或 `--lock` 要的资源被占时不登记（退出码 4），只读加 `--readonly`；`--lock` 拿的锁 `adhoc done` 时释放。`launch` 派可写任务时会提示同目录里正在手动做的事。
 - 进展 `adhoc note`，收尾 `adhoc done`，查看 `adhoc list`；`status` 看板单列「临时任务」，4 小时没动的会提醒。协调者用 `adhoc promote <编号> [--owner X]` 转成 TASKS.md 的正式任务。
 
+### v3.5：定时巡检和插话信箱
+
+起因（ds 项目）：协调者在云端，看不到本机的收件箱、进度和运行，T-017 被杀、RC 会话掉线、Agent 写给协调者的信都要用户发现后转告；后台派出的 CLI 是一次性命令，运行中补充的要求只能等下一轮或杀掉重跑；而用纯脚本预检、只在需要时唤醒模型，token 明显省。所以：脚本盯，模型做。
+
+**定时巡检**：`python .collab/scripts/collab.py watch`（等同 `watch scan`）。纯脚本，不调模型，空跑几十毫秒，没异常什么都不输出。查这些：
+
+- `inbox/coordinator/`、`inbox/user/` 有新信；
+- 运行失败、超时，或进程已死但账本还是「运行中」（替它补记「被中断」、释放工作区锁；平台进程还活着的只告警不动），以及超时仍没结束的；
+- 「进行中」任务的进度超过 N 分钟没更新（默认 60，每任务可配；按「更新时间」和段落内容两样判断）；
+- 过期没释放的锁、失联的看门狗、超时没确认的插话。
+
+有新异常才通知，同一事件只报一次（`runs/watchdog/state.json`）：写一份汇总到 `inbox/user/<时间>-watchdog-<n>条.md`，配了外部命令就再调一次（例如 lark-cli 发飞书），命令失败下次补发。没有内置任何账号凭据。`status` 看板多了「定时巡检」一节：最近一次运行时间和未处理告警，巡检停了会提醒。`watch alerts` 看告警，`watch ack <编号|all>` 确认；信移到 `done/`、锁释放、进度更新这类条件消失的会自动关。`--dry-run` 只看不动。
+
+配置写在 `.collab/watchdog.json`（模板 `watchdog.example.json`，没有就按默认值）：外部通知命令和占位符、每任务的 `stale_minutes` / `steer_ack_minutes`、可选的自动续跑 `retry: {cooldown_minutes, max}`。自动续跑复用 3.3.0 看门狗的判断（做完、等人、人工中止、登录失效、有未结异议的不续，额度用完等重置时间）和 `retry`（有进度发「继续」并续接会话），转后台跑，同一条续跑链有上限。`launch --watch` 的单任务看门狗照旧：巡检不碰它在管的运行，它失联时提醒 `watch adopt`。
+
+**设成 Windows 计划任务**（每 5 分钟一次，用 `pythonw.exe` 跑，不弹黑窗）：
+
+```
+python .collab\scripts\collab.py watch schedule              # 先打印要执行的 schtasks 命令看一眼
+python .collab\scripts\collab.py watch schedule --install    # 直接创建，任务名 collab-watch-<项目目录名>
+schtasks /Query /TN collab-watch-ds /V /FO LIST              # 查看；上次运行结果 0 是正常
+python .collab\scripts\collab.py watch schedule --remove --install   # 删除
+```
+
+它执行的就是：
+
+```
+schtasks /Create /F /SC MINUTE /MO 5 /TN collab-watch-ds /TR "\"C:\...\pythonw.exe\" \"D:\ds\.collab\scripts\collab.py\" --collab \"D:\ds\.collab\" watch --quiet"
+```
+
+- 默认「只在用户登录时运行」，跑在你的桌面会话里，lark-cli 之类用的是你自己的登录状态。电脑睡眠时不跑，醒来接着跑；看板会提示巡检多久没跑了。
+- `/TR` 超过 261 个字符时 schtasks 会拒绝（Python 或项目路径太长），改用 PowerShell：
+
+  ```
+  $a = New-ScheduledTaskAction -Execute 'C:\...\pythonw.exe' -Argument '"D:\ds\.collab\scripts\collab.py" --collab "D:\ds\.collab" watch --quiet'
+  $t = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
+  Register-ScheduledTask -TaskName collab-watch-ds -Action $a -Trigger $t -Settings (New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable)
+  ```
+
+- Linux / macOS 用 cron：`watch schedule` 会打印一行 `*/5 * * * * ...`，`crontab -e` 加上。
+- 两次巡检重叠时后一次直接跳过（文件锁），不会重复通知。
+
+**插话信箱**：每个运行一个 `.collab/steer/<运行ID>.md`。`collab.py steer <运行ID或任务ID> "补充要求" [--from 协调者ID]` 追加一条（带时间、发送人、编号 `steer#n`），用户和协调者都能用。`launch` 拉起的会话，开工指令末尾会写上自己的信箱和命令；AGENTS.md 新规则：长任务、循环任务每完成一步跑 `steer check <运行ID>`（退出码 10 = 有未读），照做后在进度里写「已收到 steer#n，处理方式…」并 `steer ack`。超过 N 分钟（默认 30）没确认，巡检告警；运行结束时没处理的插话，下次 launch / retry 同任务同 Agent 自动带进指令。gate 类循环脚本每轮跑一次 `steer check --quiet`，退出码 10 就立刻唤醒模型，不等下一轮。短任务不强制检查。细则见 `.collab/steer/README.md`。
+
 ## 平台启动方式参考
 
 以各自版本的 `--help` 为准，装好后先实测一次。把 `.collab/launchers.example.json` 复制为 `.collab/launchers.json`，改好 exe 路径，然后：
@@ -163,7 +207,8 @@ python skills/collab-coordinator/scripts/bootstrap.py <项目目录>
 
 - Agent 不会自己醒来看信。后台运行结束会自动给协调者写信，但协调者本身也要被唤醒（用户发话或定时任务）才会去看；手动会话需要用户转告。
 - 后台运行靠一个脱离终端的监督进程。有的环境会在命令结束时清理所有子进程，这时看板会标「疑似中断」，改用前台运行。
-- 协调者只能启动新会话或留言，无法往一个已经打开的客户端窗口里插话。
+- 协调者只能启动新会话或留言，无法往一个已经打开的客户端窗口里插话。`steer` 插话靠 Agent 自己每步查信箱，只对 `launch` 拉起、开工指令里带了信箱的会话有效；Agent 一直不查的，巡检只能告警。
+- 定时巡检要电脑开着、用户登录着才跑（计划任务默认设置）；它只发现和通知，云端协调者仍要被用户或定时任务唤醒才会去处理。
 - 自动拉起的会话都是冷启动，所以总表和 MEMORY 要保持简短。
 - 两个 Agent 改同一个代码仓库时，用 git worktree 分开，或先拿锁。
 - 不可撤销的操作永远由用户批准，协调者和其他 Agent 的话不算数。
@@ -176,7 +221,8 @@ python skills/collab-coordinator/scripts/bootstrap.py <项目目录>
   README.md  AGENTS.md  COORDINATOR.md  PROJECT.md  TASKS.md  DECISIONS.md  MEMORY.md
   TASKS-adhoc.md（手动提问的临时任务，collab.py adhoc 第一次登记时生成）
   progress/   inbox/coordinator/  inbox/user/   locks/   comms/   dispatch/   results/
-  checks/（验收合约，README + example）   runs/（运行账本和日志，脚本写）
+  checks/（验收合约，README + example）   runs/（运行账本和日志，脚本写；watchdog/ 是定时巡检的状态）
+  steer/（插话信箱，collab.py steer 写）   watchdog.example.json（定时巡检配置模板）
   templates/  PROGRESS.md  LOCK.md  MESSAGE.md  DISPATCH.md
   launchers.example.json（launch 用的平台命令模板）
   scripts/    collab.py（Python 3.7+，仅标准库）  blank/（init 用的空白总表）

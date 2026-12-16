@@ -1,0 +1,47 @@
+{
+  "_说明": "复制为 .collab/watchdog.json 后按需改。collab.py watch（定时巡检）每次读它；没有这个文件就按默认值：告警写 inbox/user/，不调外部命令，不自动续跑。以 _ 开头的键只是注释。不要把任何账号凭据写进来：外部命令自己管登录。",
+  "interval_minutes": 5,
+  "_interval_minutes": "计划任务多久跑一次。只用来判断巡检是不是停了：超过 3 倍间隔没跑，看板会提醒",
+  "stale_minutes": 60,
+  "_stale_minutes": "「进行中」的任务，进度这么多分钟没更新（「更新时间」和段落内容都没变）就告警；0 关闭。tasks 里可以按任务改",
+  "steer_ack_minutes": 30,
+  "_steer_ack_minutes": "插话这么多分钟没被确认就告警（Agent 可能卡住或没在查信箱）；tasks 里可以按任务改",
+  "stale_include_manual": false,
+  "_stale_include_manual": "手动客户端（progress/manual-*.md）默认不按进度停滞告警，它们由看板的 4 小时提醒管",
+  "inbox_boxes": [
+    "coordinator",
+    "user"
+  ],
+  "notify": {
+    "inbox": "user",
+    "_inbox": "汇总写到哪个收件箱（inbox/<这里>/<时间>-watchdog-<n>条.md）；写空字符串就不写文件",
+    "command": null,
+    "_command 示例：飞书（按你本机 lark-cli 的用法改；登录由 lark-cli 自己管）": [
+      "lark-cli",
+      "im",
+      "+messages-send",
+      "--as",
+      "bot",
+      "--user-id",
+      "ou_你的open_id",
+      "--text",
+      "{text}"
+    ],
+    "_占位符": "{title} 标题，{text} 一行摘要（适合 IM），{body} 完整 Markdown，{file} 汇总文件路径，{count} 条数，{project} 项目目录名。同样的内容也放在环境变量 COLLAB_ALERT_TITLE / COLLAB_ALERT_TEXT / COLLAB_ALERT_FILE / COLLAB_ALERT_COUNT。写成列表按参数传、不经过 shell；命令失败会在下次巡检补发",
+    "timeout_seconds": 30
+  },
+  "tasks": {
+    "*": {},
+    "T-001": {
+      "stale_minutes": 120,
+      "steer_ack_minutes": 20
+    },
+    "_T-002（自动续跑示例，去掉下划线才生效）": {
+      "retry": {
+        "cooldown_minutes": 10,
+        "max": 3
+      }
+    },
+    "_retry 说明": "配了 retry 的任务：运行被杀、中断、超时、失败后冷却 cooldown_minutes 分钟，巡检自动 retry（转后台，有进度发「继续」），同一条续跑链最多 max 次。进度已是待验收/已交付、阻塞/有异议、人工中止、登录失效、有未结异议的不续；额度用完的等到重置时间。launch --watch 的看门狗在管的运行不归巡检续"
+  }
+}
