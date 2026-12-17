@@ -60,6 +60,9 @@ AGENT = textwrap.dedent('''
     if mode == "noformat":
         print("我觉得方案不错，没有别的意见")
         sys.exit(0)
+    if mode == "noreply":
+        print('jetski: no output produced \u2014 a tool required the "command" permission and was auto-denied')
+        sys.exit(0)
     if mode == "nested":
         for a in (["launch", "T-001", "x", "--platform", "agree"], ["discuss", "new", "再开一个", "--members", "a@agree,b@agree"],
                   ["discuss", "show", did]):
@@ -73,7 +76,7 @@ AGENT = textwrap.dedent('''
     print("<<<发言\\n%s\\n立场：%s\\n发言>>>" % (text, stance))
 ''')
 
-MODES = ("agree", "oppose", "add", "fail", "quota", "sleep", "noformat", "nested")
+MODES = ("agree", "oppose", "add", "fail", "quota", "sleep", "noformat", "nested", "noreply")
 
 
 def wait_for(cond, timeout=60, step=0.1):
@@ -266,6 +269,26 @@ class DiscussTest(unittest.TestCase):
         self.assertEqual(t["stance"], "补充")
         self.assertIn("没按格式", t["note"])
         self.assertEqual(self.d()["state"], collab.DS_AGREED)
+
+    def test_no_reply_counts_as_absent(self):
+        # 3.7.0 实测：agy 命令被权限拒，退出码 0 只输出一行提示，曾被记成「补充」发言
+        self.new("a@agree,b@agree,z@noreply", "--rounds", "2")
+        self.run_d()
+        d = self.d()
+        self.assertFalse([t for t in self.turns() if t["agent"] == "z"], d)
+        self.assertEqual(len([r for r in self.runs() if r["agent"] == "z"]), 2 * 2)   # 每轮重试一次
+        msgs = [e["text"] for e in d["entries"] if e["kind"] == "system" and "没发言成" in e["text"]]
+        self.assertEqual(len(msgs), 2)
+        self.assertIn("没有有效回复", msgs[0])
+        self.assertIn("no output produced", msgs[0])
+
+    def test_background_runner_quiet_and_blind_hint(self):
+        self.new("a@agree,b@agree", "--rounds", "2", "--run")
+        wait_for(lambda: self.d()["state"] == collab.DS_AGREED, timeout=120)
+        log = (self.c / "discuss" / "DSC-001" / "runner.log").read_text(encoding="utf-8")
+        self.assertNotIn("<<<发言", log)          # 主持进程不回显发言，背靠背那轮别人读不到
+        r1 = [p for p in self.recs() if p.name.endswith("-r1.txt")][0].read_text(encoding="utf-8")
+        self.assertIn("runner.log", r1)
 
     def test_say_visible_to_next_speaker(self):
         self.new("a@agree,b@agree", "--rounds", "2")

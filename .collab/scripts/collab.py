@@ -5476,6 +5476,9 @@ DISCUSS_MAX_HOURS = 4         # 一次讨论最多跑多久（小时，所有发
 DISCUSS_REPEAT_SIM = 0.85     # 反对者这轮和上轮的发言相似度到这么高，算「立场没变」
 DISCUSS_TAIL = 3000           # 没按格式回复时，取输出末尾这么多字符当发言
 DISCUSS_STANCES = ("同意", "补充", "反对")
+# 没按格式回复、输出里又是这些话：平台根本没产出回复（如 agy 无界面模式下命令被权限拒了，退出码 0 但只有一行提示），
+# 按失败处理（重试一次，再不行记缺席），不当成一次「补充」发言
+DISCUSS_NO_REPLY_RE = re.compile(r"no output produced|auto-denied|permission (?:was )?denied", re.I)
 DS_NEW, DS_RUNNING, DS_PAUSED, DS_STOPPED = "未开始", "进行中", "暂停", "已停止"
 DS_AGREED, DS_WAIT_USER, DS_RULED = "已有结论", "待用户仲裁", "已裁决"
 DS_OPEN = (DS_NEW, DS_RUNNING, DS_PAUSED)
@@ -5702,7 +5705,9 @@ def discuss_prompt(c, d, m, session):
     rnd = d["round"]
     seen = (d.get("seen") or {}).get(m["agent"], 0)
     if rnd == 1:
-        read_hint = "群聊记录里现在只有插话（如果有）和系统消息，读一下。"
+        read_hint = ("群聊记录里现在只有插话（如果有）和系统消息，读一下。这一轮是背靠背：不要去看 `%s` 下的 runner.log、"
+                     "prompts/，也不要看 `.collab/runs/` 里这次讨论别人的运行日志，独立给出你自己的方案。"
+                     % discuss_dir(c, d["id"]))
     elif session and seen:
         read_hint = "你的会话续上了：先读群聊记录里 #%d 以后的新发言（#%d 及以前的你已经看过）。" % (seen, seen)
     else:
@@ -5747,8 +5752,10 @@ def discuss_try(c, d, m, prompt, echo, label, tag):
         row = discuss_exec(c, d, who, prompt, echo, label + ("（重试）" if fails or hops else ""))
         if row.get("outcome") == "ok":
             body, ok = discuss_reply(c, row, tag)
-            if body.strip():
+            if body.strip() and (ok or not DISCUSS_NO_REPLY_RE.search(body)):
                 return row, body, ok
+            hint = body.strip().splitlines()[-1][:160] if body.strip() else ""
+            row = dict(row, no_reply="没有有效回复" + ("：" + hint if hint else ""))
         if discuss_stop_requested(c, d["id"]):
             break
         if row.get("outcome") == "quota" and row.get("failover_to") and hops < 5:
@@ -5881,7 +5888,8 @@ def discuss_turn(c, d, m, echo):
             return
         if body is None:
             add_discuss_entry(x, "system", "%s 第 %d 轮没发言成：运行 %s %s%s" % (
-                member_text(m), rnd, row.get("run_id"), OUTCOME_TEXT.get(row.get("outcome"), row.get("outcome")),
+                member_text(m), rnd, row.get("run_id"),
+                row.get("no_reply") or OUTCOME_TEXT.get(row.get("outcome"), row.get("outcome")),
                 "（%s）" % ERROR_CLASS_TEXT.get(row["error_class"], row["error_class"]) if row.get("error_class") else ""))
         else:
             stance, text = discuss_stance(body) if fmt_ok else ("", body)
@@ -5975,7 +5983,7 @@ def spawn_detached(cmd, cwd, log_path):
 
 def discuss_background(c, did):
     log = discuss_dir(c, did) / "runner.log"
-    proc = spawn_detached([sys.executable, str(Path(__file__).resolve()), "--collab", str(c), "discuss", "run", did],
+    proc = spawn_detached([sys.executable, str(Path(__file__).resolve()), "--collab", str(c), "discuss", "run", did, "--quiet"],
                           str(c.parent), log)
     print("讨论 %s 已在后台开跑（主持进程 PID %s，输出 %s）。结束或要你拍板时会写信到 inbox/user/；"
           "现在可以结束本轮，不要轮询。看进展：`discuss show %s`，停：`discuss stop %s`" % (did, proc.pid, log, did, did))
