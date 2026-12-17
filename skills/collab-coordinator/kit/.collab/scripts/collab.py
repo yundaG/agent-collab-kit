@@ -31,6 +31,9 @@
   python .collab/scripts/collab.py adhoc "<描述>" --id manual-codex [--prompt "用户原话" | --prompt-file F] [--scope 范围] [--lock 资源]
                                                           手动提问登记成临时任务 M-YYYYMMDD-NN（加锁写 TASKS-adhoc.md）
   python .collab/scripts/collab.py adhoc note|done|list|promote|setup ...   记进展、收尾、查看、协调者转正、名册加常驻 ID
+  python .collab/scripts/collab.py discuss new "议题" --members codex@codex,claude@claude [--rounds 3] [--file 背景.md] [--run]
+                                                          群聊讨论：第 1 轮背靠背各出方案，之后轮流发言，全员同意收尾，谈不拢交用户拍板
+  python .collab/scripts/collab.py discuss run <讨论ID> [--background] | say <讨论ID> "插话" | stop | show | list | rule ...
   python .collab/scripts/collab.py version [--check D:/ds]  打印版本和哈希，核对其他副本是否一致
   python .collab/scripts/collab.py verify T-001 [--run <运行ID>]                    跑验收合约 checks/T-001.json
   python .collab/scripts/collab.py lock test-env --agent codex --task T-001 --hours 2 --note "跑基线"
@@ -58,7 +61,7 @@ STALE_HOURS = 4
 ACTIVE_STATES = ("进行中", "阻塞", "有异议")
 LOCK_MARGIN_MIN = 15          # 工作区锁的有效期 = 超时 + 这么多分钟
 DEFAULT_TIMEOUT = 3600
-KIT_VERSION = "3.6.1"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
+KIT_VERSION = "3.7.0"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
 # Windows：后台监督进程是 DETACHED_PROCESS（没有控制台），它再拉起的控制台程序（agy、codex、git 等）
 # 会各自弹出新的控制台窗口。所有子进程都加 CREATE_NO_WINDOW 静默运行（3.1.1）。
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
@@ -276,6 +279,14 @@ def find_run(c, run_id):
         if r.get("run_id") == run_id:
             return r
     sys.exit("运行账本里没有 %s（用 runs 子命令查看）" % run_id)
+
+
+def find_run_or_none(c, run_id):
+    """同 find_run，但账本里还没有这次运行时返回 {}（主持进程刚记下 current_run、运行还没写进账本的那一小段时间）。"""
+    for r in ledger_runs(c):
+        if r.get("run_id") == run_id:
+            return r
+    return {}
 
 
 OUTCOME_TEXT = {"running": "运行中", "ok": "正常结束", "failed": "非零退出", "timeout": "超时（未完成，待检查）",
@@ -661,6 +672,20 @@ def cmd_status(c, args):
             warnings.append("异议 %s 已回应，等 %s 表态：`launch %s %s --platform <平台> --session auto` 把回应带过去"
                             % (d["id"], d["agent"], d["task"], d["agent"]))
     if not open_d:
+        print("（无）")
+
+    print("\n## 讨论")
+    open_t = [d for d in all_discussions(c) if d["state"] in DS_OPEN + DS_NEED_USER]
+    for d in open_t:
+        print(discuss_line(d))
+        if d["state"] == DS_RUNNING and not runner_alive(d):
+            warnings.append("讨论 %s 的主持进程已不在：`discuss run %s --background` 续上" % (d["id"], d["id"]))
+        elif d["state"] == DS_PAUSED:
+            warnings.append("讨论 %s 暂停：%s" % (d["id"], d.get("reason", "")))
+        elif d["state"] in DS_NEED_USER:
+            warnings.append("讨论 %s %s，等用户%s：`discuss show %s`；用户说了以后 `discuss rule %s --text \"用户原话\"`"
+                            % (d["id"], d["state"], "确认" if d["state"] == DS_AGREED else "拍板", d["id"], d["id"]))
+    if not open_t:
         print("（无）")
 
     print("\n## 收件箱（未处理）")
@@ -1234,7 +1259,7 @@ def account_group(cfg, platform):
 
 def quota_block(runs, platform):
     """这个账号（平台）最近一次运行是否额度用完、还没到重置时间。返回 None 或一句说明。"""
-    done = [r for r in runs if r.get("kind") == "launch" and r.get("platform") == platform and r.get("status") == "done"]
+    done = [r for r in runs if r.get("kind") in ("launch", "discuss") and r.get("platform") == platform and r.get("status") == "done"]
     if not done or done[-1].get("outcome") != "quota":
         return None
     r = done[-1]
@@ -1384,7 +1409,7 @@ def cache_hit(usage):
     return "%.1f%%" % (100.0 * (usage.get("cached_input_tokens") or 0) / inp) if inp else ""
 
 
-def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True):
+def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, prompt_dir=None):
     """拼好一次运行需要的全部信息；不运行、不拿锁。"""
     cfg, cfg_path = load_launchers(c)
     plats = cfg.get("platforms", {})
@@ -1419,8 +1444,8 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True):
         if dn:
             prompt_override = prompt_override.rstrip() + "\n\n" + dn + "\n"
         prompt, prompt_file = prompt_override, c / "dispatch" / ("%s-%s%s.md" % (args.task, args.agent, suffix))
-        if not steer:   # 3.6.0：唤醒协调者，指令按运行存一份，不覆盖
-            prompt_file = watchdog_dir(c) / "wakes" / (run_id + ".md")
+        if not steer:   # 3.6.0：唤醒协调者（3.7.0 讨论发言也是），指令按运行存一份，不覆盖
+            prompt_file = Path(prompt_dir or watchdog_dir(c) / "wakes") / (run_id + ".md")
         if not args.dry_run:
             prompt_file.parent.mkdir(exist_ok=True)
             prompt_file.write_text(prompt, encoding="utf-8")
@@ -1550,7 +1575,7 @@ def start_row(c, plan, extra=None):
                                  "root", "workdir", "branch", "prompt_file", "timeout", "idle_timeout", "retry_of", "session",
                                  "speed", "failover", "events", "account_group",
                                  "background", "watch_chain")}
-    row.update(kind="wake" if plan.get("wake") else "launch", status="running", start=iso(now()), kit_version=KIT_VERSION)
+    row.update(kind="wake" if plan.get("wake") else "discuss" if plan.get("discuss") else "launch", status="running", start=iso(now()), kit_version=KIT_VERSION)
     row.update(extra or {})
     ledger_append(c, row)
     return row
@@ -1758,8 +1783,9 @@ def finish(c, plan, outcome, rc, started, log_path, lock_res, notify, state=None
     if row.get("usage"):
         print("token：输入 %s（缓存命中 %s），输出 %s" % (row["usage"].get("input_tokens"), row.get("cache_hit") or "-",
                                                  row["usage"].get("output_tokens")))
-    if plan.get("wake"):
+    if plan.get("wake") or plan.get("discuss"):
         pass   # 3.6.0：唤醒协调者的运行不写信（写给协调者会再触发唤醒）；下次巡检读账本，失败时通知用户
+               # 3.7.0：讨论发言也不写信，由讨论的主持进程收尾，结束时统一写给用户
     elif notify or quota or row["outcome"] == "aborted":
         row["_tail"] = log_text
         boxes = ("coordinator", "user") if quota and not row.get("failover_to") else ("coordinator",)
@@ -2559,7 +2585,7 @@ def quota_free_at(c, w, row):
     runs = ledger_runs(c)
     best = None
     for p in platforms:
-        done = [r for r in runs if r.get("kind") == "launch" and r.get("platform") == p and r.get("status") == "done"]
+        done = [r for r in runs if r.get("kind") in ("launch", "discuss") and r.get("platform") == p and r.get("status") == "done"]
         last = done[-1] if done else {}
         if last.get("outcome") != "quota":
             at, why = now(), "%s 没有额度用完的记录" % p
@@ -4322,7 +4348,8 @@ SCAN_KIND_TEXT = {"inbox": "收件箱", "run-dead": "运行已死", "run-orphan"
                   "run": "运行失败", "stale": "进度停滞", "lock": "锁过期", "chain-lost": "看门狗失联",
                   "steer": "插话未确认", "retry": "已自动续跑", "retry-refused": "自动续跑被拒",
                   "retry-max": "自动续跑用完", "retry-stop": "不自动续跑", "config": "配置错误",
-                  "wake-failed": "唤醒协调者失败", "wake-capped": "唤醒次数用完", "wake-config": "唤醒配置错误"}
+                  "wake-failed": "唤醒协调者失败", "wake-capped": "唤醒次数用完", "wake-config": "唤醒配置错误",
+                  "discuss": "讨论停在半路"}
 SCAN_INFO_KINDS = ("retry",)  # 只是通知，不算待处理消息
 
 
@@ -4853,6 +4880,7 @@ def watch_scan(c, dry=False, retry=True, notify=True, wake=True):
     events += scan_steers(c, cfg, runs, dry)
     if retry and not dry:
         events += scan_auto_retry(c, cfg, state, runs)
+    events += scan_discussions(c)
     events += wake_scan_events(c, cfg, state, dry)
     new, keys = [], set()
     for e in events:
@@ -5435,9 +5463,775 @@ def cmd_notify(c, args):
     sys.exit(1)
 
 
+# ---------- 群聊讨论（discuss，3.7.0）----------
+# 让几个 Agent 一起讨论一个方案。平台 CLI 都是一次性命令，跑完就退出、不会自己醒来看新消息，所以由 collab.py 当群主：
+# 第 1 轮背靠背（各自独立出方案，别人的第 1 轮发言等这一轮结束才公开），第 2 轮起轮流读群聊记录、发一条言。
+# 某一轮全员「同意」就收尾；到轮数上限还有人反对、或反对的人连续两轮说的差不多，就由总结人写分歧清单交用户仲裁。
+# 每次发言是一次只读运行（账本 kind=discuss，续接各自的会话），不拿工作区锁、不带插话信箱、结束时不写信。
+# 文件在 discuss/<讨论ID>/：topic.md 议题、chat.md 群聊记录（脚本生成）、state.json 状态、summary.md 总结、prompts/ 每次的指令。
+
+DISCUSS_ROUNDS = 3            # 默认最多几轮
+DISCUSS_TURN_TIMEOUT_MIN = 30 # 每次发言最多多久（分钟）
+DISCUSS_MAX_HOURS = 4         # 一次讨论最多跑多久（小时，所有发言加起来），超过就暂停
+DISCUSS_REPEAT_SIM = 0.85     # 反对者这轮和上轮的发言相似度到这么高，算「立场没变」
+DISCUSS_TAIL = 3000           # 没按格式回复时，取输出末尾这么多字符当发言
+DISCUSS_STANCES = ("同意", "补充", "反对")
+# 没按格式回复、输出里又是这些话：平台根本没产出回复（如 agy 无界面模式下命令被权限拒了，退出码 0 但只有一行提示），
+# 按失败处理（重试一次，再不行记缺席），不当成一次「补充」发言
+DISCUSS_NO_REPLY_RE = re.compile(r"no output produced|auto-denied|permission (?:was )?denied", re.I)
+DS_NEW, DS_RUNNING, DS_PAUSED, DS_STOPPED = "未开始", "进行中", "暂停", "已停止"
+DS_AGREED, DS_WAIT_USER, DS_RULED = "已有结论", "待用户仲裁", "已裁决"
+DS_OPEN = (DS_NEW, DS_RUNNING, DS_PAUSED)
+DS_NEED_USER = (DS_AGREED, DS_WAIT_USER)
+DISCUSS_SAFE = ("show", "list")   # 讨论里的 Agent（COLLAB_DISCUSS）能跑的 discuss 子命令
+# 讨论里的 Agent 不能跑的命令（防递归、防派活、防改共享状态）；status、runs、related、version、prompt 等只读命令照常
+DISCUSS_BLOCKED = ("launch", "retry", "abort", "verify", "lock", "unlock", "init", "dispute", "adhoc", "steer", "wake",
+                   "notify", "watch", "_supervise")
+
+DISCUSS_PROMPT = """你是 `{agent}`，在参加讨论 {id}「{title}」（项目 {project}，根目录 `{root}`）。成员：{members}。现在是第 {round}/{rounds} 轮{blind}。
+
+这次讨论由 collab.py 主持：它按顺序叫每个人发一条言，把发言贴进群聊记录 `{chat}`。你这次只发一条言，发完就结束，不要等别人回复。
+
+规则：
+1. 只读：可以读代码、文档和 `.collab/` 里的资料，可以跑只读的查看命令；不要改任何文件，不要 git commit，不要派活（launch、retry、discuss、dispute、steer 都不要跑）。
+2. 议题和背景在 `{topic}`。{read_hint}
+3. 记录里标「插话」的是用户或协调者中途加的要求，要照顾到。
+4. 讲依据：说清楚看了哪些文件、哪些事实支撑你的判断，拿不准的标「未核实」。不要为了客气附和别人：先找问题，再表态。
+5. 最后的回复必须用下面的格式。脚本只取两行标记之间的内容贴进群聊记录，标记外的内容别人看不到：
+
+<<<发言
+（{what}）
+立场：同意 / 补充 / 反对（三选一）
+发言>>>
+
+立场的意思：同意 = 赞成目前的主流方案、没有新意见，可以收尾；补充 = 基本赞成，但有需要采纳的修改或补充；反对 = 有根本分歧，必须写清理由和你的替代方案。{stance_note}
+"""
+
+DISCUSS_SUMMARY_PROMPT = """你是 `{agent}`，讨论 {id}「{title}」的总结人（项目 {project}，根目录 `{root}`）。讨论已经结束：{why}。
+
+先读议题 `{topic}` 和完整的群聊记录 `{chat}`，再写总结。只读：不要改文件，不要派活。总结是给用户看的，用平实的中文，不要替用户做决定，各方的立场要写准，不要偏向你自己的方案。最后的回复必须用下面的格式（脚本只取两行标记之间的内容）：
+
+<<<总结
+## 结论
+（大家同意的方案；没有一致结论就写「没有一致结论」，再写目前最多人支持的方案）
+## 理由
+## 被否掉的方案
+（每个：谁提的、为什么没采纳）
+## 分歧
+（还没谈拢的点：各方立场、可选项、你的建议；没有就写「无」）
+## 需要用户拍板
+（要用户决定或确认的事）
+## 建议的下一步
+（可以拆成哪些任务、建议谁做；只是建议，不要派活）
+总结>>>
+"""
+
+
+def discuss_root(c):
+    return c / "discuss"
+
+
+def discuss_dir(c, did):
+    return discuss_root(c) / did
+
+
+def load_discussion(c, did):
+    p = discuss_dir(c, did) / "state.json"
+    if not p.exists():
+        sys.exit("没有讨论 %s（看 `discuss list --all`）" % did)
+    return json.loads(read(p))
+
+
+def all_discussions(c):
+    out = []
+    for p in sorted(discuss_root(c).glob("*/state.json")) if discuss_root(c).is_dir() else []:
+        try:
+            out.append(json.loads(read(p)))
+        except ValueError:
+            pass
+    return sorted(out, key=lambda d: natural_key(d.get("id", "")))
+
+
+def member_text(m):
+    extra = "、".join(x for x in (m.get("model"), m.get("effort") and "强度 " + m["effort"]) if x)
+    return "%s（%s%s）" % (m["agent"], m["platform"], "，" + extra if extra else "")
+
+
+def discuss_render(d):
+    """群聊记录 chat.md：由 state.json 生成，人和 Agent 都看它。第 1 轮的发言在这一轮结束前不出现（背靠背）。"""
+    lines = ["# 讨论 %s：%s" % (d["id"], d["title"]), "",
+             "> collab.py 生成，不要手改。议题见 [topic.md](topic.md)%s。" % (
+                 "，总结见 [summary.md](summary.md)" if d.get("summary_file") else ""), "",
+             "- 状态：%s%s" % (d["state"], "（%s）" % d["reason"] if d.get("reason") else ""),
+             "- 成员：%s；总结人：%s" % ("、".join(member_text(m) for m in d["members"]), member_text(d["summarizer"])),
+             "- 轮次：第 %d/%d 轮" % (d.get("round", 1), d["rounds"]), ""]
+    for e in d.get("entries") or []:
+        if e["kind"] == "turn":
+            head = "## #%d · 第 %d 轮 · %s · %s · 立场：%s" % (e["n"], e["round"], member_text(e), fmt(from_iso(e["time"])),
+                                                         e.get("stance") or "?")
+        elif e["kind"] == "say":
+            head = "## #%d · 插话 · %s · %s" % (e["n"], e["from"], fmt(from_iso(e["time"])))
+        elif e["kind"] == "summary":
+            head = "## #%d · 总结 · %s · %s" % (e["n"], member_text(e), fmt(from_iso(e["time"])))
+        elif e["kind"] == "rule":
+            head = "## #%d · 用户拍板 · %s · %s" % (e["n"], e["from"], fmt(from_iso(e["time"])))
+        else:
+            head = "## #%d · 系统 · %s" % (e["n"], fmt(from_iso(e["time"])))
+        lines += [head, ""]
+        if e.get("note"):
+            lines += ["> %s" % e["note"], ""]
+        lines += [e.get("text", "").strip(), ""]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def save_discussion(c, d):
+    dd = discuss_dir(c, d["id"])
+    dd.mkdir(parents=True, exist_ok=True)
+    d["updated"] = iso(now())
+    write_atomic(dd / "state.json", json.dumps(d, ensure_ascii=False, indent=1) + "\n")
+    write_atomic(dd / "chat.md", discuss_render(d))
+
+
+def discuss_update(c, did, fn):
+    """加锁读改写 state.json（讨论跑着时 say / stop 也会改它）。fn 改 d，返回值原样返回。"""
+    with FileLock(discuss_dir(c, did) / "state", wait=60, stale=120):
+        d = load_discussion(c, did)
+        r = fn(d)
+        save_discussion(c, d)
+    return d, r
+
+
+def add_discuss_entry(d, kind, text, **kw):
+    d["seq"] = d.get("seq", 0) + 1
+    e = dict(kind=kind, n=d["seq"], time=iso(now()), text=text.strip(), **kw)
+    d.setdefault("entries", []).append(e)
+    return e
+
+
+def runner_alive(d):
+    r = d.get("runner") or {}
+    if not r.get("pid"):
+        return False
+    alive_, started = proc_info(r["pid"])
+    if alive_ is False:
+        return False
+    if alive_ and started and r.get("pid_started") and abs(started - r["pid_started"]) > 2:
+        return False   # PID 被别的进程复用了
+    return True
+
+
+def parse_member(s, cfg):
+    if "@" not in s:
+        sys.exit("成员要写成 AgentID@平台，如 codex@codex、claude@claude（%s 不对）" % s)
+    agent, plat = [x.strip() for x in s.split("@", 1)]
+    if not re.match(r"^[\w.-]+$", agent):
+        sys.exit("Agent ID 只能用字母、数字、- _ .：%s" % agent)
+    plats, groups = cfg.get("platforms", {}), cfg.get("accounts") or {}
+    if plat not in plats and plat not in groups:
+        sys.exit("launchers.json 里没有平台或账号组 %s（有：%s）" % (plat, "、".join(list(plats) + list(groups))))
+    if plat in plats and not platform_cfg(cfg, plat).get("auto", True):
+        sys.exit("平台 %s 是 auto: false，不能自动拉起，不能参加讨论" % plat)
+    return {"agent": agent, "platform": plat}
+
+
+def next_discuss_id(c):
+    nums = [int(m.group(1)) for p in (discuss_root(c).iterdir() if discuss_root(c).is_dir() else [])
+            for m in [re.match(r"^DSC-(\d+)$", p.name)] if m]
+    return "DSC-%03d" % (max(nums) + 1 if nums else 1)
+
+
+# 指令里格式示例的原文片段：标记段里有这些就是 Agent 读指令时带进日志的示例，不是发言。
+# 要写整句：只写「三选一」这种短词会把正常发言也筛掉（3.7.0 实测：codex 写了「需要三选一的议题」，「反对」被记成「补充」）
+DISCUSS_TEMPLATE_BITS = ("立场：同意 / 补充 / 反对（三选一）", "（你的方案：怎么做、为什么、主要风险和取舍）",
+                         "（对别人方案的意见（同意什么、哪里有问题、依据），以及你现在的方案（可以改））",
+                         "（大家同意的方案；没有一致结论就写「没有一致结论」")
+
+
+def discuss_extract(text, tag):
+    """取最后一段 <<<标记 … 标记>>> 之间的内容；指令原文（Agent 读指令文件时会出现在日志里）不算。"""
+    found = re.findall(r"<<<\s*%s[ \t]*\r?\n(.*?)\r?\n[ \t]*%s\s*>>>" % (tag, tag), text or "", re.S)
+    for body in reversed(found):
+        if not any(b in body for b in DISCUSS_TEMPLATE_BITS):
+            return body.strip()
+    return None
+
+
+def discuss_stance(body):
+    """从发言里取「立场：…」（最后一个），返回 (立场, 去掉立场行的正文)。取不到或写了几个都算「补充」（不算同意）。"""
+    lines = body.rstrip().splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        m = re.match(r"^\W*立场\W*[:：]\s*(.+)$", lines[i].strip())
+        if m:
+            hit = [s for s in DISCUSS_STANCES if s in m.group(1)]
+            rest = "\n".join(lines[:i] + lines[i + 1:]).strip()
+            return (hit[0] if len(hit) == 1 else ""), rest
+    return "", body.strip()
+
+
+def discuss_reply(c, row, tag):
+    """从一次运行的输出里取发言：日志里的标记段 → codex 的 last.md → 输出末尾。返回 (正文, 是否按格式)。"""
+    log = read(Path(row["log"])) if row.get("log") else ""
+    body = discuss_extract(log, tag)
+    if body is not None:
+        return body, True
+    last = c / "results" / row.get("task", "") / row.get("agent", "") / "last.md"
+    start = from_iso(row.get("start"))
+    if last.exists() and start and last.stat().st_mtime >= start.timestamp() - 1:
+        t = read(last)
+        body = discuss_extract(t, tag)
+        if body is not None:
+            return body, True
+        if t.strip():
+            return t.strip()[-DISCUSS_TAIL:], False
+    return log.strip()[-DISCUSS_TAIL:], False
+
+
+def discuss_session(c, d, m):
+    """这位成员上次发言的会话（同讨论、同 Agent、同平台）；账号组每次可能换账号，不续接。"""
+    try:
+        cfg, _ = load_launchers(c)
+    except SystemExit:
+        return ""
+    if m["platform"] in (cfg.get("accounts") or {}):
+        return ""
+    for r in reversed(ledger_runs(c)):
+        if r.get("kind") == "discuss" and r.get("task") == d["id"] and r.get("agent") == m["agent"] \
+                and r.get("platform") == m["platform"] and r.get("session"):
+            return r["session"]
+    return ""
+
+
+def discuss_prompt(c, d, m, session):
+    rnd = d["round"]
+    seen = (d.get("seen") or {}).get(m["agent"], 0)
+    if rnd == 1:
+        read_hint = ("群聊记录里现在只有插话（如果有）和系统消息，读一下。这一轮是背靠背：不要去看 `%s` 下的 runner.log、"
+                     "prompts/，也不要看 `.collab/runs/` 里这次讨论别人的运行日志，独立给出你自己的方案。"
+                     % discuss_dir(c, d["id"]))
+    elif session and seen:
+        read_hint = "你的会话续上了：先读群聊记录里 #%d 以后的新发言（#%d 及以前的你已经看过）。" % (seen, seen)
+    else:
+        read_hint = "先把群聊记录从头读一遍。"
+    return DISCUSS_PROMPT.format(
+        agent=m["agent"], id=d["id"], title=d["title"], project=c.parent.name, root=c.parent,
+        members="、".join(member_text(x) for x in d["members"]), round=rnd, rounds=d["rounds"],
+        blind="（背靠背：每人先独立提方案，别人的第 1 轮发言要等这一轮结束才公开）" if rnd == 1 else "",
+        chat=discuss_dir(c, d["id"]) / "chat.md", topic=discuss_dir(c, d["id"]) / "topic.md", read_hint=read_hint,
+        what="你的方案：怎么做、为什么、主要风险和取舍" if rnd == 1 else
+             "对别人方案的意见（同意什么、哪里有问题、依据），以及你现在的方案（可以改）",
+        stance_note="第 1 轮还没有主流方案，立场写「补充」，有根本顾虑的写「反对」。" if rnd == 1 else
+                    ("这是最后一轮，还有根本分歧就写「反对」，会交用户仲裁。" if rnd >= d["rounds"] else ""))
+
+
+def discuss_exec(c, d, m, prompt, echo, label):
+    """跑一次发言或总结（只读、前台，跑完才返回）。返回终态行。"""
+    session = discuss_session(c, d, m)
+    ns = argparse.Namespace(task=d["id"], agent=m["agent"], platform=m["platform"], model=m.get("model") or None,
+                            effort=m.get("effort") or None, speed=None, write=False, readonly=True, root=None,
+                            ephemeral=False, dry_run=False, timeout=float(d.get("turn_timeout_min") or DISCUSS_TURN_TIMEOUT_MIN) * 60,
+                            idle_timeout=None, session=session, background=False, wait_lock=0, verify=False,
+                            failover=bool(d.get("failover")), failover_tried=[], account_group=None, worktree=False)
+    if callable(prompt):
+        prompt = prompt(session)
+    plan = prepare(c, ns, prompt_override=prompt, steer=False, prompt_dir=discuss_dir(c, d["id"]) / "prompts")
+    plan.update(writing=False, discuss=d["id"])
+    plan["env"] = dict(plan.get("env") or {}, COLLAB_DISCUSS=d["id"])
+    discuss_update(c, d["id"], lambda x: x.update(current_run=plan["run_id"]))
+    print("\n=== %s %s：%s（运行 %s）===" % (d["id"], label, member_text(m), plan["run_id"]))
+    row = execute(c, plan, notify=False, echo=echo)
+    full = dict(find_run(c, row["run_id"]))
+    discuss_update(c, d["id"], lambda x: x.update(current_run=""))
+    return full
+
+
+def discuss_try(c, d, m, prompt, echo, label, tag):
+    """发言或总结：失败（不是额度、中止、没拉起来）重试一次；托管模式（--failover）额度用完换下一个账号。
+    返回 (运行行, 正文或 None, 是否按格式)。"""
+    fails, hops, who = 0, 0, m
+    while True:
+        row = discuss_exec(c, d, who, prompt, echo, label + ("（重试）" if fails or hops else ""))
+        if row.get("outcome") == "ok":
+            body, ok = discuss_reply(c, row, tag)
+            if body.strip() and (ok or not DISCUSS_NO_REPLY_RE.search(body)):
+                return row, body, ok
+            hint = body.strip().splitlines()[-1][:160] if body.strip() else ""
+            row = dict(row, no_reply="没有有效回复" + ("：" + hint if hint else ""))
+        if discuss_stop_requested(c, d["id"]):
+            break
+        if row.get("outcome") == "quota" and row.get("failover_to") and hops < 5:
+            hops += 1
+            who = dict(m, platform=row["failover_to"])
+            continue
+        if row.get("outcome") in ("quota", "aborted", "launch_failed"):
+            break
+        fails += 1
+        if fails >= 2:
+            break
+    return row, None, False
+
+
+def discuss_stop_requested(c, did):
+    return bool(load_discussion(c, did).get("stop"))
+
+
+def round_turns(d, rnd):
+    return [e for e in (d.get("entries") or []) + (d.get("drafts") or []) if e["kind"] == "turn" and e["round"] == rnd]
+
+
+def discuss_round_end(d):
+    """一轮发完：公开第 1 轮的背靠背发言，判断继续、收尾还是交用户。"""
+    rnd = d["round"]
+    d["tried"] = []
+    for e in d.pop("drafts", []) or []:
+        d["seq"] = d.get("seq", 0) + 1
+        e["n"] = d["seq"]
+        d["entries"].append(e)
+    turns = round_turns(d, rnd)
+    need = min(2, len(d["members"]))
+    if len(turns) < need:
+        d.update(state=DS_PAUSED, reason="第 %d 轮只有 %d 人发言成功（缺席原因见记录），`discuss run %s` 重试没发言的人"
+                 % (rnd, len(turns), d["id"]))
+        return
+    stances = [e.get("stance") or "补充" for e in turns]
+    absent = len(turns) < len(d["members"])
+    oppose = [e for e in turns if e.get("stance") == "反对"]
+    prev = {e["agent"]: e for e in round_turns(d, rnd - 1)} if rnd > 1 else {}
+    repeat = oppose and rnd > 1 and all(
+        prev.get(e["agent"], {}).get("stance") == "反对" and similarity(prev[e["agent"]]["text"], e["text"]) >= DISCUSS_REPEAT_SIM
+        for e in oppose)
+    if rnd >= 2 and all(s == "同意" for s in stances) and not absent:
+        d.update(phase="summary", outcome="agreed", why="第 %d 轮全员同意" % rnd)
+    elif repeat:
+        d.update(phase="summary", outcome="split", why="第 %d 轮反对的人（%s）和上一轮说的基本一样，再谈下去不会有变化"
+                 % (rnd, "、".join(e["agent"] for e in oppose)))
+    elif rnd >= d["rounds"]:
+        if oppose:
+            d.update(phase="summary", outcome="split", why="到了 %d 轮上限，%s 仍反对" % (d["rounds"], "、".join(e["agent"] for e in oppose)))
+        else:
+            d.update(phase="summary", outcome="agreed", why="到了 %d 轮上限，没有人反对（最后一轮的立场：%s）" % (
+                d["rounds"], "、".join("%s %s" % (e["agent"], e.get("stance") or "?") for e in turns)))
+    else:
+        d["round"] = rnd + 1
+
+
+def discuss_letter(c, d):
+    """讨论结束，写信给用户（巡检会把它当新信推送）。"""
+    box = c / "inbox" / "user"
+    box.mkdir(parents=True, exist_ok=True)
+    p = box / ("%s-discuss-%s-%s.md" % (now().strftime("%Y%m%d-%H%M%S"), d["id"], d["state"]))
+    summary = read(discuss_dir(c, d["id"]) / "summary.md").strip()
+    need = ("讨论有了结论，请确认：同意就告诉协调者，由协调者记下来（`discuss rule %s --text \"你的原话\"`）再按结论派活；"
+            "不同意或要改，直接说怎么改。" % d["id"]) if d["state"] == DS_AGREED else \
+        ("讨论没谈拢，请拍板：看下面的分歧和选项，告诉协调者你选哪个，由协调者记下来"
+         "（`discuss rule %s --text \"你的原话\"`，会写进 DECISIONS.md）。" % d["id"])
+    body = ["# 讨论 %s %s：%s" % (d["id"], d["state"], d["title"]), "",
+            "- 发件人：collab.py discuss", "- 时间：%s" % fmt(now()),
+            "- 成员：%s" % "、".join(member_text(m) for m in d["members"]),
+            "- 为什么结束：%s" % d.get("why", ""), "- 完整记录：`.collab/discuss/%s/chat.md`" % d["id"], "",
+            "## 需要你做什么", "", need, "", summary, ""]
+    p.write_text("\n".join(body), encoding="utf-8")
+    return p
+
+
+def discuss_finish_summary(c, d, echo):
+    m = d["summarizer"]
+    why = d.get("why", "")
+    prompt = DISCUSS_SUMMARY_PROMPT.format(agent=m["agent"], id=d["id"], title=d["title"], project=c.parent.name,
+                                           root=c.parent, why=why, topic=discuss_dir(c, d["id"]) / "topic.md",
+                                           chat=discuss_dir(c, d["id"]) / "chat.md")
+    row, body, fmt_ok = discuss_try(c, d, m, prompt, echo, "总结", "总结")
+    if discuss_stop_requested(c, d["id"]):
+        return discuss_stopped(c, d["id"])
+    if body is None:
+        body = ("总结人 %s 没写成（运行 %s：%s）。请直接看群聊记录 chat.md；要重写总结就 `discuss run %s`。"
+                % (member_text(m), row.get("run_id"), OUTCOME_TEXT.get(row.get("outcome"), row.get("outcome")), d["id"]))
+    note = "" if fmt_ok else "总结人没按格式回复，以下是输出末尾"
+    head = "# 讨论 %s 总结：%s\n\n- 结束原因：%s\n- 总结人：%s（运行 %s）\n\n" % (
+        d["id"], d["title"], why, member_text(m), row.get("run_id"))
+    write_atomic(discuss_dir(c, d["id"]) / "summary.md", head + ("> %s\n\n" % note if note else "") + body.strip() + "\n")
+    failed = row.get("outcome") != "ok"
+
+    def fin(x):
+        add_discuss_entry(x, "summary", body, agent=m["agent"], platform=m["platform"], run_id=row.get("run_id"), note=note)
+        x["summary_file"] = "summary.md"
+        if failed and row.get("outcome") in ("quota", "launch_failed"):
+            x.update(state=DS_PAUSED, reason="总结人没写成（%s），`discuss run %s` 重写总结" % (
+                OUTCOME_TEXT.get(row.get("outcome"), row.get("outcome")), x["id"]))
+            return
+        x.update(state=DS_AGREED if x.get("outcome") == "agreed" else DS_WAIT_USER, reason=why, phase="done", ended=iso(now()))
+    d, _ = discuss_update(c, d["id"], fin)
+    if d["state"] in DS_NEED_USER:
+        p = discuss_letter(c, d)
+        discuss_update(c, d["id"], lambda x: x.update(letter=str(p)))
+        print("\n讨论 %s：%s（%s）。总结 %s，已写信给用户 %s" % (d["id"], d["state"], why, discuss_dir(c, d["id"]) / "summary.md", p))
+    else:
+        print("\n讨论 %s 暂停：%s" % (d["id"], d.get("reason")))
+
+
+def discuss_stopped(c, did):
+    d, _ = discuss_update(c, did, lambda x: x.update(state=DS_STOPPED, reason="已停止：%s" % (x.get("stop") or ""), ended=iso(now())))
+    print("讨论 %s 已停止。" % did)
+    return d
+
+
+def discuss_turn(c, d, m, echo):
+    session = {}
+
+    def make(sess):
+        session["s"] = sess
+        return discuss_prompt(c, d, m, sess)
+    row, body, fmt_ok = discuss_try(c, d, m, make, echo, "第 %d 轮发言" % d["round"], "发言")
+    rnd = d["round"]
+
+    def apply(x):
+        if x.get("stop"):
+            return
+        if body is None:
+            add_discuss_entry(x, "system", "%s 第 %d 轮没发言成：运行 %s %s%s" % (
+                member_text(m), rnd, row.get("run_id"),
+                row.get("no_reply") or OUTCOME_TEXT.get(row.get("outcome"), row.get("outcome")),
+                "（%s）" % ERROR_CLASS_TEXT.get(row["error_class"], row["error_class"]) if row.get("error_class") else ""))
+        else:
+            stance, text = discuss_stance(body) if fmt_ok else ("", body)
+            note = "" if fmt_ok else "没按格式回复，以下是输出末尾"
+            if fmt_ok and not stance:
+                note = "没写清立场，按「补充」算"
+            e = dict(kind="turn", round=rnd, agent=m["agent"], platform=m["platform"], run_id=row.get("run_id"),
+                     stance=stance or "补充", time=iso(now()), text=text, note=note)
+            if rnd == 1:
+                x.setdefault("drafts", []).append(e)     # 背靠背：这一轮结束才公开
+            else:
+                x["seq"] = x.get("seq", 0) + 1
+                e["n"] = x["seq"]
+                x["entries"].append(e)
+            x.setdefault("seen", {})[m["agent"]] = x.get("seq", 0)
+        x["turns"] = x.get("turns", 0) + 1
+        x["tried"] = sorted(set(x.get("tried") or []) | {m["agent"]})
+    discuss_update(c, d["id"], apply)
+    return row, body
+
+
+def discuss_run(c, did, echo=True):
+    """主持一次讨论：从断点开始，跑到收尾、暂停或停止。"""
+    with FileLock(discuss_dir(c, did) / "state", wait=60, stale=120):
+        d = load_discussion(c, did)
+        if d["state"] not in DS_OPEN:
+            sys.exit("讨论 %s 已经是「%s」，不用再跑" % (did, d["state"]))
+        if runner_alive(d):
+            sys.exit("讨论 %s 正在跑（主持进程 %s），不重叠；要停就 `discuss stop %s`" % (did, d["runner"]["pid"], did))
+        cur = d.get("current_run")
+        if cur and find_run_or_none(c, cur).get("status") == "running":   # 上一个主持进程没了，那次发言补记中断
+            ledger_append(c, {"run_id": cur, "status": "done", "outcome": "interrupted", "exit_code": None, "end": iso(now()),
+                              "error_line": "讨论主持进程已不在，discuss run 续上时补记"})
+        d.update(state=DS_RUNNING, reason="", current_run="", stop="", tried=[],
+                 runner={"pid": os.getpid(), "pid_started": proc_info(os.getpid())[1], "start": iso(now())})
+        d.setdefault("started", iso(now()))
+        d["runs"] = d.get("runs", 0) + 1
+        save_discussion(c, d)
+    t0 = time.time()
+    spent = float(d.get("elapsed_s") or 0)
+    try:
+        while True:
+            d = load_discussion(c, did)
+            if d.get("stop"):
+                return discuss_stopped(c, did)
+            if spent + time.time() - t0 > float(d.get("max_hours") or DISCUSS_MAX_HOURS) * 3600:
+                discuss_update(c, did, lambda x: x.update(state=DS_PAUSED, reason="讨论累计超过 %g 小时，暂停；"
+                                                          "`discuss run %s` 再给一段时间" % (float(x.get("max_hours") or DISCUSS_MAX_HOURS), did)))
+                print("讨论 %s 超时暂停" % did)
+                return
+            if d.get("phase") == "summary":
+                return discuss_finish_summary(c, d, echo)
+            done = {e["agent"] for e in round_turns(d, d["round"])} | set(d.get("tried") or [])
+            todo = [m for m in d["members"] if m["agent"] not in done]
+            if not todo:
+                d, _ = discuss_update(c, did, discuss_round_end)
+                if d["state"] == DS_PAUSED:
+                    print("讨论 %s 暂停：%s" % (did, d["reason"]))
+                    return
+                continue
+            discuss_turn(c, d, todo[0], echo)
+    finally:
+        el = spent + time.time() - t0
+
+        def fin(x):
+            x["elapsed_s"] = int(el)
+            if (x.get("runner") or {}).get("pid") == os.getpid():
+                x["runner"] = {}
+            if x["state"] == DS_RUNNING:   # 异常退出
+                x.update(state=DS_PAUSED, reason="主持进程意外退出，`discuss run %s` 续上" % did)
+        discuss_update(c, did, fin)
+
+
+def spawn_detached(cmd, cwd, log_path):
+    kw = {"cwd": cwd, "stdin": subprocess.DEVNULL, "close_fds": True}
+    Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+    out = open(log_path, "ab")
+    kw["stdout"] = out
+    kw["stderr"] = subprocess.STDOUT
+    if os.name == "nt":
+        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        try:
+            proc = subprocess.Popen(cmd, creationflags=flags | 0x01000000, **kw)  # + CREATE_BREAKAWAY_FROM_JOB
+        except OSError:
+            proc = subprocess.Popen(cmd, creationflags=flags, **kw)
+    else:
+        proc = subprocess.Popen(cmd, start_new_session=True, **kw)
+    out.close()
+    return proc
+
+
+def discuss_background(c, did):
+    log = discuss_dir(c, did) / "runner.log"
+    proc = spawn_detached([sys.executable, str(Path(__file__).resolve()), "--collab", str(c), "discuss", "run", did, "--quiet"],
+                          str(c.parent), log)
+    print("讨论 %s 已在后台开跑（主持进程 PID %s，输出 %s）。结束或要你拍板时会写信到 inbox/user/；"
+          "现在可以结束本轮，不要轮询。看进展：`discuss show %s`，停：`discuss stop %s`" % (did, proc.pid, log, did, did))
+
+
+def cmd_discuss_new(c, a):
+    cfg, _ = load_launchers(c)
+    members = [parse_member(s, cfg) for s in re.split(r"[,，\s]+", a.members.strip()) if s]
+    if len(members) < 2:
+        sys.exit("讨论至少要 2 个成员（--members codex@codex,claude@claude）")
+    if len({m["agent"] for m in members}) != len(members):
+        sys.exit("成员的 Agent ID 不能重复（同一个平台要两个人就起不同的 ID，如 codex-a@codex,codex-b@codex）")
+    for opt, key in ((a.model, "model"), (a.effort, "effort")):
+        for item in opt or []:
+            who, _, val = item.partition("=")
+            who, val = who.strip(), val.strip()
+            if not who or not val:
+                sys.exit("--%s 要写成 AgentID=值，如 --%s codex=%s" % (key, key, "gpt-x" if key == "model" else "high"))
+            hit = [m for m in members if m["agent"] == who]
+            if not hit and not (a.summarizer and a.summarizer.split("@")[0] == who):
+                sys.exit("--%s %s：%s 不是成员也不是总结人" % (key, item, who))
+            for m in hit:
+                m[key] = val
+    if a.summarizer:
+        if "@" in a.summarizer:
+            summ = parse_member(a.summarizer, cfg)
+            for opt, key in ((a.model, "model"), (a.effort, "effort")):
+                for item in opt or []:
+                    who, _, val = item.partition("=")
+                    if who.strip() == summ["agent"]:
+                        summ[key] = val.strip()
+        else:
+            summ = next((m for m in members if m["agent"] == a.summarizer), None)
+            if not summ:
+                sys.exit("总结人 %s 不是成员；不是成员就写成 AgentID@平台" % a.summarizer)
+    else:
+        summ = members[0]
+    if a.rounds < 1:
+        sys.exit("--rounds 至少 1")
+    background = read(Path(a.file)) if a.file else ""
+    text = "\n\n".join(x for x in ((a.text or "").strip(), background.strip()) if x)
+    root = discuss_root(c)
+    root.mkdir(exist_ok=True)
+    with FileLock(root / "new", wait=30, stale=60):
+        did = a.id or next_discuss_id(c)
+        if not re.match(r"^[\w.-]+$", did):
+            sys.exit("讨论 ID 只能用字母、数字、- _ .")
+        if (discuss_dir(c, did) / "state.json").exists():
+            sys.exit("讨论 %s 已存在" % did)
+        who = a.sender or os.environ.get("COLLAB_AGENT") or "用户"
+        topic = ["# 讨论 %s：%s" % (did, a.title), "", "- 发起：%s，%s" % (who, fmt(now())),
+                 "- 成员：%s" % "、".join(member_text(m) for m in members), "- 总结人：%s" % member_text(summ),
+                 "- 最多 %d 轮" % a.rounds, "", "## 议题和背景", "", text or a.title, ""]
+        if a.file:
+            topic[-2:-2] = ["（背景材料来自 `%s`）" % a.file, ""]
+        dd = discuss_dir(c, did)
+        dd.mkdir(parents=True)
+        (dd / "topic.md").write_text("\n".join(topic), encoding="utf-8")
+        d = {"id": did, "title": a.title, "by": who, "created": iso(now()), "members": members, "summarizer": summ,
+             "rounds": a.rounds, "turn_timeout_min": a.turn_timeout, "max_hours": a.max_hours, "failover": a.failover,
+             "state": DS_NEW, "round": 1, "phase": "talk", "entries": [], "seq": 0, "kit_version": KIT_VERSION}
+        save_discussion(c, d)
+    print("已建讨论 %s「%s」：%s，最多 %d 轮，总结人 %s。议题 %s" % (
+        did, a.title, "、".join(member_text(m) for m in members), a.rounds, member_text(summ), dd / "topic.md"))
+    calls = len(members) * a.rounds + 1
+    print("最多约 %d 次调用（%d 人 × %d 轮 + 1 次总结），每次发言最多 %g 分钟，整场最多 %g 小时。" % (
+        calls, len(members), a.rounds, a.turn_timeout, a.max_hours))
+    if a.run:
+        discuss_background(c, did)
+    else:
+        print("开跑：`collab.py discuss run %s --background`" % did)
+
+
+def cmd_discuss_run(c, a):
+    d = load_discussion(c, a.id)
+    if d["state"] not in DS_OPEN:
+        sys.exit("讨论 %s 已经是「%s」，不用再跑" % (a.id, d["state"]))
+    if runner_alive(d):
+        sys.exit("讨论 %s 正在跑（主持进程 %s），不重叠；要停就 `discuss stop %s`" % (a.id, d["runner"]["pid"], a.id))
+    if a.background:
+        return discuss_background(c, a.id)
+    discuss_run(c, a.id, echo=not a.quiet)
+
+
+def cmd_discuss_say(c, a):
+    text = (a.text or "").strip() or (read(Path(a.file)).strip() if a.file else "")
+    if not text:
+        sys.exit("内容是空的：discuss say <讨论ID> \"内容\" 或 --file")
+    who = a.sender or os.environ.get("COLLAB_STEER_FROM") or "用户"
+
+    def add(d):
+        if d["state"] not in DS_OPEN:
+            sys.exit("讨论 %s 已经是「%s」，插话没人看了；有新要求就开一个新讨论" % (d["id"], d["state"]))
+        return add_discuss_entry(d, "say", text, **{"from": who})
+    d, e = discuss_update(c, a.id, add)
+    print("已插话 #%d（来自 %s）。下一个发言的人会看到%s。" % (
+        e["n"], who, "" if d["state"] == DS_RUNNING else "；讨论现在是「%s」，`discuss run %s --background` 才会继续" % (d["state"], a.id)))
+
+
+def cmd_discuss_stop(c, a):
+    def mark(d):
+        if d["state"] not in DS_OPEN:
+            sys.exit("讨论 %s 已经是「%s」" % (d["id"], d["state"]))
+        d["stop"] = a.reason or "没写原因"
+        if not runner_alive(d):
+            d.update(state=DS_STOPPED, reason="已停止：%s" % d["stop"], ended=iso(now()))
+        return d.get("current_run")
+    d, cur = discuss_update(c, a.id, mark)
+    if d["state"] == DS_STOPPED:
+        print("讨论 %s 已停止。" % a.id)
+        return
+    row = find_run_or_none(c, cur) if cur else {}
+    # 账本里还没有这次运行 = 正在拉起（先取 CLI 版本、做快照，Windows 上要几秒）：照样写中止标记，进程一起来就会被停掉
+    if cur and (not row or row.get("status") == "running"):
+        m = abort_marker(c, cur)
+        m.parent.mkdir(parents=True, exist_ok=True)
+        write_json(m, {"reason": "discuss stop：%s" % d["stop"], "time": iso(now())})
+        print("已让正在发言的运行 %s 停下；主持进程收尾后讨论变成「已停止」。" % cur)
+    else:
+        print("已请求停止，主持进程在当前这步结束后停下。")
+
+
+def cmd_discuss_show(c, a):
+    d = load_discussion(c, a.id)
+    print(read(discuss_dir(c, a.id) / "chat.md"))
+    extra = []
+    if d["state"] == DS_RUNNING and not runner_alive(d):
+        extra.append("主持进程已不在：`discuss run %s --background` 续上" % a.id)
+    if d.get("current_run"):
+        extra.append("正在发言：运行 %s（日志 `collab.py runs --task %s`）" % (d["current_run"], a.id))
+    if d.get("summary_file"):
+        extra.append("总结：%s" % (discuss_dir(c, a.id) / "summary.md"))
+    if d.get("letter"):
+        extra.append("给用户的信：%s" % d["letter"])
+    if d.get("decision"):
+        extra.append("已写入 DECISIONS.md：%s" % d["decision"])
+    for x in extra:
+        print("- " + x)
+
+
+def discuss_line(d):
+    n = len([e for e in d.get("entries") or [] if e["kind"] == "turn"])
+    flag = "  [主持进程已不在]" if d["state"] == DS_RUNNING and not runner_alive(d) else ""
+    return "- %s | %s | %s | 第 %d/%d 轮 | %d 条发言 | %s | %s%s" % (
+        d["id"], d["title"][:40], d["state"], d.get("round", 1), d["rounds"], n,
+        "、".join(m["agent"] for m in d["members"]), age_text(from_iso(d.get("updated"))), flag)
+
+
+def cmd_discuss_list(c, a):
+    ds = [d for d in all_discussions(c) if a.all or d["state"] in DS_OPEN + DS_NEED_USER]
+    print("\n".join(discuss_line(d) for d in ds) if ds else "（没有%s讨论）" % ("" if a.all else "进行中或等用户的"))
+
+
+def cmd_discuss_rule(c, a):
+    text = (a.text or "").strip() or (read(Path(a.file)).strip() if a.file else "")
+    if not text:
+        sys.exit("--text 写用户的原话（确认或拍板的内容），不要转述成你自己的话")
+    who = a.by or "用户"
+    d = load_discussion(c, a.id)
+    if d["state"] not in DS_NEED_USER:
+        sys.exit("讨论 %s 是「%s」，只有「%s」或「%s」才需要用户拍板" % (a.id, d["state"], DS_AGREED, DS_WAIT_USER))
+    did = ""
+    if not a.no_decision:
+        did = append_decision(c, [
+            "%s %s" % (fmt(now()), who), text,
+            "讨论 %s「%s」的%s（%s）" % (d["id"], d["title"], "结论确认" if d["state"] == DS_AGREED else "仲裁结果",
+                                    "、".join(m["agent"] for m in d["members"])),
+            "discuss/%s/summary.md%s" % (d["id"], "；" + a.source if a.source else ""), "有效"])
+        print("已写入 DECISIONS.md：%s" % did)
+
+    def fin(x):
+        add_discuss_entry(x, "rule", text, **{"from": who, "note": "出处：%s" % a.source if a.source else ""})
+        x.update(state=DS_RULED, reason="%s已拍板" % who, decision=did, ruled=iso(now()))
+    discuss_update(c, a.id, fin)
+    print("已记录，讨论 %s 结束。按拍板的方案改 TASKS.md 再派活。" % a.id)
+
+
+def discuss_parser():
+    ap = argparse.ArgumentParser(prog="collab.py discuss", description="群聊讨论（3.7.0）：几个 Agent 轮流发言讨论一个方案，谈不拢交用户拍板")
+    sub = ap.add_subparsers(dest="dcmd", required=True)
+    p = sub.add_parser("new", help="建一个讨论（--run 直接在后台开跑）")
+    p.add_argument("title", help="议题，一句话")
+    p.add_argument("--members", required=True, help="成员，AgentID@平台，逗号分隔：codex@codex,claude@claude,opencode@opencode")
+    p.add_argument("--text", help="背景和要求（也可以 --file）")
+    p.add_argument("--file", help="背景材料文件")
+    p.add_argument("--rounds", type=int, default=DISCUSS_ROUNDS, help="最多几轮（默认 %d）" % DISCUSS_ROUNDS)
+    p.add_argument("--summarizer", help="总结人：成员的 Agent ID，或 AgentID@平台（默认第一个成员）")
+    p.add_argument("--model", action="append", metavar="AgentID=模型",
+                   help="给某个成员指定模型，可写多次（如 --model codex=gpt-x --model claude=opus）；不写就用 launchers.json 的 default_model")
+    p.add_argument("--effort", action="append", metavar="AgentID=强度",
+                   help="给某个成员指定推理强度，可写多次（如 --effort codex=xhigh --effort agy=high）；不写就用 default_effort")
+    p.add_argument("--turn-timeout", type=float, default=DISCUSS_TURN_TIMEOUT_MIN,
+                   help="每次发言最多几分钟（默认 %d）" % DISCUSS_TURN_TIMEOUT_MIN)
+    p.add_argument("--max-hours", type=float, default=DISCUSS_MAX_HOURS, help="整场最多几小时（默认 %d），超过就暂停" % DISCUSS_MAX_HOURS)
+    p.add_argument("--failover", action="store_true", help="托管模式：成员额度用完时换同账号组的下一个账号")
+    p.add_argument("--id", help="讨论 ID（默认 DSC-NNN）")
+    p.add_argument("--from", dest="sender", default="", help="发起人（默认 COLLAB_AGENT，再没有是「用户」）")
+    p.add_argument("--run", action="store_true", help="建好就在后台开跑")
+    p = sub.add_parser("run", help="从断点开跑（暂停、主持进程没了之后也用它续上）")
+    p.add_argument("id")
+    p.add_argument("--background", action="store_true", help="后台跑，立即返回")
+    p.add_argument("--quiet", action="store_true", help="前台跑时不回显各 Agent 的输出")
+    p = sub.add_parser("say", help="插话：用户或协调者中途补充要求，下一个发言的人会看到")
+    p.add_argument("id")
+    p.add_argument("text", nargs="?")
+    p.add_argument("--file")
+    p.add_argument("--from", dest="sender", default="", help="谁说的（默认 COLLAB_STEER_FROM，再没有是「用户」）")
+    p = sub.add_parser("stop", help="停止讨论（正在发言的运行会被中止）")
+    p.add_argument("id")
+    p.add_argument("--reason", default="")
+    p = sub.add_parser("show", help="看群聊记录和状态")
+    p.add_argument("id")
+    p = sub.add_parser("list", help="列出进行中和等用户的讨论（--all 含已结束）")
+    p.add_argument("--all", action="store_true")
+    p = sub.add_parser("rule", help="记录用户对结论的确认或拍板（--text 写用户原话），写入 DECISIONS.md")
+    p.add_argument("id")
+    p.add_argument("--text")
+    p.add_argument("--file")
+    p.add_argument("--source", help="出处，如「对话 2026-12-17 12:00」")
+    p.add_argument("--by", help="拍板人（默认「用户」）")
+    p.add_argument("--no-decision", action="store_true", help="不写 DECISIONS.md")
+    return ap
+
+
+def cmd_discuss(c, args):
+    a = discuss_parser().parse_args(args.rest)
+    if os.environ.get("COLLAB_DISCUSS") and a.dcmd not in DISCUSS_SAFE:
+        sys.exit("你在讨论 %s 里发言（COLLAB_DISCUSS），只能看（discuss show / list），不能开、跑或改讨论" % os.environ["COLLAB_DISCUSS"])
+    {"new": cmd_discuss_new, "run": cmd_discuss_run, "say": cmd_discuss_say, "stop": cmd_discuss_stop,
+     "show": cmd_discuss_show, "list": cmd_discuss_list, "rule": cmd_discuss_rule}[a.dcmd](c, a)
+
+
+def scan_discussions(c):
+    """巡检：讨论还是「进行中」但主持进程已经不在（重启、注销、被结束）。"""
+    events = []
+    for d in all_discussions(c):
+        if d["state"] != DS_RUNNING or runner_alive(d):
+            continue
+        r = d.get("runner") or {}
+        events.append(_ev("discuss", "discuss-dead:%s:%s" % (d["id"], r.get("start") or d.get("updated")),
+                          "讨论 %s「%s」停在第 %d 轮：主持进程已不在" % (d["id"], d["title"][:30], d.get("round", 1)),
+                          "`collab.py discuss run %s --background` 从断点续上；不要了就 `discuss stop %s`" % (d["id"], d["id"])))
+    return events
+
+
 # ---------- init ----------
 
-KEEP_EMPTY = {"progress", "locks", "comms", "dispatch", "results", "inbox", "runs", "checks", "disputes", "steer"}
+KEEP_EMPTY = {"progress", "locks", "comms", "dispatch", "results", "inbox", "runs", "checks", "disputes", "steer", "discuss"}
 
 
 def cmd_init(c, args):
@@ -5458,7 +6252,7 @@ def cmd_init(c, args):
                      and not n.lower().startswith("example")}
             if top == "inbox":
                 skip |= {n for n in names if (Path(d) / n).is_dir() and n not in ("coordinator", "user")}
-            elif top in ("runs", "results", "progress", "dispatch", "comms", "locks", "checks", "disputes", "steer"):
+            elif top in ("runs", "results", "progress", "dispatch", "comms", "locks", "checks", "disputes", "steer", "discuss"):
                 skip |= {n for n in names if (Path(d) / n).is_dir()}
         return skip
 
@@ -5650,6 +6444,9 @@ def main():
     p = sub.add_parser("steer", help="插话信箱：steer <运行ID或任务ID> \"内容\" 给运行中的 Agent 补充要求；check / ack / list / show，"
                                      "`steer -h` 看细节", add_help=False)
     p.add_argument("rest", nargs=argparse.REMAINDER)
+    p = sub.add_parser("discuss", help="群聊讨论（3.7.0）：discuss new \"议题\" --members codex@codex,claude@claude --run；"
+                                       "run / say / stop / show / list / rule，`discuss -h` 看细节", add_help=False)
+    p.add_argument("rest", nargs=argparse.REMAINDER)
     p = sub.add_parser("version", help="打印版本和哈希；--check 核对其他副本（文件或目录，目录会递归找 collab.py）")
     p.add_argument("--check", nargs="*", help="要核对的 collab.py 文件或目录")
     p = sub.add_parser("init", help="把干净的 .collab 装到别的项目")
@@ -5666,17 +6463,20 @@ def main():
         if argv[i].startswith("--collab="):
             i += 1
             continue
-        if argv[i] in ("adhoc", "steer"):
+        if argv[i] in ("adhoc", "steer", "discuss"):
             argv, rest = argv[:i + 1], argv[i + 1:]
         break
     args = ap.parse_args(argv)
     if rest is not None:
         args.rest = rest
     c = find_collab(args.collab)
+    if os.environ.get("COLLAB_DISCUSS") and args.cmd in DISCUSS_BLOCKED:
+        sys.exit("你在讨论 %s 里发言（COLLAB_DISCUSS）：只能读、只能发言，不能跑 %s" % (os.environ["COLLAB_DISCUSS"], args.cmd))
     {"status": cmd_status, "prompt": cmd_prompt, "launch": cmd_launch, "runs": cmd_runs, "retry": cmd_retry,
      "verify": cmd_verify, "lock": cmd_lock, "unlock": cmd_unlock, "init": cmd_init, "abort": cmd_abort,
      "version": cmd_version, "related": cmd_related, "dispute": cmd_dispute, "watch": cmd_watch, "adhoc": cmd_adhoc,
-     "steer": cmd_steer, "wake": cmd_wake, "notify": cmd_notify, "_supervise": cmd_supervise}[args.cmd](c, args)
+     "steer": cmd_steer, "wake": cmd_wake, "notify": cmd_notify, "discuss": cmd_discuss,
+     "_supervise": cmd_supervise}[args.cmd](c, args)
 
 
 if __name__ == "__main__":
