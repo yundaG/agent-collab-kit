@@ -34,6 +34,8 @@ AGENT = textwrap.dedent('''
     if rest[0] == "--resume":
         session, rest = rest[1], rest[2:]
     prompt = rest[0]
+    if rest[1:]:
+        print("EXTRA " + " ".join(rest[1:]))
     agent = re.search(r"你是 `([^`]+)`", prompt).group(1)
     m = re.search(r"第 (\\d+)/(\\d+) 轮", prompt)
     rnd = int(m.group(1)) if m else 0
@@ -109,7 +111,7 @@ class DiscussTest(unittest.TestCase):
         self.agent.write_text(AGENT, encoding="utf-8")
         plats = {m: {"auto": True, "exe": [sys.executable],
                      "args": [str(self.agent), m, "{collab}", str(SCRIPT),
-                              {"if": ["session"], "args": ["--resume", "{session}"]}, "{prompt}"],
+                              {"if": ["session"], "args": ["--resume", "{session}"]}, "{prompt}", {"access": True}],
                      "session_regex": "session id:\\s*([0-9a-fA-F-]{36})",
                      "version_args": [], "timeout_seconds": 120} for m in MODES}
         (self.c / "launchers.json").write_text(json.dumps({"platforms": plats}), encoding="utf-8")
@@ -416,6 +418,29 @@ class DiscussTest(unittest.TestCase):
         rc, out = self.cli("discuss", "new", "x", "--members", "a@agree,b@agree", "--model", "zz=m")
         self.assertNotEqual(rc, 0)
         rc, out = self.cli("discuss", "new", "x", "--members", "a@agree,b@agree", "--effort", "a")
+        self.assertNotEqual(rc, 0)
+
+    def test_member_access(self):
+        # 3.8.0：讨论默认只读；--access 给某个成员换权限档位（平台原生模式名或 readonly/write/full）
+        cfg = json.loads((self.c / "launchers.json").read_text(encoding="utf-8"))
+        cfg["platforms"]["agree"]["access"] = {"aliases": {"full": "yolo"}, "modes": {
+            "safe": {"args": ["--safe"], "writes": False}, "yolo": {"args": ["--yolo"], "danger": True}}}
+        (self.c / "launchers.json").write_text(json.dumps(cfg), encoding="utf-8")
+        out = self.new("a@agree,b@agree", "--rounds", "1", "--access", "a=full")
+        self.assertIn("a（agree，权限 yolo）", out)
+        self.assertIn("发言时能改文件", out)
+        self.assertEqual(self.d()["members"][0]["access"], "yolo")
+        self.run_d()
+        for r in self.runs():
+            self.assertEqual((r.get("access") or "", r.get("readonly")), ("yolo", False) if r["agent"] == "a" else ("", True))
+        log = "".join(p.read_text(encoding="utf-8", errors="replace") for p in (self.c / "runs").rglob("*.log")
+                      if "-a-" in p.name or p.name.startswith("a-"))
+        self.assertIn("EXTRA --yolo", log)
+        self.assertEqual(log.count("EXTRA --yolo"), log.count("session id:"))   # a 的发言和总结都带
+        rc, out = self.cli("discuss", "new", "x", "--members", "a@agree,b@agree", "--access", "a=nope")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("没有权限档位", out)
+        rc, out = self.cli("discuss", "new", "x", "--members", "a@agree,b@agree", "--access", "zz=full")
         self.assertNotEqual(rc, 0)
 
     def test_validation(self):

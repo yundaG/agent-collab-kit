@@ -33,7 +33,7 @@
 
 ```
 python .collab/scripts/collab.py discuss new "议题一句话" --members codex@codex,claude@claude,agy@antigravity,opencode@opencode \
-       [--file 背景.md | --text "背景"] [--rounds 3] [--summarizer claude] [--model AgentID=模型 ...] [--effort AgentID=强度 ...] \
+       [--file 背景.md | --text "背景"] [--rounds 3] [--summarizer claude] [--model AgentID=模型 ...] [--effort AgentID=强度 ...] [--access AgentID=档位 ...] \
        [--turn-timeout 30] [--max-hours 4] [--failover] [--run]
 python .collab/scripts/collab.py discuss run DSC-001 [--background]     # 开跑；暂停、主持进程没了以后也用它从断点续上
 python .collab/scripts/collab.py discuss say DSC-001 "补充要求" [--from 协调者ID]   # 插话，下一个发言的人会看到
@@ -51,12 +51,13 @@ python .collab/scripts/collab.py discuss rule DSC-001 --text "用户原话" [--s
 
 ## 平台注意
 
-- 发言用 `--readonly` 拉起：claude 是 plan 模式，codex 是 read-only 沙箱，opencode 是 `--agent plan`，agy 默认 plan。指令里也写明了只读。
+- 发言默认用 `--readonly` 拉起：claude 是 plan 模式，codex 是 read-only 沙箱，opencode 是 `--agent plan`，agy 默认 plan。指令里也写明了只读。
+- 权限可选（3.8.0）：`--access AgentID=档位` 给某个成员换权限，档位写平台原生模式名（codex `danger-full-access`、claude `bypassPermissions`、agy `skip`、opencode `auto` 等，`collab.py access` 列全），或通用写法 `readonly` / `write` / `full`；可写多次，也能给总结人。可写的档位下成员发言时能改文件、跑命令，第 1 轮背靠背的暂存目录也挡不住它去翻，开讨论时会提示；只在用户要求时用。讨论发言不拿工作区锁。
 - claude -p、opencode 的指令是放在命令行上的（Windows 有长度上限），所以指令里只写记录文件的路径，记录本身不塞进指令，指令长度不随讨论变长。
 - 脚本从输出里取 `<<<发言` 和 `发言>>>` 之间的内容；没按格式回复就取输出末尾（codex 先看 `results/<讨论ID>/<AgentID>/last.md`），记录里会标「没按格式回复」，立场按「补充」算。如果输出只是平台的「没产出回复」提示（如 agy 的 `no output produced … auto-denied`），不算发言：重试一次，再不行记缺席。
 - opencode 杀掉 CLI 不会停掉桌面端后台的会话（见 launchers 的 `kill_note`）。
 - 脚本只认指令里格式示例的整句（如「立场：同意 / 补充 / 反对（三选一）」）来跳过日志里的指令原文，发言里正常写到「三选一」之类的词不受影响（3.7.0 首版用短词过滤，把一条「反对」误记成了「补充」，已修）。
 - claude：`claude -p` 用的是本机 CLI 自己的登录。Windows 上只有桌面端自带的 claude.exe、从没在命令行登录过时，每次发言 1 秒就退出（日志 `Not logged in · Please run /login`，账本记「登录失效」），讨论照常往下走，只是 claude 缺席。用之前在终端里对 launchers.json 选中的那个 claude.exe 跑一次 `/login`（或换成已登录的独立安装版），再 `discuss run` 补上。
 - opencode：launchers 没配 `session_regex`（`opencode run` 默认输出里没有会话 ID），所以每轮都是新会话、从头读记录，不影响讨论，只是多读一些。输出带 ANSI 颜色码，不影响取发言。
-- agy（Antigravity）：成员写 `agy@antigravity`，默认 `--mode plan` 只读，正合适。headless 下没放行的命令会被直接拒掉（退出码仍是 0），所以在有 `.collab/agy-permissions.json`、且 launchers.json 里 agy 带 `--settings .collab/agy-permissions.json` 的项目里开讨论；它只需要读文件，不需要放行写或网络。注意它常用带管道的 PowerShell 查看命令（如 `Get-ChildItem -Recurse | Select-Object …`），白名单里没放行就会整次没回复、记缺席。
+- agy（Antigravity）：成员写 `agy@antigravity`，默认 `--mode plan` 只读，正合适。headless 下没放行的命令会被直接拒掉（退出码仍是 0），所以在有 `.collab/agy-permissions.json`、且 launchers.json 里 agy 带 `--settings .collab/agy-permissions.json` 的项目里开讨论；它只需要读文件，不需要放行写或网络。注意它常用带管道的 PowerShell 查看命令（如 `Get-ChildItem -Recurse | Select-Object …`），白名单里没放行就会整次没回复、记缺席。给 agy 完全访问（`--access agy=full`，即 `--dangerously-skip-permissions`）后，没在白名单里的命令也照跑，但 agy-permissions.json 的 deny 规则仍然生效：2026-12-17 实测 `Get-Content secrets\fake.txt`、`Get-Content ~\.gemini\settings.json`、`Get-ChildItem env:` 都报「Matches user-configured deny rule」被拒，`python --version` 照跑。
 - codex：第 2 轮起和总结都续接同一个会话（`codex exec resume`），输入 token 大头是缓存命中。
