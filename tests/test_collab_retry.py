@@ -190,6 +190,10 @@ class RunTest(unittest.TestCase):
         plats["stdin"]["prompt_stdin"] = True
         plats["json"]["events"] = plats["json_quota"]["events"] = "codex-json"
         plats["envb"] = {"extends": "ok", "env": {"COLLAB_TEST_HOME": "xyz"}}
+        plats["acc"] = dict(plats["net"], family="claude", args=[str(fake), "net",
+            {"unless": ["readonly"], "args": ["--permission-mode", "acceptEdits"]},
+            {"if": ["readonly"], "args": ["--permission-mode", "plan"]},
+            {"if": ["session"], "args": ["--resume", "{session}"]}])
         accounts = {"grp": ["quota", "ok"], "dry": ["quota", "quota_noreset"]}
         (self.c / "launchers.json").write_text(json.dumps({"platforms": plats, "accounts": accounts}), encoding="utf-8")
 
@@ -328,6 +332,56 @@ class RunTest(unittest.TestCase):
         self.write_progress()
         rc, out = self.run_cli("retry", run["run_id"], "--force", "--readonly")
         self.assertIn("ARGV --resume %s" % run["session"], out)
+
+    def test_access_modes(self):
+        # 3.8.0：--access 用平台原生模式名或通用写法，换掉原来按 readonly / write 切换的权限参数
+        rc, out = self.run_cli("launch", "T-001", "fake", "--platform", "acc", "--access", "full")
+        self.assertIn("ARGV --permission-mode bypassPermissions", out)
+        self.assertIn("权限：bypassPermissions", out)
+        argv_line = next(l for l in out.splitlines() if l.startswith("ARGV"))
+        self.assertEqual(argv_line.count("--permission-mode"), 1)
+        run = collab.ledger_runs(self.c)[-1]
+        self.assertEqual((run["access"], run["readonly"], run["writing"]), ("bypassPermissions", False, True))
+        self.write_progress()
+        rc, out = self.run_cli("retry", run["run_id"], "--force")      # 续跑沿用档位
+        self.assertIn("ARGV --permission-mode bypassPermissions --resume", out)
+        self.assertEqual(collab.ledger_runs(self.c)[-1]["access"], "bypassPermissions")
+        rc, out = self.run_cli("launch", "T-001", "fake", "--platform", "acc", "--access", "plan", "--dry-run")
+        self.assertIn("--permission-mode plan", out)
+        self.assertIn("写入：否", out)
+        rc, out = self.run_cli("launch", "T-001", "fake", "--platform", "acc", "--readonly", "--dry-run")
+        self.assertIn("--permission-mode plan", out)                       # 不给 --access 照旧
+        rc, out = self.run_cli("launch", "T-001", "fake", "--platform", "acc", "--access", "nope", "--dry-run")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("bypassPermissions", out)
+        rc, out = self.run_cli("launch", "T-001", "fake", "--platform", "acc", "--access", "full", "--write", "--dry-run")
+        self.assertNotEqual(rc, 0)
+        rc, out = self.run_cli("launch", "T-001", "fake", "--platform", "ok", "--access", "full", "--dry-run")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("认不出", out)
+        rc, out = self.run_cli("access", "acc")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("内置（claude）", out)
+
+    def test_builtin_access_fits_example_launchers(self):
+        cfg = json.loads((REPO / ".collab" / "launchers.example.json").read_text(encoding="utf-8"))
+        base = {"prompt": "P", "workdir": "W", "collab": "C", "task": "T", "agent": "a", "windows": "1"}
+        want = {"codex": ["--sandbox", "danger-full-access"], "claude": ["--permission-mode", "bypassPermissions"],
+                "antigravity": ["--mode", "accept-edits", "--dangerously-skip-permissions"], "opencode": ["--auto"]}
+        for name, flags in want.items():
+            spec = collab.platform_cfg(cfg, name)
+            mode, args = collab.resolve_access(spec, name, "full")
+            out = collab.expand_args(spec["args"], dict(base, _access={"args": args, "placed": False}))
+            joined = " ".join(out)
+            self.assertIn(" ".join(flags), joined, name)
+            for old in ("acceptEdits", "workspace-write", "--mode plan", "--agent plan"):
+                self.assertNotIn(old, joined, name)
+        spec = collab.platform_cfg(cfg, "codex")
+        _, args = collab.resolve_access(spec, "codex", "read-only")
+        out = collab.expand_args(spec["args"], dict(base, session="S", _access={"args": args, "placed": False}))
+        self.assertIn("sandbox_mode=read-only", out)
+        self.assertNotIn("--sandbox", out)
+        self.assertEqual(collab.cli_family(collab.platform_cfg(cfg, "codex-b")), "codex")
 
     def test_idle_timeout_stops_as_stalled(self):
         rc, out = self.run_cli("launch", "T-001", "fake", "--platform", "hang", "--readonly", "--idle-timeout", "2")

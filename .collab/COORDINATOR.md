@@ -52,7 +52,7 @@
 
 要几个 Agent 一起出方案（选错代价大、有好几条路的决定：架构、排查方向、测试策略）时，开一个讨论，不要自己在几个会话之间来回转述。规则和命令见 [discuss/README.md](discuss/README.md)。
 
-1. **开**：`collab.py discuss new "议题一句话" --members codex@codex,claude@claude,agy@antigravity[,…] --file <背景>.md [--model 成员=模型] [--effort 成员=强度] --run`。背景写清目标、约束、已知事实、要回答的问题；成员 2 到 4 个，平台用 launchers.json 里的；总结人默认第一个成员，可以 `--summarizer` 指定（如给你自己用的平台）。`--run` 在后台开跑，开完就结束本轮，不轮询。
+1. **开**：`collab.py discuss new "议题一句话" --members codex@codex,claude@claude,agy@antigravity[,…] --file <背景>.md [--model 成员=模型] [--effort 成员=强度] [--access 成员=档位] --run`。背景写清目标、约束、已知事实、要回答的问题；成员 2 到 4 个，平台用 launchers.json 里的；总结人默认第一个成员，可以 `--summarizer` 指定（如给你自己用的平台）。`--run` 在后台开跑，开完就结束本轮，不轮询。发言默认只读；用户要某个成员用别的权限（如完全访问）时加 `--access 成员=档位`。
 2. **中途**：用户在对话里加要求时 `discuss say <讨论ID> "用户原话" --from 用户`；你自己补充用 `--from <你的ID>`。不要了 `discuss stop`。
 3. **结束**：脚本写信到 `inbox/user/`（「已有结论」请确认，「待用户仲裁」请拍板），巡检会推送。被唤醒或用户回来时，`discuss show <讨论ID>` 看 `summary.md`，在用户常看的地方提醒一次。
 4. **用户说了以后**：`discuss rule <讨论ID> --text "用户原话" --source "出处"` 记下（写 DECISIONS.md），再按结论改 TASKS.md、派活。只记用户本人说的话；Agent 在讨论里的结论、总结人的建议都不算拍板。
@@ -102,7 +102,7 @@
 把 `launchers.example.json` 复制为 `launchers.json`，按本机实测改好每个平台的 exe 和参数，然后用 `launch` 子命令。它复用 `prompt` 生成开工指令，再按 launchers.json 拼命令并在项目根目录运行：
 
 ```
-python .collab/scripts/collab.py launch T-003 codex --platform codex [--model X] [--effort low] [--write | --readonly]
+python .collab/scripts/collab.py launch T-003 codex --platform codex [--model X] [--effort low] [--write | --readonly | --access <档位>]
        [--background] [--verify] [--worktree] [--wait-lock 30] [--dry-run]
 ```
 
@@ -114,6 +114,7 @@ python .collab/scripts/collab.py launch T-003 codex --platform codex [--model X]
     - Claude Code：能显示，本机 Claude 会话（如 Remote Control 创建的）可以在 Claude 桌面端点开查看。
     - Antigravity：agy CLI 会话不会出现在桌面端。桌面端本地列表只读 `%USERPROFILE%\.gemini\antigravity\`，agy 读写独立的 `%USERPROFILE%\.gemini\antigravity-cli\`；只能在 CLI 里从桌面端单向导入（`/resume` 按 Tab 切到 Other 标签页），没有导回桌面端的功能。CLI 会话用 `agy conversations list` 查、`-r <ID>` 续接。
 - `--write`：只对配置里写了 `write` 条件的平台生效（示例配置里是 Antigravity CLI：默认 `--mode plan`，加 `--write` 切到 `--mode accept-edits`）；其他平台忽略并提示。
+- `--access <档位>`（3.8.0）：按平台本来能选的权限模式跑，写平台原生模式名，或通用写法 `readonly`（只读）/ `write`（工作区可写）/ `full`（完全访问）。codex：`read-only`、`workspace-write`、`danger-full-access`、`bypass`；claude：`plan`、`acceptEdits`、`auto`、`dontAsk`、`bypassPermissions`；agy：`plan`、`accept-edits`、`auto`、`skip`（`--dangerously-skip-permissions`）；opencode：`plan`、`build`、`auto`（`--auto`）。`collab.py access` 列出本机各平台的档位和对应参数。给了 `--access` 就不再写 `--readonly` / `--write`；只读档不拿工作区锁，其余拿锁；`retry` 沿用。完全访问只在用户明确要求时用。档位表内置在 collab.py，按 exe 文件名认 CLI，launchers.json 里不用改；平台自定义了参数时可写 `"family"` 或 `"access"` 覆盖。
 - 名册「启动方式」列写 `collab.py launch <任务> <ID> --platform <平台>`，不能自动拉起的写「仅手动粘贴」。
 
 | 平台 | 非交互命令 | 模型参数 | 强度参数 | 注意事项（以各自版本 --help 和实测为准） |

@@ -61,7 +61,7 @@ STALE_HOURS = 4
 ACTIVE_STATES = ("进行中", "阻塞", "有异议")
 LOCK_MARGIN_MIN = 15          # 工作区锁的有效期 = 超时 + 这么多分钟
 DEFAULT_TIMEOUT = 3600
-KIT_VERSION = "3.7.0"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
+KIT_VERSION = "3.8.0"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
 # Windows：后台监督进程是 DETACHED_PROCESS（没有控制台），它再拉起的控制台程序（agy、codex、git 等）
 # 会各自弹出新的控制台窗口。所有子进程都加 CREATE_NO_WINDOW 静默运行（3.1.1）。
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
@@ -829,10 +829,29 @@ def resolve_exe(candidates):
     return os.path.expanduser(os.path.expandvars(first)), False
 
 
+ACCESS_KEYS = {"readonly", "write"}
+
+
+def is_access_item(it):
+    """按 readonly / write 判断的条目就是平台的权限参数；{"access": true} 是显式标出的权限参数位置。"""
+    return isinstance(it, dict) and bool(it.get("access") or ACCESS_KEYS & set(it.get("if", []) + it.get("unless", [])))
+
+
 def expand_args(items, values):
-    """items 是字符串或 {"if": [...], "unless": [...], "args": [...]}；条件按 values 里哪些键有值判断。"""
+    """items 是字符串或 {"if": [...], "unless": [...], "args": [...]}；条件按 values 里哪些键有值判断。
+
+    3.8.0：values["_access"] 有值（{"args": [...], "placed": False}，launch --access 选了权限档位）时，
+    原来按 readonly / write 切换的权限参数整个不用，在第一个权限参数的位置换成这一档的参数。"""
     out = []
+    acc = values.get("_access")
     for it in items:
+        if isinstance(it, dict) and acc and is_access_item(it):
+            if not acc["placed"]:
+                acc["placed"] = True
+                out.extend(expand_args(acc["args"], values))
+            continue
+        if isinstance(it, dict) and it.get("access"):
+            continue
         if isinstance(it, dict):
             need = it.get("if", [])
             avoid = it.get("unless", [])
@@ -1465,6 +1484,13 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, p
         effort = ""
     readonly = bool(getattr(args, "readonly", False))
     writing = bool(args.write) or (spec.get("writes_by_default", True) and not readonly)
+    access, acc_args = resolve_access(spec, args.platform, getattr(args, "access", None) or "")
+    if access:
+        if readonly or args.write:
+            sys.exit("--access 已经定了权限，不要再加 --readonly / --write")
+        writes = access_cfg(spec)["modes"][access].get("writes", True)
+        readonly, writing = not writes, writes
+        notes.extend(access_notes(spec, args.platform, access))
     session = getattr(args, "session", "") or ""
     if session == "auto":
         session = auto_session(c, args.task, args.agent, args.platform, notes, args.dry_run)
@@ -1474,13 +1500,17 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, p
               "readonly": "1" if readonly else "", "session": session,
               "windows": "1" if os.name == "nt" else ""}
     items = spec.get("args", [])
+    if access:
+        values["_access"] = {"args": acc_args, "placed": False}
+        if not any(is_access_item(it) for it in items):
+            sys.exit("launchers.json 里 %s 的 args 没有权限参数的位置：加一项 {\"access\": true} 标出放在哪" % args.platform)
     if args.ephemeral and not uses_key(items, "ephemeral"):
         notes.append("提示：%s 没有临时会话参数，--ephemeral 已忽略，会话照常保存" % args.platform)
-    if args.write and not uses_key(items, "write"):
+    if args.write and not access and not uses_key(items, "write"):
         notes.append("提示：%s 的配置不区分只读/可写，--write 只影响工作区锁，平台按配置里的固定权限运行" % args.platform)
     if readonly and args.write:
         sys.exit("--readonly 和 --write 不能同时用")
-    if readonly and not uses_key(items, "readonly") and spec.get("writes_by_default", True):
+    if readonly and not access and not uses_key(items, "readonly") and spec.get("writes_by_default", True):
         notes.append("提示：%s 的配置没有只读参数，--readonly 只表示不拿工作区锁，平台本身仍可能写文件，指令里要写明禁止写" % args.platform)
     if speed and session and spec.get("speed_fixed_per_session"):
         notes.append("提示：%s 的速度档在新建会话时就定了，续接会话时 --speed %s 不生效（沿用原会话的速度档）" % (args.platform, speed))
@@ -1504,7 +1534,8 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, p
     idle_timeout = it if it is not None else (spec.get("idle_timeout_seconds") or 0)
     return {
         "run_id": run_id, "task": args.task, "agent": args.agent, "platform": args.platform,
-        "model": model, "effort": effort, "speed": speed, "writing": writing, "write_flag": bool(args.write), "readonly": readonly, "root": root, "workdir": workdir,
+        "model": model, "effort": effort, "speed": speed, "writing": writing, "write_flag": bool(args.write) or (bool(access) and writing),
+        "readonly": readonly, "access": access, "root": root, "workdir": workdir,
         "branch": branch, "argv": argv, "exe": exe, "found": found, "spec": spec, "cfg_path": str(cfg_path),
         "prompt": prompt, "prompt_file": str(prompt_file), "timeout": timeout, "idle_timeout": idle_timeout,
         "notes": notes, "used": used,
@@ -1518,6 +1549,92 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, p
         "watch": getattr(args, "watch_info", None) or None,
         "watch_chain": (getattr(args, "watch_info", None) or {}).get("chain", ""),
     }
+
+
+ACCESS_GENERIC = {"readonly": "只读", "write": "工作区可写", "full": "完全访问"}
+
+# 3.8.0：各 CLI 自己的权限模式（以本机 --help 为准：codex exec --sandbox、claude --permission-mode、
+# agy --mode / --dangerously-skip-permissions、opencode run --agent plan / --auto）。
+# launchers.json 的平台没写 access 时按可执行文件名认出是哪个 CLI，用这里的；写了就用平台自己的。
+_CODEX_SB = lambda v: [{"unless": ["session"], "args": ["--sandbox", v]}, {"if": ["session"], "args": ["-c", "sandbox_mode=" + v]}]
+BUILTIN_ACCESS = {
+    "codex": {"aliases": {"readonly": "read-only", "write": "workspace-write", "full": "danger-full-access"}, "modes": {
+        "read-only": {"args": _CODEX_SB("read-only"), "writes": False, "label": "只读沙箱"},
+        "workspace-write": {"args": _CODEX_SB("workspace-write"), "label": "工作区可写沙箱（默认）"},
+        "danger-full-access": {"args": _CODEX_SB("danger-full-access"), "danger": True, "label": "不用沙箱，完全访问"},
+        "bypass": {"args": ["--dangerously-bypass-approvals-and-sandbox"], "danger": True,
+                   "label": "--dangerously-bypass-approvals-and-sandbox：不沙箱也不审批"}}},
+    "claude": {"aliases": {"readonly": "plan", "write": "acceptEdits", "full": "bypassPermissions"}, "modes": {
+        "plan": {"args": ["--permission-mode", "plan"], "writes": False, "label": "只看只想，不改"},
+        "acceptEdits": {"args": ["--permission-mode", "acceptEdits"], "label": "自动接受改文件（默认）"},
+        "auto": {"args": ["--permission-mode", "auto"], "label": "自动判断放行"},
+        "dontAsk": {"args": ["--permission-mode", "dontAsk"], "label": "没预先允许的一律不做"},
+        "bypassPermissions": {"args": ["--permission-mode", "bypassPermissions"], "danger": True, "label": "跳过所有权限检查"}}},
+    "antigravity": {"aliases": {"readonly": "plan", "write": "accept-edits", "full": "skip"}, "modes": {
+        "plan": {"args": ["--mode", "plan"], "writes": False, "label": "只读规划（默认）"},
+        "accept-edits": {"args": ["--mode", "accept-edits"], "label": "自动接受改文件"},
+        "auto": {"args": ["--mode", "auto"], "label": "agy 自动模式"},
+        "skip": {"args": ["--mode", "accept-edits", "--dangerously-skip-permissions"], "danger": True,
+                 "label": "--dangerously-skip-permissions：工具调用全部自动批准"}}},
+    "opencode": {"aliases": {"readonly": "plan", "write": "build", "full": "auto"}, "modes": {
+        "plan": {"args": ["--agent", "plan"], "writes": False, "label": "plan 代理，只读"},
+        "build": {"args": [], "label": "build 代理（默认），要审批的操作会被拒"},
+        "auto": {"args": ["--auto"], "danger": True, "label": "--auto：没明确 deny 的都自动批准"}}},
+}
+
+
+def cli_family(spec):
+    """平台是哪个 CLI：配置里的 family，没有就看 exe 候选的文件名。"""
+    if spec.get("family"):
+        return spec["family"]
+    for e in spec.get("exe", []):
+        name = re.split(r"[\\/:]", str(e))[-1].lower()
+        for fam, keys in (("codex", ("codex",)), ("claude", ("claude",)), ("antigravity", ("agy", "antigravity")),
+                          ("opencode", ("opencode",))):
+            if any(name == k or name.startswith(k + ".") or name.startswith(k + "-") for k in keys):
+                return fam
+    return ""
+
+
+def access_cfg(spec):
+    return spec.get("access") or BUILTIN_ACCESS.get(cli_family(spec)) or {}
+
+
+def access_modes_text(spec):
+    acfg = access_cfg(spec)
+    names = list((acfg.get("modes") or {}).keys())
+    al = acfg.get("aliases") or {}
+    gen = ["%s=%s" % (k, al[k]) for k in ACCESS_GENERIC if k in al]
+    return "、".join(names) + ("；通用写法 %s" % "、".join(gen) if gen else "")
+
+
+def resolve_access(spec, platform, want):
+    """--access 的值 → (平台原生档位名, 这一档的参数)。值可以是平台原生档位名，也可以是通用写法 readonly / write / full。"""
+    if not want:
+        return "", None
+    acfg = access_cfg(spec)
+    modes = acfg.get("modes") or {}
+    if not modes:
+        sys.exit("认不出 %s 是哪个 CLI，也没在 launchers.json 里配权限档位（access），--access 用不了；"
+                 "给平台加 \"family\": \"codex|claude|antigravity|opencode\"，或照 launchers.example.json 的说明写 access" % platform)
+    name = (acfg.get("aliases") or {}).get(want, want)
+    if name not in modes:
+        sys.exit("%s 没有权限档位 %s（有：%s）" % (platform, want, access_modes_text(spec)))
+    return name, modes[name].get("args", [])
+
+
+def access_text(spec, name):
+    m = (access_cfg(spec).get("modes") or {}).get(name) or {}
+    return "%s（%s）" % (name, m.get("label") or ("可写" if m.get("writes", True) else "只读"))
+
+
+def access_notes(spec, platform, name):
+    m = access_cfg(spec)["modes"][name]
+    out = []
+    if m.get("danger"):
+        out.append("注意：%s 这一档不再拦命令和写文件%s，只在你信得过这次任务时用" % (
+            name, "（也可能不再按 agy-permissions.json 的 deny 规则拦）" if "agy-permissions" in json.dumps(spec.get("args", [])) else ""))
+    return out
 
 
 def auto_session(c, task, agent, platform, notes, dry):
@@ -1552,6 +1669,8 @@ def print_plan(plan, dry):
         print("未传参数，用配置默认：%s" % "，".join(plan["used"]))
     print("运行ID：%s" % plan["run_id"])
     print("工作目录：%s%s" % (plan["workdir"], "（worktree，分支 %s）" % plan["branch"] if plan["branch"] else ""))
+    if plan.get("access"):
+        print("权限：%s" % access_text(plan["spec"], plan["access"]))
     print("写入：%s" % ("是，会拿工作区锁" if plan["writing"] else "否（只读，不拿工作区锁）"))
     print("超时：总时长 %s 秒%s" % (plan["timeout"], "；连续 %s 秒无输出判为卡死并停止" % plan["idle_timeout"]
                                    if plan.get("idle_timeout") else "；不按无输出判卡死"))
@@ -1571,7 +1690,7 @@ def print_plan(plan, dry):
 
 
 def start_row(c, plan, extra=None):
-    row = {k: plan.get(k) for k in ("run_id", "task", "agent", "platform", "model", "effort", "writing", "write_flag", "readonly",
+    row = {k: plan.get(k) for k in ("run_id", "task", "agent", "platform", "model", "effort", "writing", "write_flag", "readonly", "access",
                                  "root", "workdir", "branch", "prompt_file", "timeout", "idle_timeout", "retry_of", "session",
                                  "speed", "failover", "events", "account_group",
                                  "background", "watch_chain")}
@@ -2217,10 +2336,15 @@ def retry_run(c, args):
         t = parse_time(fl.get("更新时间", ""))
         if tid == task and t and start and t >= start - dt.timedelta(minutes=1):
             latest = t if not latest or t > latest else latest
+    # 3.8.0：权限档位跟着续跑；换平台时原生档位名对不上，不带（要的话 retry --access 重新给）
+    acc_again = getattr(args, "access", None) or ("" if args.readonly or not same_platform else prev.get("access") or "")
+    if prev.get("access") and not same_platform and not getattr(args, "access", None):
+        print("换平台续跑：权限档位 %s 是 %s 的，不带过去；要的话加 --access" % (prev["access"], prev.get("platform")))
     ns = argparse.Namespace(task=task, agent=agent, platform=args.platform or prev["platform"],
                             model=args.model or prev.get("model") or None, effort=args.effort or prev.get("effort") or None,
-                            ephemeral=False, write=bool(prev.get("write_flag")) and not args.readonly,
-                            readonly=args.readonly or bool(prev.get("readonly")), timeout=args.timeout or prev.get("timeout"),
+                            ephemeral=False, write=bool(prev.get("write_flag")) and not args.readonly and not acc_again,
+                            readonly=(args.readonly or bool(prev.get("readonly"))) and not acc_again, access=acc_again or None,
+                            timeout=args.timeout or prev.get("timeout"),
                             root=prev.get("root"), dry_run=args.dry_run, background=args.background,
                             verify=args.verify, worktree=False, wait_lock=args.wait_lock,
                             idle_timeout=args.idle_timeout if args.idle_timeout is not None else prev.get("idle_timeout"),
@@ -3527,6 +3651,30 @@ def file_sha(p):
     with open(p, "rb") as fh:
         h.update(fh.read())
     return h.hexdigest()
+
+
+def cmd_access(c, args):
+    """3.8.0：列出各平台能选的权限档位（launch / retry / discuss new 的 --access）。"""
+    cfg, _ = load_launchers(c)
+    names = [args.platform] if args.platform else [k for k in (cfg.get("platforms") or {}) if not k.startswith("_")]
+    for name in names:
+        spec = platform_cfg(cfg, name)
+        if not spec:
+            sys.exit("launchers.json 里没有平台 %s" % name)
+        acfg = access_cfg(spec)
+        if not acfg.get("modes"):
+            print("%s：认不出是哪个 CLI，没有权限档位（可加 \"family\" 或 \"access\"）" % name)
+            continue
+        src = "launchers.json" if spec.get("access") else "内置（%s）" % cli_family(spec)
+        print("%s（%s）：" % (name, src))
+        inv = {}
+        for k, v in (acfg.get("aliases") or {}).items():
+            inv.setdefault(v, []).append(k)
+        for mode, m in acfg["modes"].items():
+            print("  %-20s %s%s%s；参数：%s" % (mode, m.get("label") or "", "，不拿工作区锁" if not m.get("writes", True) else "",
+                                             "（通用写法 %s）" % "/".join(inv[mode]) if mode in inv else "",
+                                             " ".join(expand_args(m.get("args", []), {})) or "（不加参数）"))
+    print("\n不写 --access 时：launch 按 --readonly / --write 和 launchers.json 的参数走；讨论一律只读。")
 
 
 def cmd_version(c, args):
@@ -5553,7 +5701,8 @@ def all_discussions(c):
 
 
 def member_text(m):
-    extra = "、".join(x for x in (m.get("model"), m.get("effort") and "强度 " + m["effort"]) if x)
+    extra = "、".join(x for x in (m.get("model"), m.get("effort") and "强度 " + m["effort"],
+                                  m.get("access") and "权限 " + m["access"]) if x)
     return "%s（%s%s）" % (m["agent"], m["platform"], "，" + extra if extra else "")
 
 
@@ -5706,8 +5855,8 @@ def discuss_prompt(c, d, m, session):
     seen = (d.get("seen") or {}).get(m["agent"], 0)
     if rnd == 1:
         read_hint = ("群聊记录里现在只有插话（如果有）和系统消息，读一下。这一轮是背靠背：不要去看 `%s` 下的 runner.log、"
-                     "prompts/，也不要看 `.collab/runs/` 里这次讨论别人的运行日志，独立给出你自己的方案。"
-                     % discuss_dir(c, d["id"]))
+                     "prompts/，也不要看 `.collab/runs/` 和 `%s` 里这次讨论别人的运行日志和输出，独立给出你自己的方案；"
+                     "搜索时排除这几个目录。" % (discuss_dir(c, d["id"]), c / "results" / d["id"]))
     elif session and seen:
         read_hint = "你的会话续上了：先读群聊记录里 #%d 以后的新发言（#%d 及以前的你已经看过）。" % (seen, seen)
     else:
@@ -5727,7 +5876,8 @@ def discuss_exec(c, d, m, prompt, echo, label):
     """跑一次发言或总结（只读、前台，跑完才返回）。返回终态行。"""
     session = discuss_session(c, d, m)
     ns = argparse.Namespace(task=d["id"], agent=m["agent"], platform=m["platform"], model=m.get("model") or None,
-                            effort=m.get("effort") or None, speed=None, write=False, readonly=True, root=None,
+                            effort=m.get("effort") or None, speed=None, write=False, readonly=not m.get("access"),
+                            access=m.get("access") or None, root=None,
                             ephemeral=False, dry_run=False, timeout=float(d.get("turn_timeout_min") or DISCUSS_TURN_TIMEOUT_MIN) * 60,
                             idle_timeout=None, session=session, background=False, wait_lock=0, verify=False,
                             failover=bool(d.get("failover")), failover_tried=[], account_group=None, worktree=False)
@@ -5868,7 +6018,127 @@ def discuss_finish_summary(c, d, echo):
         print("\n讨论 %s 暂停：%s" % (d["id"], d.get("reason")))
 
 
+def discuss_hold_dir(c, did):
+    """第 1 轮暂存目录：在项目外（系统临时目录），后发言的人在项目里搜不到、也读不到前面人的原始输出。"""
+    import tempfile
+    key = hashlib.sha1(str(c.resolve()).lower().encode("utf-8")).hexdigest()[:12]
+    return Path(tempfile.gettempdir()) / "collab-discuss-hold" / key / did
+
+
+def discuss_hide(c, d, m):
+    """第 1 轮（背靠背）某人发完：把他这次讨论的运行日志和 results/<讨论ID>/<AgentID>/ 挪出项目，等这一轮结束再挪回。
+    只读模式挡不住读文件，光靠指令说「别看」不够（3.7.0 实测 claude 搜索时搜到了 codex 的 last.md）。"""
+    files = []
+    for r in ledger_runs(c):
+        if r.get("kind") == "discuss" and r.get("task") == d["id"] and r.get("agent") == m["agent"] and r.get("log"):
+            base = str(r["log"])[:-4]
+            files += [Path(base + ext) for ext in (".log", ".jsonl", ".supervisor.log")]
+    res = c / "results" / d["id"] / m["agent"]
+    if res.is_dir():
+        files += [f for f in res.rglob("*") if f.is_file()]
+    hold = discuss_hold_dir(c, d["id"])
+    moved = []
+    for f in files:
+        try:
+            rel = f.resolve().relative_to(c.resolve())
+        except ValueError:
+            continue
+        if not f.is_file():
+            continue
+        dst = hold / rel
+        if dst.exists():
+            dst = dst.with_name(dst.name + ".%d" % int(time.time() * 1000))
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(f), str(dst))
+            moved.append([str(rel), str(dst)])
+        except OSError as e:
+            print("警告：第 1 轮暂存 %s 失败（%s），后发言的人可能读得到" % (f, e))
+    if moved:   # 清单也放暂存目录里，不写进项目里的 state.json（那里写了暂存位置就等于告诉别人去哪找）
+        write_json_atomic(hold / "held.json", discuss_held(c, d["id"]) + moved)
+
+
+def discuss_drafts_file(c, did):
+    """第 1 轮扣住的发言正文：放在项目外的暂存目录，不写进项目里的 state.json（后发言的人能读到它）。"""
+    return discuss_hold_dir(c, did) / "drafts.json"
+
+
+def discuss_load_drafts(c, did):
+    f = discuss_drafts_file(c, did)
+    try:
+        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
+    except (OSError, ValueError):
+        return []
+
+
+def discuss_add_draft(c, did, e):
+    write_json_atomic(discuss_drafts_file(c, did), discuss_load_drafts(c, did) + [e])
+
+
+def discuss_take_drafts(c, did, fn=None):
+    """把暂存的第 1 轮发言收回 state.json 的 drafts（一轮结束公开、或停止时留档），再删掉暂存文件。"""
+    drafts = discuss_load_drafts(c, did)
+
+    def put(x):
+        if drafts:
+            x.setdefault("drafts", []).extend(drafts)
+        x.pop("drafted", None)
+        if fn:
+            fn(x)
+    d, _ = discuss_update(c, did, put)
+    try:
+        discuss_drafts_file(c, did).unlink()
+    except OSError:
+        pass
+    return d
+
+
+def discuss_held(c, did):
+    f = discuss_hold_dir(c, did) / "held.json"
+    try:
+        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
+    except (OSError, ValueError):
+        return []
+
+
+def write_json_atomic(f, obj):
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(f.name + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(str(tmp), str(f))
+
+
+def discuss_unhide(c, did):
+    """把第 1 轮暂存的文件挪回项目（这一轮发言已经公开了）。目标已有同名新文件就保留新的，丢掉暂存的旧版。"""
+    held = discuss_held(c, did)
+    left = []
+    for rel, src in held:
+        src, dst = Path(src), c / rel
+        if not src.exists():
+            continue
+        try:
+            if dst.exists():
+                src.unlink()
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dst))
+        except OSError as e:
+            print("警告：挪回 %s 失败（%s），文件还在 %s" % (rel, e, src))
+            left.append([rel, str(src)])
+    hold = discuss_hold_dir(c, did)
+    if held:
+        write_json_atomic(hold / "held.json", left)
+    if not left and hold.exists() and not discuss_drafts_file(c, did).exists():
+        shutil.rmtree(str(hold), ignore_errors=True)
+        try:
+            hold.parent.rmdir()   # 这个项目没有别的讨论在暂存就一并删掉
+        except OSError:
+            pass
+
+
 def discuss_stopped(c, did):
+    discuss_take_drafts(c, did)
+    discuss_unhide(c, did)
     d, _ = discuss_update(c, did, lambda x: x.update(state=DS_STOPPED, reason="已停止：%s" % (x.get("stop") or ""), ended=iso(now())))
     print("讨论 %s 已停止。" % did)
     return d
@@ -5882,6 +6152,7 @@ def discuss_turn(c, d, m, echo):
         return discuss_prompt(c, d, m, sess)
     row, body, fmt_ok = discuss_try(c, d, m, make, echo, "第 %d 轮发言" % d["round"], "发言")
     rnd = d["round"]
+    draft = []
 
     def apply(x):
         if x.get("stop"):
@@ -5898,8 +6169,9 @@ def discuss_turn(c, d, m, echo):
                 note = "没写清立场，按「补充」算"
             e = dict(kind="turn", round=rnd, agent=m["agent"], platform=m["platform"], run_id=row.get("run_id"),
                      stance=stance or "补充", time=iso(now()), text=text, note=note)
-            if rnd == 1:
-                x.setdefault("drafts", []).append(e)     # 背靠背：这一轮结束才公开
+            if rnd == 1:     # 背靠背：正文放项目外暂存，这一轮结束才公开；state.json 只记谁发过
+                draft.append(e)
+                x["drafted"] = sorted(set(x.get("drafted") or []) | {m["agent"]})
             else:
                 x["seq"] = x.get("seq", 0) + 1
                 e["n"] = x["seq"]
@@ -5908,6 +6180,10 @@ def discuss_turn(c, d, m, echo):
         x["turns"] = x.get("turns", 0) + 1
         x["tried"] = sorted(set(x.get("tried") or []) | {m["agent"]})
     discuss_update(c, d["id"], apply)
+    if rnd == 1:
+        if draft:
+            discuss_add_draft(c, d["id"], draft[0])
+        discuss_hide(c, d, m)
     return row, body
 
 
@@ -5942,10 +6218,11 @@ def discuss_run(c, did, echo=True):
                 return
             if d.get("phase") == "summary":
                 return discuss_finish_summary(c, d, echo)
-            done = {e["agent"] for e in round_turns(d, d["round"])} | set(d.get("tried") or [])
+            done = {e["agent"] for e in round_turns(d, d["round"])} | set(d.get("tried") or []) | set(d.get("drafted") or [])
             todo = [m for m in d["members"] if m["agent"] not in done]
             if not todo:
-                d, _ = discuss_update(c, did, discuss_round_end)
+                d = discuss_take_drafts(c, did, discuss_round_end)
+                discuss_unhide(c, did)
                 if d["state"] == DS_PAUSED:
                     print("讨论 %s 暂停：%s" % (did, d["reason"]))
                     return
@@ -5996,12 +6273,12 @@ def cmd_discuss_new(c, a):
         sys.exit("讨论至少要 2 个成员（--members codex@codex,claude@claude）")
     if len({m["agent"] for m in members}) != len(members):
         sys.exit("成员的 Agent ID 不能重复（同一个平台要两个人就起不同的 ID，如 codex-a@codex,codex-b@codex）")
-    for opt, key in ((a.model, "model"), (a.effort, "effort")):
+    for opt, key in ((a.model, "model"), (a.effort, "effort"), (a.access, "access")):
         for item in opt or []:
             who, _, val = item.partition("=")
             who, val = who.strip(), val.strip()
             if not who or not val:
-                sys.exit("--%s 要写成 AgentID=值，如 --%s codex=%s" % (key, key, "gpt-x" if key == "model" else "high"))
+                sys.exit("--%s 要写成 AgentID=值，如 --%s codex=%s" % (key, key, {"model": "gpt-x", "effort": "high"}.get(key, "full")))
             hit = [m for m in members if m["agent"] == who]
             if not hit and not (a.summarizer and a.summarizer.split("@")[0] == who):
                 sys.exit("--%s %s：%s 不是成员也不是总结人" % (key, item, who))
@@ -6010,7 +6287,7 @@ def cmd_discuss_new(c, a):
     if a.summarizer:
         if "@" in a.summarizer:
             summ = parse_member(a.summarizer, cfg)
-            for opt, key in ((a.model, "model"), (a.effort, "effort")):
+            for opt, key in ((a.model, "model"), (a.effort, "effort"), (a.access, "access")):
                 for item in opt or []:
                     who, _, val = item.partition("=")
                     if who.strip() == summ["agent"]:
@@ -6021,6 +6298,14 @@ def cmd_discuss_new(c, a):
                 sys.exit("总结人 %s 不是成员；不是成员就写成 AgentID@平台" % a.summarizer)
     else:
         summ = members[0]
+    for m in members + ([summ] if summ not in members else []):   # 3.8.0：权限档位先核对，开跑后才发现写错就晚了
+        if m.get("access"):
+            spec = platform_cfg(cfg, m["platform"]) or {}
+            m["access"], _ = resolve_access(spec, m["platform"], m["access"])
+            mode = access_cfg(spec)["modes"][m["access"]]
+            if mode.get("writes", True):
+                print("注意：%s 用 %s 参加讨论，发言时能改文件%s；第 1 轮背靠背的隔离也挡不住它去翻暂存目录。" % (
+                    m["agent"], access_text(spec, m["access"]), "、不再拦命令" if mode.get("danger") else ""))
     if a.rounds < 1:
         sys.exit("--rounds 至少 1")
     background = read(Path(a.file)) if a.file else ""
@@ -6175,6 +6460,9 @@ def discuss_parser():
                    help="给某个成员指定模型，可写多次（如 --model codex=gpt-x --model claude=opus）；不写就用 launchers.json 的 default_model")
     p.add_argument("--effort", action="append", metavar="AgentID=强度",
                    help="给某个成员指定推理强度，可写多次（如 --effort codex=xhigh --effort agy=high）；不写就用 default_effort")
+    p.add_argument("--access", action="append", metavar="AgentID=档位",
+                   help="给某个成员指定权限档位，可写多次（如 --access codex=full --access claude=bypassPermissions）："
+                        "平台原生模式名，或通用写法 readonly / write / full；不写就是只读（讨论默认）")
     p.add_argument("--turn-timeout", type=float, default=DISCUSS_TURN_TIMEOUT_MIN,
                    help="每次发言最多几分钟（默认 %d）" % DISCUSS_TURN_TIMEOUT_MIN)
     p.add_argument("--max-hours", type=float, default=DISCUSS_MAX_HOURS, help="整场最多几小时（默认 %d），超过就暂停" % DISCUSS_MAX_HOURS)
@@ -6276,6 +6564,10 @@ def add_run_opts(p):
     p.add_argument("--effort", help="推理强度；不给就用 launchers.json 的 default_effort，再没有就不带强度参数")
     p.add_argument("--readonly", action="store_true",
                    help="只读任务：不拿工作区锁；平台配置里有 if: [\"readonly\"] 的项时切到只读参数")
+    p.add_argument("--access", metavar="档位",
+                   help="权限档位：平台原生的模式名（如 codex 的 danger-full-access、claude 的 bypassPermissions、agy 的 skip），"
+                        "或通用写法 readonly（只读）/ write（工作区可写）/ full（完全访问）；见 launchers.json 各平台的 access。"
+                        "给了就不用再写 --readonly / --write")
     p.add_argument("--timeout", type=float, help="总超时秒数（默认用配置里的 timeout_seconds，再没有是 3600）")
     p.add_argument("--idle-timeout", type=float,
                    help="连续这么多秒没有输出就判为卡死并停止（默认用配置里的 idle_timeout_seconds；0 表示不按无输出判断）")
@@ -6449,6 +6741,8 @@ def main():
     p.add_argument("rest", nargs=argparse.REMAINDER)
     p = sub.add_parser("version", help="打印版本和哈希；--check 核对其他副本（文件或目录，目录会递归找 collab.py）")
     p.add_argument("--check", nargs="*", help="要核对的 collab.py 文件或目录")
+    p = sub.add_parser("access", help="列出各平台能选的权限档位（--access 用；3.8.0）")
+    p.add_argument("platform", nargs="?", help="只看这个平台")
     p = sub.add_parser("init", help="把干净的 .collab 装到别的项目")
     p.add_argument("target")
     p = sub.add_parser("_supervise", help=argparse.SUPPRESS)
@@ -6474,7 +6768,7 @@ def main():
         sys.exit("你在讨论 %s 里发言（COLLAB_DISCUSS）：只能读、只能发言，不能跑 %s" % (os.environ["COLLAB_DISCUSS"], args.cmd))
     {"status": cmd_status, "prompt": cmd_prompt, "launch": cmd_launch, "runs": cmd_runs, "retry": cmd_retry,
      "verify": cmd_verify, "lock": cmd_lock, "unlock": cmd_unlock, "init": cmd_init, "abort": cmd_abort,
-     "version": cmd_version, "related": cmd_related, "dispute": cmd_dispute, "watch": cmd_watch, "adhoc": cmd_adhoc,
+     "version": cmd_version, "access": cmd_access, "related": cmd_related, "dispute": cmd_dispute, "watch": cmd_watch, "adhoc": cmd_adhoc,
      "steer": cmd_steer, "wake": cmd_wake, "notify": cmd_notify, "discuss": cmd_discuss,
      "_supervise": cmd_supervise}[args.cmd](c, args)
 

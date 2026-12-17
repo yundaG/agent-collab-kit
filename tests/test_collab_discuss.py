@@ -34,6 +34,8 @@ AGENT = textwrap.dedent('''
     if rest[0] == "--resume":
         session, rest = rest[1], rest[2:]
     prompt = rest[0]
+    if rest[1:]:
+        print("EXTRA " + " ".join(rest[1:]))
     agent = re.search(r"你是 `([^`]+)`", prompt).group(1)
     m = re.search(r"第 (\\d+)/(\\d+) 轮", prompt)
     rnd = int(m.group(1)) if m else 0
@@ -43,8 +45,16 @@ AGENT = textwrap.dedent('''
     os.makedirs(rec, exist_ok=True)
     n = len(os.listdir(rec)) + 1
     with open(os.path.join(rec, "%03d-%s-r%d.txt" % (n, agent, rnd)), "w", encoding="utf-8") as f:
+        seen = []
+        for d in (os.path.join(collab, "runs", "logs"), os.path.join(collab, "results", did)):
+            for root, _, names in os.walk(d):
+                seen += [os.path.join(root, x) for x in names]
         f.write(prompt + "\\n--chat--\\n" + chat + "\\n--env--\\n" + os.environ.get("COLLAB_DISCUSS", "") +
-                "\\n--session--\\n" + session)
+                "\\n--session--\\n" + session + "\\n--files--\\n" + "\\n".join(seen) + "\\n--state--\\n" +
+                open(os.path.join(collab, "discuss", did, "state.json"), encoding="utf-8").read())
+    if mode == "agree" and "总结人" not in prompt:
+        os.makedirs(os.path.join(collab, "results", did, agent), exist_ok=True)
+        open(os.path.join(collab, "results", did, agent, "last.md"), "w", encoding="utf-8").write("SECRET-%s-r%d" % (agent, rnd))
     print("session id: %s" % (session or str(uuid.uuid4())))
     if "总结人" in prompt:
         print("<<<总结\\n## 结论\\n按 %s 的方案做\\n## 分歧\\n无\\n总结>>>" % agent)
@@ -101,7 +111,7 @@ class DiscussTest(unittest.TestCase):
         self.agent.write_text(AGENT, encoding="utf-8")
         plats = {m: {"auto": True, "exe": [sys.executable],
                      "args": [str(self.agent), m, "{collab}", str(SCRIPT),
-                              {"if": ["session"], "args": ["--resume", "{session}"]}, "{prompt}"],
+                              {"if": ["session"], "args": ["--resume", "{session}"]}, "{prompt}", {"access": True}],
                      "session_regex": "session id:\\s*([0-9a-fA-F-]{36})",
                      "version_args": [], "timeout_seconds": 120} for m in MODES}
         (self.c / "launchers.json").write_text(json.dumps({"platforms": plats}), encoding="utf-8")
@@ -203,9 +213,9 @@ class DiscussTest(unittest.TestCase):
         recs = self.recs()
         a1_run = [r for r in self.runs() if r["agent"] == "a"][0]
         a2 = [p for p in recs if "-a-r2" in p.name][0].read_text(encoding="utf-8")
-        self.assertEqual(a2.split("--session--")[1].strip(), a1_run["session"])   # 续接自己第 1 轮的会话
+        self.assertEqual(a2.split("--session--")[1].split("--files--")[0].strip(), a1_run["session"])   # 续接自己第 1 轮的会话
         b1 = [p for p in recs if "-b-r1" in p.name][0].read_text(encoding="utf-8")
-        self.assertEqual(b1.split("--session--")[1].strip(), "")
+        self.assertEqual(b1.split("--session--")[1].split("--files--")[0].strip(), "")
         a3 = [p for p in recs if "-a-r3" in p.name][0].read_text(encoding="utf-8")
         self.assertIn("会话续上了", a3)
         self.assertIn("#3 以后的新发言", a3)   # #1、#2 是第 1 轮，#3 是 a 自己第 2 轮的发言
@@ -289,6 +299,29 @@ class DiscussTest(unittest.TestCase):
         self.assertNotIn("<<<发言", log)          # 主持进程不回显发言，背靠背那轮别人读不到
         r1 = [p for p in self.recs() if p.name.endswith("-r1.txt")][0].read_text(encoding="utf-8")
         self.assertIn("runner.log", r1)
+        self.assertIn(str(self.c / "results" / "DSC-001"), r1)
+
+    def test_first_round_outputs_held_outside_project(self):
+        self.new("a@agree,b@agree,e@agree", "--rounds", "2")
+        self.run_d()
+        r1 = {p.name.split("-")[1]: p.read_text(encoding="utf-8").split("--files--")[1]
+              for p in self.recs() if p.name.endswith("-r1.txt")}
+        self.assertNotIn("collab-discuss-hold", r1["e"])   # state.json 里也不写暂存位置
+        self.assertNotIn("a 第 1 轮的方案", r1["b"])       # state.json 里也没有 a 的第 1 轮正文
+        self.assertNotIn("b 第 1 轮的方案", r1["e"])
+        a_run = [r for r in self.runs() if r["agent"] == "a"][0]["run_id"]
+        self.assertNotIn(a_run, r1["b"])                 # b 第 1 轮看不到 a 的运行日志
+        self.assertNotIn(os.path.join("results", "DSC-001", "a"), r1["e"])   # 也看不到 a 的 last.md
+        self.assertNotIn(os.path.join("results", "DSC-001", "b"), r1["e"])
+        d = self.d()
+        self.assertEqual(d["state"], collab.DS_AGREED)
+        self.assertNotIn("held", d)
+        logs = self.c / "runs" / "logs"
+        self.assertTrue((logs / (a_run + ".log")).exists())   # 一轮结束挪回来了
+        self.assertTrue((self.c / "results" / "DSC-001" / "a" / "last.md").exists())
+        self.assertFalse(collab.discuss_hold_dir(self.c, "DSC-001").parent.exists())
+        self.assertNotIn("drafted", d)
+        self.assertEqual(len([t for t in self.turns() if t["round"] == 1]), 3)
 
     def test_say_visible_to_next_speaker(self):
         self.new("a@agree,b@agree", "--rounds", "2")
@@ -385,6 +418,29 @@ class DiscussTest(unittest.TestCase):
         rc, out = self.cli("discuss", "new", "x", "--members", "a@agree,b@agree", "--model", "zz=m")
         self.assertNotEqual(rc, 0)
         rc, out = self.cli("discuss", "new", "x", "--members", "a@agree,b@agree", "--effort", "a")
+        self.assertNotEqual(rc, 0)
+
+    def test_member_access(self):
+        # 3.8.0：讨论默认只读；--access 给某个成员换权限档位（平台原生模式名或 readonly/write/full）
+        cfg = json.loads((self.c / "launchers.json").read_text(encoding="utf-8"))
+        cfg["platforms"]["agree"]["access"] = {"aliases": {"full": "yolo"}, "modes": {
+            "safe": {"args": ["--safe"], "writes": False}, "yolo": {"args": ["--yolo"], "danger": True}}}
+        (self.c / "launchers.json").write_text(json.dumps(cfg), encoding="utf-8")
+        out = self.new("a@agree,b@agree", "--rounds", "1", "--access", "a=full")
+        self.assertIn("a（agree，权限 yolo）", out)
+        self.assertIn("发言时能改文件", out)
+        self.assertEqual(self.d()["members"][0]["access"], "yolo")
+        self.run_d()
+        for r in self.runs():
+            self.assertEqual((r.get("access") or "", r.get("readonly")), ("yolo", False) if r["agent"] == "a" else ("", True))
+        log = "".join(p.read_text(encoding="utf-8", errors="replace") for p in (self.c / "runs").rglob("*.log")
+                      if "-a-" in p.name or p.name.startswith("a-"))
+        self.assertIn("EXTRA --yolo", log)
+        self.assertEqual(log.count("EXTRA --yolo"), log.count("session id:"))   # a 的发言和总结都带
+        rc, out = self.cli("discuss", "new", "x", "--members", "a@agree,b@agree", "--access", "a=nope")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("没有权限档位", out)
+        rc, out = self.cli("discuss", "new", "x", "--members", "a@agree,b@agree", "--access", "zz=full")
         self.assertNotEqual(rc, 0)
 
     def test_validation(self):
