@@ -5706,8 +5706,8 @@ def discuss_prompt(c, d, m, session):
     seen = (d.get("seen") or {}).get(m["agent"], 0)
     if rnd == 1:
         read_hint = ("群聊记录里现在只有插话（如果有）和系统消息，读一下。这一轮是背靠背：不要去看 `%s` 下的 runner.log、"
-                     "prompts/，也不要看 `.collab/runs/` 里这次讨论别人的运行日志，独立给出你自己的方案。"
-                     % discuss_dir(c, d["id"]))
+                     "prompts/，也不要看 `.collab/runs/` 和 `%s` 里这次讨论别人的运行日志和输出，独立给出你自己的方案；"
+                     "搜索时排除这几个目录。" % (discuss_dir(c, d["id"]), c / "results" / d["id"]))
     elif session and seen:
         read_hint = "你的会话续上了：先读群聊记录里 #%d 以后的新发言（#%d 及以前的你已经看过）。" % (seen, seen)
     else:

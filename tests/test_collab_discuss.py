@@ -289,6 +289,7 @@ class DiscussTest(unittest.TestCase):
         self.assertNotIn("<<<发言", log)          # 主持进程不回显发言，背靠背那轮别人读不到
         r1 = [p for p in self.recs() if p.name.endswith("-r1.txt")][0].read_text(encoding="utf-8")
         self.assertIn("runner.log", r1)
+        self.assertIn(str(self.c / "results" / "DSC-001"), r1)
 
     def test_say_visible_to_next_speaker(self):
         self.new("a@agree,b@agree", "--rounds", "2")
