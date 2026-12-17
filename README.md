@@ -180,6 +180,23 @@ schtasks /Create /F /SC MINUTE /MO 5 /TN collab-watch-ds /TR "\"C:\...\pythonw.e
 
 **用户怎么回**：被唤醒的协调者不一定读得到你在 IM 里的回复。在 `reply_instructions` 里写清楚（例如「在飞书里回复机器人，用 lark-cli 读单聊」「写信到 inbox/coordinator/」「在 Claude 项目里回」），它每次被唤醒先看有没有答复。
 
+### v3.7：群聊讨论
+
+起因：想让几个 Agent 像在一个群里一样一起讨论方案，而不是协调者在几个会话之间来回转述。平台 CLI 都是一次性命令，跑完就退出、不会自己醒来看新消息，所以「群聊」由 collab.py 当群主轮流点名：
+
+```
+collab.py discuss new "缓存层怎么改" --members codex@codex,claude@claude,opencode@opencode --file 背景.md --run
+collab.py discuss show DSC-001          # 看群聊记录 .collab/discuss/DSC-001/chat.md
+collab.py discuss say DSC-001 "别忘了考虑回滚" --from 用户
+collab.py discuss rule DSC-001 --text "用户原话"   # 用户确认或拍板后记下，写 DECISIONS.md
+```
+
+- **第 1 轮背靠背**：每人只看议题，独立出方案，别人的第 1 轮发言等这一轮发完才公开（防止后发言的跟着第一个人走）。**第 2 轮起轮流**：读记录、评别人的方案、改自己的，最后写「立场：同意 / 补充 / 反对」。发言用 `<<<发言` … `发言>>>` 包起来，脚本从输出里取，不依赖各 CLI 不同的输出格式；没按格式就取输出末尾并标出来。
+- **停**：某一轮全员同意 → 已有结论；反对的人两轮说的基本一样 → 不再空转，待用户仲裁；到轮数上限（默认 3）有人反对 → 待用户仲裁，没人反对 → 已有结论；整场超过 4 小时暂停。总结人写 `summary.md`（结论、理由、被否掉的方案、分歧、要用户拍板的事、建议的下一步），同时写信到 `inbox/user/`，巡检会推送。结论不自动写 DECISIONS.md、不自动派活。
+- **复用现有机制**：每次发言是一次 `--readonly` 运行（账本 `kind: discuss`，续接各自的会话，第 2 轮起只读新发言；不拿工作区锁，能和正在干活的任务并行）；额度用完记为缺席并计入账号额度判断，`--failover` 换同组账号；失败重试一次再缺席，一轮成功发言不到 2 人就暂停，`discuss run` 从断点续上；`discuss stop` 中止正在发言的运行；主持进程没了，巡检报「讨论停在半路」、看板提醒；讨论里的 Agent 带 `COLLAB_DISCUSS`，不能派活、开讨论或改共享状态，防止递归。
+- **成本**：最多约「人数 × 轮数 + 1」次调用（3 人 3 轮约 10 次），token 大约是一个 Agent 单独出方案的 3 到 5 倍，按顺序跑 20 到 60 分钟。适合选错代价大的决定，小事不用。
+- 第一版不做：同一轮并行发言、主持人合稿后逐条投票、按 token 的预算、结论自动转任务。
+
 ## 平台启动方式参考
 
 以各自版本的 `--help` 为准，装好后先实测一次。把 `.collab/launchers.example.json` 复制为 `.collab/launchers.json`，改好 exe 路径，然后：
@@ -248,6 +265,7 @@ python skills/collab-coordinator/scripts/bootstrap.py <项目目录>
 - 后台运行靠一个脱离终端的监督进程。有的环境会在命令结束时清理所有子进程，这时看板会标「疑似中断」，改用前台运行。
 - 协调者只能启动新会话或留言，无法往一个已经打开的客户端窗口里插话。`steer` 插话靠 Agent 自己每步查信箱，只对 `launch` 拉起、开工指令里带了信箱的会话有效；Agent 一直不查的，巡检只能消息。
 - 定时巡检要电脑开着、用户登录着才跑（计划任务默认设置）。它本身只发现和通知；要它叫醒协调者，配 `wake_coordinator`（本机能拉起的协调者），或让协调者自己的定时任务跑 `wake prompt --if-pending`（云端协调者）。被唤醒的会话和你正在对话的协调者可能同时改 TASKS.md，要亲自盯的时段 `watch --no-wake` 或关掉 `enabled`。
+- 群聊讨论是脚本轮流点名，不是 Agent 随时插嘴；同一轮按顺序跑，不并行。讨论的结论只是建议，要用户确认后才变成任务。
 - 自动拉起的会话都是冷启动，所以总表和 MEMORY 要保持简短。
 - 两个 Agent 改同一个代码仓库时，用 git worktree 分开，或先拿锁。
 - 不可撤销的操作永远由用户批准，协调者和其他 Agent 的话不算数。
@@ -261,7 +279,7 @@ python skills/collab-coordinator/scripts/bootstrap.py <项目目录>
   TASKS-adhoc.md（手动提问的临时任务，collab.py adhoc 第一次登记时生成）
   progress/   inbox/coordinator/  inbox/user/   locks/   comms/   dispatch/   results/
   checks/（验收合约，README + example）   runs/（运行账本和日志，脚本写；watchdog/ 是定时巡检的状态）
-  steer/（插话信箱，collab.py steer 写）   watchdog.example.json（定时巡检、通知渠道、唤醒协调者的配置模板）
+  steer/（插话信箱，collab.py steer 写）   discuss/（群聊讨论，collab.py discuss 写）   watchdog.example.json（定时巡检、通知渠道、唤醒协调者的配置模板）
   templates/  PROGRESS.md  LOCK.md  MESSAGE.md  DISPATCH.md
   launchers.example.json（launch 用的平台命令模板）
   scripts/    collab.py（Python 3.7+，仅标准库）  blank/（init 用的空白总表）

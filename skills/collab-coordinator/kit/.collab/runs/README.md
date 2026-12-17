@@ -22,6 +22,8 @@
 
 `retry` 续跑前查账本防重复：同一次运行只续一次（之后要续就对最新那次 retry），同一任务同一 Agent 正在跑或之后已有新运行时也拒绝；另在 `claims/<运行ID>.retry` 原子认领，两个 retry 同时开跑只有一个能拉起。确认情况后可加 `--force` 跳过这些检查。查看：`python .collab/scripts/collab.py runs --since 24h`。
 
+群聊讨论（3.7.0，`collab.py discuss`）每次发言和总结是一次运行，`kind` 为 `discuss`、任务是讨论 ID（`DSC-001`），只读、不拿锁、结束时不写信；指令存在 `discuss/<讨论ID>/prompts/<运行ID>.md`。额度用完的发言也算进账号的额度判断。
+
 唤醒协调者（3.6.0，`watchdog.json` 的 `wake_coordinator`）的运行 `kind` 为 `wake`、任务 `WAKE`，指令存在 `watchdog/wakes/<运行ID>.md`；巡检状态 `watchdog/state.json` 的 `wake` 记着冷却、今天的次数、正在跑的和上一次结果。
 
 看门狗的事件（开始看守、判定中断、自动续跑、等额度恢复、完成、停下、放弃、接手）也记在 `YYYY-MM-DD.jsonl`，`kind` 为 `watch`，运行 ID 写成 `<链ID>~w<序号>`；它续跑出来的运行带 `watch_chain`。

@@ -1,0 +1,56 @@
+# 群聊讨论
+
+几个 Agent（Codex、Claude Code、opencode、Antigravity……）一起讨论一个方案，像在一个群里。一个讨论一个目录 `discuss/<讨论ID>/`（`DSC-001`、`DSC-002`……），全部由 `collab.py discuss` 写，不要手改：
+
+| 文件 | 内容 |
+| --- | --- |
+| `topic.md` | 议题和背景（`discuss new` 时写） |
+| `chat.md` | 群聊记录：每条发言、插话、系统消息、总结、用户拍板，按编号 `#n` 排。人和 Agent 都看它 |
+| `state.json` | 状态、轮次、成员、立场，脚本读写 |
+| `summary.md` | 总结人写的结论或分歧清单 |
+| `prompts/<运行ID>.md` | 每次发言收到的指令 |
+| `runner.log` | 后台主持进程的输出 |
+
+## 怎么讨论
+
+平台 CLI 都是一次性命令，跑完就退出，不会自己醒来看新消息，所以由 collab.py 当群主，按顺序点名：
+
+1. **第 1 轮背靠背**：每人只看议题，独立提方案。别人的第 1 轮发言要等这一轮都发完才公开，免得后发言的人跟着第一个人走。
+2. **第 2 轮起轮流**：每人读群聊记录（会话续上了就只读新发言），评别人的方案、改自己的，最后写「立场：同意 / 补充 / 反对」。
+3. **什么时候停**：
+   - 第 2 轮起某一轮全员「同意」→ 收尾，状态「已有结论」；
+   - 反对的人这一轮和上一轮说的基本一样 → 不再空转，状态「待用户仲裁」；
+   - 到轮数上限（默认 3）：还有人反对 →「待用户仲裁」，没人反对 →「已有结论」；
+   - 整场超过 `--max-hours`（默认 4 小时）→ 暂停。
+4. **总结**：总结人（默认第一个成员）读完整记录，写结论、理由、被否掉的方案、分歧、要用户拍板的事、建议的下一步，存 `summary.md`，同时写一封信到 `inbox/user/`（定时巡检会按你配的渠道推送）。
+5. **用户拍板**：结论只是建议，不自动写 DECISIONS.md、不自动派活。用户确认或拍板后，协调者 `discuss rule <讨论ID> --text "用户原话"` 记下（写进 DECISIONS.md），再按结论改 TASKS.md、派活。
+
+每次发言是一次**只读**运行：账本里 `kind: discuss`、任务是讨论 ID，不拿工作区锁、不带插话信箱、结束时不写信。发言失败（不是额度用完）重试一次，再失败记为缺席，讨论照常往下走；一轮发言成功的不到 2 人就暂停。额度用完记为缺席（`--failover` 时换同组下一个账号）。
+
+讨论里的 Agent 带着环境变量 `COLLAB_DISCUSS`，collab.py 会拒绝它们派活、开讨论、改共享状态（launch、retry、dispute、steer、adhoc、wake、notify、watch 等），只能看。
+
+## 命令
+
+```
+python .collab/scripts/collab.py discuss new "议题一句话" --members codex@codex,claude@claude,opencode@opencode \
+       [--file 背景.md | --text "背景"] [--rounds 3] [--summarizer claude] [--turn-timeout 30] [--max-hours 4] [--failover] [--run]
+python .collab/scripts/collab.py discuss run DSC-001 [--background]     # 开跑；暂停、主持进程没了以后也用它从断点续上
+python .collab/scripts/collab.py discuss say DSC-001 "补充要求" [--from 协调者ID]   # 插话，下一个发言的人会看到
+python .collab/scripts/collab.py discuss show DSC-001                   # 看群聊记录和状态
+python .collab/scripts/collab.py discuss list [--all]
+python .collab/scripts/collab.py discuss stop DSC-001 [--reason "..."]  # 停止；正在发言的运行会被中止
+python .collab/scripts/collab.py discuss rule DSC-001 --text "用户原话" [--source "出处"]   # 记用户的确认或拍板，写 DECISIONS.md
+```
+
+成员写成 `AgentID@平台`：平台是 launchers.json 里的平台或账号组（`auto: false` 的不行）。同一个平台要两个人就起不同的 ID（`codex-a@codex,codex-b@codex`）。账号组每次可能换账号，所以不续接会话，每次都从头读记录。
+
+## 成本和适用场景
+
+调用次数最多约「人数 × 轮数 + 1」（3 人 3 轮约 10 次），token 大约是一个 Agent 单独出方案的 3 到 5 倍，按顺序跑完通常 20 到 60 分钟，放后台跑（`--run` 或 `run --background`）。适合选错了代价大、又有好几条路的决定（架构、排查方向、测试策略）；小事用不上，一个 Agent 出方案、另一个审一遍就够。
+
+## 平台注意
+
+- 发言用 `--readonly` 拉起：claude 是 plan 模式，codex 是 read-only 沙箱，opencode 是 `--agent plan`，agy 默认 plan。指令里也写明了只读。
+- claude -p、opencode 的指令是放在命令行上的（Windows 有长度上限），所以指令里只写记录文件的路径，记录本身不塞进指令，指令长度不随讨论变长。
+- 脚本从输出里取 `<<<发言` 和 `发言>>>` 之间的内容；没按格式回复就取输出末尾（codex 先看 `results/<讨论ID>/<AgentID>/last.md`），记录里会标「没按格式回复」，立场按「补充」算。
+- opencode 杀掉 CLI 不会停掉桌面端后台的会话（见 launchers 的 `kill_note`）。
