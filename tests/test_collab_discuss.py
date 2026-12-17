@@ -48,7 +48,8 @@ AGENT = textwrap.dedent('''
             for root, _, names in os.walk(d):
                 seen += [os.path.join(root, x) for x in names]
         f.write(prompt + "\\n--chat--\\n" + chat + "\\n--env--\\n" + os.environ.get("COLLAB_DISCUSS", "") +
-                "\\n--session--\\n" + session + "\\n--files--\\n" + "\\n".join(seen))
+                "\\n--session--\\n" + session + "\\n--files--\\n" + "\\n".join(seen) + "\\n--state--\\n" +
+                open(os.path.join(collab, "discuss", did, "state.json"), encoding="utf-8").read())
     if mode == "agree" and "总结人" not in prompt:
         os.makedirs(os.path.join(collab, "results", did, agent), exist_ok=True)
         open(os.path.join(collab, "results", did, agent, "last.md"), "w", encoding="utf-8").write("SECRET-%s-r%d" % (agent, rnd))
@@ -303,17 +304,22 @@ class DiscussTest(unittest.TestCase):
         self.run_d()
         r1 = {p.name.split("-")[1]: p.read_text(encoding="utf-8").split("--files--")[1]
               for p in self.recs() if p.name.endswith("-r1.txt")}
+        self.assertNotIn("collab-discuss-hold", r1["e"])   # state.json 里也不写暂存位置
+        self.assertNotIn("a 第 1 轮的方案", r1["b"])       # state.json 里也没有 a 的第 1 轮正文
+        self.assertNotIn("b 第 1 轮的方案", r1["e"])
         a_run = [r for r in self.runs() if r["agent"] == "a"][0]["run_id"]
         self.assertNotIn(a_run, r1["b"])                 # b 第 1 轮看不到 a 的运行日志
         self.assertNotIn(os.path.join("results", "DSC-001", "a"), r1["e"])   # 也看不到 a 的 last.md
         self.assertNotIn(os.path.join("results", "DSC-001", "b"), r1["e"])
         d = self.d()
         self.assertEqual(d["state"], collab.DS_AGREED)
-        self.assertEqual(d.get("held"), [])
+        self.assertNotIn("held", d)
         logs = self.c / "runs" / "logs"
         self.assertTrue((logs / (a_run + ".log")).exists())   # 一轮结束挪回来了
         self.assertTrue((self.c / "results" / "DSC-001" / "a" / "last.md").exists())
-        self.assertFalse(collab.discuss_hold_dir(self.c, "DSC-001").exists())
+        self.assertFalse(collab.discuss_hold_dir(self.c, "DSC-001").parent.exists())
+        self.assertNotIn("drafted", d)
+        self.assertEqual(len([t for t in self.turns() if t["round"] == 1]), 3)
 
     def test_say_visible_to_next_speaker(self):
         self.new("a@agree,b@agree", "--rounds", "2")
