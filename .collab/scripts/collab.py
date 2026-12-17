@@ -5904,15 +5904,65 @@ def discuss_hide(c, d, m):
             moved.append([str(rel), str(dst)])
         except OSError as e:
             print("警告：第 1 轮暂存 %s 失败（%s），后发言的人可能读得到" % (f, e))
-    if moved:
-        discuss_update(c, d["id"], lambda x: x.setdefault("held", []).extend(moved))
+    if moved:   # 清单也放暂存目录里，不写进项目里的 state.json（那里写了暂存位置就等于告诉别人去哪找）
+        write_json_atomic(hold / "held.json", discuss_held(c, d["id"]) + moved)
+
+
+def discuss_drafts_file(c, did):
+    """第 1 轮扣住的发言正文：放在项目外的暂存目录，不写进项目里的 state.json（后发言的人能读到它）。"""
+    return discuss_hold_dir(c, did) / "drafts.json"
+
+
+def discuss_load_drafts(c, did):
+    f = discuss_drafts_file(c, did)
+    try:
+        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
+    except (OSError, ValueError):
+        return []
+
+
+def discuss_add_draft(c, did, e):
+    write_json_atomic(discuss_drafts_file(c, did), discuss_load_drafts(c, did) + [e])
+
+
+def discuss_take_drafts(c, did, fn=None):
+    """把暂存的第 1 轮发言收回 state.json 的 drafts（一轮结束公开、或停止时留档），再删掉暂存文件。"""
+    drafts = discuss_load_drafts(c, did)
+
+    def put(x):
+        if drafts:
+            x.setdefault("drafts", []).extend(drafts)
+        x.pop("drafted", None)
+        if fn:
+            fn(x)
+    d, _ = discuss_update(c, did, put)
+    try:
+        discuss_drafts_file(c, did).unlink()
+    except OSError:
+        pass
+    return d
+
+
+def discuss_held(c, did):
+    f = discuss_hold_dir(c, did) / "held.json"
+    try:
+        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
+    except (OSError, ValueError):
+        return []
+
+
+def write_json_atomic(f, obj):
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(f.name + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(str(tmp), str(f))
 
 
 def discuss_unhide(c, did):
     """把第 1 轮暂存的文件挪回项目（这一轮发言已经公开了）。目标已有同名新文件就保留新的，丢掉暂存的旧版。"""
-    d = load_discussion(c, did)
+    held = discuss_held(c, did)
     left = []
-    for rel, src in d.get("held") or []:
+    for rel, src in held:
         src, dst = Path(src), c / rel
         if not src.exists():
             continue
@@ -5925,13 +5975,19 @@ def discuss_unhide(c, did):
         except OSError as e:
             print("警告：挪回 %s 失败（%s），文件还在 %s" % (rel, e, src))
             left.append([rel, str(src)])
-    if d.get("held"):
-        discuss_update(c, did, lambda x: x.update(held=left))
-        if not left:
-            shutil.rmtree(str(discuss_hold_dir(c, did)), ignore_errors=True)
+    hold = discuss_hold_dir(c, did)
+    if held:
+        write_json_atomic(hold / "held.json", left)
+    if not left and hold.exists() and not discuss_drafts_file(c, did).exists():
+        shutil.rmtree(str(hold), ignore_errors=True)
+        try:
+            hold.parent.rmdir()   # 这个项目没有别的讨论在暂存就一并删掉
+        except OSError:
+            pass
 
 
 def discuss_stopped(c, did):
+    discuss_take_drafts(c, did)
     discuss_unhide(c, did)
     d, _ = discuss_update(c, did, lambda x: x.update(state=DS_STOPPED, reason="已停止：%s" % (x.get("stop") or ""), ended=iso(now())))
     print("讨论 %s 已停止。" % did)
@@ -5946,6 +6002,7 @@ def discuss_turn(c, d, m, echo):
         return discuss_prompt(c, d, m, sess)
     row, body, fmt_ok = discuss_try(c, d, m, make, echo, "第 %d 轮发言" % d["round"], "发言")
     rnd = d["round"]
+    draft = []
 
     def apply(x):
         if x.get("stop"):
@@ -5962,8 +6019,9 @@ def discuss_turn(c, d, m, echo):
                 note = "没写清立场，按「补充」算"
             e = dict(kind="turn", round=rnd, agent=m["agent"], platform=m["platform"], run_id=row.get("run_id"),
                      stance=stance or "补充", time=iso(now()), text=text, note=note)
-            if rnd == 1:
-                x.setdefault("drafts", []).append(e)     # 背靠背：这一轮结束才公开
+            if rnd == 1:     # 背靠背：正文放项目外暂存，这一轮结束才公开；state.json 只记谁发过
+                draft.append(e)
+                x["drafted"] = sorted(set(x.get("drafted") or []) | {m["agent"]})
             else:
                 x["seq"] = x.get("seq", 0) + 1
                 e["n"] = x["seq"]
@@ -5973,6 +6031,8 @@ def discuss_turn(c, d, m, echo):
         x["tried"] = sorted(set(x.get("tried") or []) | {m["agent"]})
     discuss_update(c, d["id"], apply)
     if rnd == 1:
+        if draft:
+            discuss_add_draft(c, d["id"], draft[0])
         discuss_hide(c, d, m)
     return row, body
 
@@ -6008,11 +6068,11 @@ def discuss_run(c, did, echo=True):
                 return
             if d.get("phase") == "summary":
                 return discuss_finish_summary(c, d, echo)
-            done = {e["agent"] for e in round_turns(d, d["round"])} | set(d.get("tried") or [])
+            done = {e["agent"] for e in round_turns(d, d["round"])} | set(d.get("tried") or []) | set(d.get("drafted") or [])
             todo = [m for m in d["members"] if m["agent"] not in done]
             if not todo:
+                d = discuss_take_drafts(c, did, discuss_round_end)
                 discuss_unhide(c, did)
-                d, _ = discuss_update(c, did, discuss_round_end)
                 if d["state"] == DS_PAUSED:
                     print("讨论 %s 暂停：%s" % (did, d["reason"]))
                     return
