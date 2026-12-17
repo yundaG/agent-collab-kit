@@ -32,8 +32,9 @@
 ## 命令
 
 ```
-python .collab/scripts/collab.py discuss new "议题一句话" --members codex@codex,claude@claude,opencode@opencode \
-       [--file 背景.md | --text "背景"] [--rounds 3] [--summarizer claude] [--turn-timeout 30] [--max-hours 4] [--failover] [--run]
+python .collab/scripts/collab.py discuss new "议题一句话" --members codex@codex,claude@claude,agy@antigravity,opencode@opencode \
+       [--file 背景.md | --text "背景"] [--rounds 3] [--summarizer claude] [--model AgentID=模型 ...] [--effort AgentID=强度 ...] \
+       [--turn-timeout 30] [--max-hours 4] [--failover] [--run]
 python .collab/scripts/collab.py discuss run DSC-001 [--background]     # 开跑；暂停、主持进程没了以后也用它从断点续上
 python .collab/scripts/collab.py discuss say DSC-001 "补充要求" [--from 协调者ID]   # 插话，下一个发言的人会看到
 python .collab/scripts/collab.py discuss show DSC-001                   # 看群聊记录和状态
@@ -42,7 +43,7 @@ python .collab/scripts/collab.py discuss stop DSC-001 [--reason "..."]  # 停止
 python .collab/scripts/collab.py discuss rule DSC-001 --text "用户原话" [--source "出处"]   # 记用户的确认或拍板，写 DECISIONS.md
 ```
 
-成员写成 `AgentID@平台`：平台是 launchers.json 里的平台或账号组（`auto: false` 的不行）。同一个平台要两个人就起不同的 ID（`codex-a@codex,codex-b@codex`）。账号组每次可能换账号，所以不续接会话，每次都从头读记录。
+成员写成 `AgentID@平台`。模型和推理强度按成员指定：`--model codex=<模型> --effort codex=xhigh --effort agy=high`（可写多次，值的写法和 `launch --model / --effort` 一样，按平台各自的规矩：opencode 的强度要和模型一起写），不写就用 launchers.json 里该平台的 `default_model` / `default_effort`，再没有就用平台自己的设置；记录和账本里会写上每人用的模型和强度。平台是 launchers.json 里的平台或账号组（`auto: false` 的不行）。同一个平台要两个人就起不同的 ID（`codex-a@codex,codex-b@codex`）。账号组每次可能换账号，所以不续接会话，每次都从头读记录。
 
 ## 成本和适用场景
 
@@ -57,4 +58,5 @@ python .collab/scripts/collab.py discuss rule DSC-001 --text "用户原话" [--s
 - 脚本只认指令里格式示例的整句（如「立场：同意 / 补充 / 反对（三选一）」）来跳过日志里的指令原文，发言里正常写到「三选一」之类的词不受影响（3.7.0 首版用短词过滤，把一条「反对」误记成了「补充」，已修）。
 - claude：`claude -p` 用的是本机 CLI 自己的登录。Windows 上只有桌面端自带的 claude.exe、从没在命令行登录过时，每次发言 1 秒就退出（日志 `Not logged in · Please run /login`，账本记「登录失效」），讨论照常往下走，只是 claude 缺席。用之前在终端里对 launchers.json 选中的那个 claude.exe 跑一次 `/login`（或换成已登录的独立安装版），再 `discuss run` 补上。
 - opencode：launchers 没配 `session_regex`（`opencode run` 默认输出里没有会话 ID），所以每轮都是新会话、从头读记录，不影响讨论，只是多读一些。输出带 ANSI 颜色码，不影响取发言。
+- agy（Antigravity）：成员写 `agy@antigravity`，默认 `--mode plan` 只读，正合适。headless 下没放行的命令会被直接拒掉（退出码仍是 0），所以在有 `.collab/agy-permissions.json`、且 launchers.json 里 agy 带 `--settings .collab/agy-permissions.json` 的项目里开讨论；它只需要读文件，不需要放行写或网络。
 - codex：第 2 轮起和总结都续接同一个会话（`codex exec resume`），输入 token 大头是缓存命中。

@@ -52,7 +52,7 @@
 
 要几个 Agent 一起出方案（选错代价大、有好几条路的决定：架构、排查方向、测试策略）时，开一个讨论，不要自己在几个会话之间来回转述。规则和命令见 [discuss/README.md](discuss/README.md)。
 
-1. **开**：`collab.py discuss new "议题一句话" --members codex@codex,claude@claude[,…] --file <背景>.md --run`。背景写清目标、约束、已知事实、要回答的问题；成员 2 到 4 个，平台用 launchers.json 里的；总结人默认第一个成员，可以 `--summarizer` 指定（如给你自己用的平台）。`--run` 在后台开跑，开完就结束本轮，不轮询。
+1. **开**：`collab.py discuss new "议题一句话" --members codex@codex,claude@claude,agy@antigravity[,…] --file <背景>.md [--model 成员=模型] [--effort 成员=强度] --run`。背景写清目标、约束、已知事实、要回答的问题；成员 2 到 4 个，平台用 launchers.json 里的；总结人默认第一个成员，可以 `--summarizer` 指定（如给你自己用的平台）。`--run` 在后台开跑，开完就结束本轮，不轮询。
 2. **中途**：用户在对话里加要求时 `discuss say <讨论ID> "用户原话" --from 用户`；你自己补充用 `--from <你的ID>`。不要了 `discuss stop`。
 3. **结束**：脚本写信到 `inbox/user/`（「已有结论」请确认，「待用户仲裁」请拍板），巡检会推送。被唤醒或用户回来时，`discuss show <讨论ID>` 看 `summary.md`，在用户常看的地方提醒一次。
 4. **用户说了以后**：`discuss rule <讨论ID> --text "用户原话" --source "出处"` 记下（写 DECISIONS.md），再按结论改 TASKS.md、派活。只记用户本人说的话；Agent 在讨论里的结论、总结人的建议都不算拍板。

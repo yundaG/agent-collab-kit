@@ -350,6 +350,20 @@ class DiscussTest(unittest.TestCase):
         self.assertIsNone(collab.discuss_extract(collab.discuss_prompt(self.c, d, d["members"][0], ""), "发言"))
         self.assertIsNone(collab.discuss_extract(collab.DISCUSS_SUMMARY_PROMPT, "总结"))
 
+    def test_member_model_and_effort(self):
+        out = self.new("a@agree,b@agree", "--rounds", "2", "--model", "a=m-big", "--effort", "a=high", "--effort", "b=low")
+        self.assertIn("a（agree，m-big、强度 high）", out)
+        self.run_d()
+        for r in self.runs():
+            if r["agent"] == "a":
+                self.assertEqual((r.get("model"), r.get("effort")), ("m-big", "high"))
+            else:
+                self.assertEqual((r.get("model") or "", r.get("effort")), ("", "low"))
+        rc, out = self.cli("discuss", "new", "x", "--members", "a@agree,b@agree", "--model", "zz=m")
+        self.assertNotEqual(rc, 0)
+        rc, out = self.cli("discuss", "new", "x", "--members", "a@agree,b@agree", "--effort", "a")
+        self.assertNotEqual(rc, 0)
+
     def test_validation(self):
         rc, out = self.cli("discuss", "new", "x", "--members", "a@agree")
         self.assertNotEqual(rc, 0)

@@ -185,7 +185,8 @@ schtasks /Create /F /SC MINUTE /MO 5 /TN collab-watch-ds /TR "\"C:\...\pythonw.e
 起因：想让几个 Agent 像在一个群里一样一起讨论方案，而不是协调者在几个会话之间来回转述。平台 CLI 都是一次性命令，跑完就退出、不会自己醒来看新消息，所以「群聊」由 collab.py 当群主轮流点名：
 
 ```
-collab.py discuss new "缓存层怎么改" --members codex@codex,claude@claude,opencode@opencode --file 背景.md --run
+collab.py discuss new "缓存层怎么改" --members codex@codex,claude@claude,agy@antigravity --file 背景.md \
+      --effort codex=xhigh --model claude=opus --run      # --model / --effort 按成员指定，不写用 launchers 的默认
 collab.py discuss show DSC-001          # 看群聊记录 .collab/discuss/DSC-001/chat.md
 collab.py discuss say DSC-001 "别忘了考虑回滚" --from 用户
 collab.py discuss rule DSC-001 --text "用户原话"   # 用户确认或拍板后记下，写 DECISIONS.md

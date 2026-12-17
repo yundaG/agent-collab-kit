@@ -5550,7 +5550,8 @@ def all_discussions(c):
 
 
 def member_text(m):
-    return "%s（%s）" % (m["agent"], m["platform"])
+    extra = "、".join(x for x in (m.get("model"), m.get("effort") and "强度 " + m["effort"]) if x)
+    return "%s（%s%s）" % (m["agent"], m["platform"], "，" + extra if extra else "")
 
 
 def discuss_render(d):
@@ -5987,9 +5988,25 @@ def cmd_discuss_new(c, a):
         sys.exit("讨论至少要 2 个成员（--members codex@codex,claude@claude）")
     if len({m["agent"] for m in members}) != len(members):
         sys.exit("成员的 Agent ID 不能重复（同一个平台要两个人就起不同的 ID，如 codex-a@codex,codex-b@codex）")
+    for opt, key in ((a.model, "model"), (a.effort, "effort")):
+        for item in opt or []:
+            who, _, val = item.partition("=")
+            who, val = who.strip(), val.strip()
+            if not who or not val:
+                sys.exit("--%s 要写成 AgentID=值，如 --%s codex=%s" % (key, key, "gpt-x" if key == "model" else "high"))
+            hit = [m for m in members if m["agent"] == who]
+            if not hit and not (a.summarizer and a.summarizer.split("@")[0] == who):
+                sys.exit("--%s %s：%s 不是成员也不是总结人" % (key, item, who))
+            for m in hit:
+                m[key] = val
     if a.summarizer:
         if "@" in a.summarizer:
             summ = parse_member(a.summarizer, cfg)
+            for opt, key in ((a.model, "model"), (a.effort, "effort")):
+                for item in opt or []:
+                    who, _, val = item.partition("=")
+                    if who.strip() == summ["agent"]:
+                        summ[key] = val.strip()
         else:
             summ = next((m for m in members if m["agent"] == a.summarizer), None)
             if not summ:
@@ -6146,6 +6163,10 @@ def discuss_parser():
     p.add_argument("--file", help="背景材料文件")
     p.add_argument("--rounds", type=int, default=DISCUSS_ROUNDS, help="最多几轮（默认 %d）" % DISCUSS_ROUNDS)
     p.add_argument("--summarizer", help="总结人：成员的 Agent ID，或 AgentID@平台（默认第一个成员）")
+    p.add_argument("--model", action="append", metavar="AgentID=模型",
+                   help="给某个成员指定模型，可写多次（如 --model codex=gpt-x --model claude=opus）；不写就用 launchers.json 的 default_model")
+    p.add_argument("--effort", action="append", metavar="AgentID=强度",
+                   help="给某个成员指定推理强度，可写多次（如 --effort codex=xhigh --effort agy=high）；不写就用 default_effort")
     p.add_argument("--turn-timeout", type=float, default=DISCUSS_TURN_TIMEOUT_MIN,
                    help="每次发言最多几分钟（默认 %d）" % DISCUSS_TURN_TIMEOUT_MIN)
     p.add_argument("--max-hours", type=float, default=DISCUSS_MAX_HOURS, help="整场最多几小时（默认 %d），超过就暂停" % DISCUSS_MAX_HOURS)
