@@ -54,3 +54,7 @@ python .collab/scripts/collab.py discuss rule DSC-001 --text "用户原话" [--s
 - claude -p、opencode 的指令是放在命令行上的（Windows 有长度上限），所以指令里只写记录文件的路径，记录本身不塞进指令，指令长度不随讨论变长。
 - 脚本从输出里取 `<<<发言` 和 `发言>>>` 之间的内容；没按格式回复就取输出末尾（codex 先看 `results/<讨论ID>/<AgentID>/last.md`），记录里会标「没按格式回复」，立场按「补充」算。
 - opencode 杀掉 CLI 不会停掉桌面端后台的会话（见 launchers 的 `kill_note`）。
+- 脚本只认指令里格式示例的整句（如「立场：同意 / 补充 / 反对（三选一）」）来跳过日志里的指令原文，发言里正常写到「三选一」之类的词不受影响（3.7.0 首版用短词过滤，把一条「反对」误记成了「补充」，已修）。
+- claude：`claude -p` 用的是本机 CLI 自己的登录。Windows 上只有桌面端自带的 claude.exe、从没在命令行登录过时，每次发言 1 秒就退出（日志 `Not logged in · Please run /login`，账本记「登录失效」），讨论照常往下走，只是 claude 缺席。用之前在终端里对 launchers.json 选中的那个 claude.exe 跑一次 `/login`（或换成已登录的独立安装版），再 `discuss run` 补上。
+- opencode：launchers 没配 `session_regex`（`opencode run` 默认输出里没有会话 ID），所以每轮都是新会话、从头读记录，不影响讨论，只是多读一些。输出带 ANSI 颜色码，不影响取发言。
+- codex：第 2 轮起和总结都续接同一个会话（`codex exec resume`），输入 token 大头是缓存命中。

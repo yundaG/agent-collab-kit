@@ -337,6 +337,19 @@ class DiscussTest(unittest.TestCase):
         self.assertTrue(all(r["outcome"] == "quota" for r in qruns))
         self.assertTrue(collab.quota_block(collab.ledger_runs(self.c), "quota"))
 
+    def test_extract_skips_prompt_but_keeps_real_reply(self):
+        # 日志里先有指令原文（Agent 读了指令文件），后有真发言；真发言里出现「三选一」这类词不能被当成指令筛掉
+        d = {"id": "DSC-001", "title": "t", "members": [{"agent": "a", "platform": "agree"}], "rounds": 2, "round": 2}
+        prompt = collab.discuss_prompt(self.c, d, d["members"][0], "")
+        reply = "对需要三选一的议题，这会把分歧报成结论，所以我反对。\n立场：反对"
+        body = collab.discuss_extract(prompt + "\n<<<发言\n%s\n发言>>>\n" % reply, "发言")
+        self.assertEqual(body, reply)
+        self.assertEqual(collab.discuss_stance(body)[0], "反对")
+        self.assertIsNone(collab.discuss_extract(prompt, "发言"))
+        d["round"] = 1
+        self.assertIsNone(collab.discuss_extract(collab.discuss_prompt(self.c, d, d["members"][0], ""), "发言"))
+        self.assertIsNone(collab.discuss_extract(collab.DISCUSS_SUMMARY_PROMPT, "总结"))
+
     def test_validation(self):
         rc, out = self.cli("discuss", "new", "x", "--members", "a@agree")
         self.assertNotEqual(rc, 0)

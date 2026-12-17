@@ -5636,11 +5636,18 @@ def next_discuss_id(c):
     return "DSC-%03d" % (max(nums) + 1 if nums else 1)
 
 
+# 指令里格式示例的原文片段：标记段里有这些就是 Agent 读指令时带进日志的示例，不是发言。
+# 要写整句：只写「三选一」这种短词会把正常发言也筛掉（3.7.0 实测：codex 写了「需要三选一的议题」，「反对」被记成「补充」）
+DISCUSS_TEMPLATE_BITS = ("立场：同意 / 补充 / 反对（三选一）", "（你的方案：怎么做、为什么、主要风险和取舍）",
+                         "（对别人方案的意见（同意什么、哪里有问题、依据），以及你现在的方案（可以改））",
+                         "（大家同意的方案；没有一致结论就写「没有一致结论」")
+
+
 def discuss_extract(text, tag):
     """取最后一段 <<<标记 … 标记>>> 之间的内容；指令原文（Agent 读指令文件时会出现在日志里）不算。"""
     found = re.findall(r"<<<\s*%s[ \t]*\r?\n(.*?)\r?\n[ \t]*%s\s*>>>" % (tag, tag), text or "", re.S)
     for body in reversed(found):
-        if "（你的发言" not in body and "（大家同意的方案" not in body and "三选一" not in body:
+        if not any(b in body for b in DISCUSS_TEMPLATE_BITS):
             return body.strip()
     return None
 
