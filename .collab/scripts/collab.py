@@ -5868,7 +5868,71 @@ def discuss_finish_summary(c, d, echo):
         print("\n讨论 %s 暂停：%s" % (d["id"], d.get("reason")))
 
 
+def discuss_hold_dir(c, did):
+    """第 1 轮暂存目录：在项目外（系统临时目录），后发言的人在项目里搜不到、也读不到前面人的原始输出。"""
+    import tempfile
+    key = hashlib.sha1(str(c.resolve()).lower().encode("utf-8")).hexdigest()[:12]
+    return Path(tempfile.gettempdir()) / "collab-discuss-hold" / key / did
+
+
+def discuss_hide(c, d, m):
+    """第 1 轮（背靠背）某人发完：把他这次讨论的运行日志和 results/<讨论ID>/<AgentID>/ 挪出项目，等这一轮结束再挪回。
+    只读模式挡不住读文件，光靠指令说「别看」不够（3.7.0 实测 claude 搜索时搜到了 codex 的 last.md）。"""
+    files = []
+    for r in ledger_runs(c):
+        if r.get("kind") == "discuss" and r.get("task") == d["id"] and r.get("agent") == m["agent"] and r.get("log"):
+            base = str(r["log"])[:-4]
+            files += [Path(base + ext) for ext in (".log", ".jsonl", ".supervisor.log")]
+    res = c / "results" / d["id"] / m["agent"]
+    if res.is_dir():
+        files += [f for f in res.rglob("*") if f.is_file()]
+    hold = discuss_hold_dir(c, d["id"])
+    moved = []
+    for f in files:
+        try:
+            rel = f.resolve().relative_to(c.resolve())
+        except ValueError:
+            continue
+        if not f.is_file():
+            continue
+        dst = hold / rel
+        if dst.exists():
+            dst = dst.with_name(dst.name + ".%d" % int(time.time() * 1000))
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(f), str(dst))
+            moved.append([str(rel), str(dst)])
+        except OSError as e:
+            print("警告：第 1 轮暂存 %s 失败（%s），后发言的人可能读得到" % (f, e))
+    if moved:
+        discuss_update(c, d["id"], lambda x: x.setdefault("held", []).extend(moved))
+
+
+def discuss_unhide(c, did):
+    """把第 1 轮暂存的文件挪回项目（这一轮发言已经公开了）。目标已有同名新文件就保留新的，丢掉暂存的旧版。"""
+    d = load_discussion(c, did)
+    left = []
+    for rel, src in d.get("held") or []:
+        src, dst = Path(src), c / rel
+        if not src.exists():
+            continue
+        try:
+            if dst.exists():
+                src.unlink()
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dst))
+        except OSError as e:
+            print("警告：挪回 %s 失败（%s），文件还在 %s" % (rel, e, src))
+            left.append([rel, str(src)])
+    if d.get("held"):
+        discuss_update(c, did, lambda x: x.update(held=left))
+        if not left:
+            shutil.rmtree(str(discuss_hold_dir(c, did)), ignore_errors=True)
+
+
 def discuss_stopped(c, did):
+    discuss_unhide(c, did)
     d, _ = discuss_update(c, did, lambda x: x.update(state=DS_STOPPED, reason="已停止：%s" % (x.get("stop") or ""), ended=iso(now())))
     print("讨论 %s 已停止。" % did)
     return d
@@ -5908,6 +5972,8 @@ def discuss_turn(c, d, m, echo):
         x["turns"] = x.get("turns", 0) + 1
         x["tried"] = sorted(set(x.get("tried") or []) | {m["agent"]})
     discuss_update(c, d["id"], apply)
+    if rnd == 1:
+        discuss_hide(c, d, m)
     return row, body
 
 
@@ -5945,6 +6011,7 @@ def discuss_run(c, did, echo=True):
             done = {e["agent"] for e in round_turns(d, d["round"])} | set(d.get("tried") or [])
             todo = [m for m in d["members"] if m["agent"] not in done]
             if not todo:
+                discuss_unhide(c, did)
                 d, _ = discuss_update(c, did, discuss_round_end)
                 if d["state"] == DS_PAUSED:
                     print("讨论 %s 暂停：%s" % (did, d["reason"]))
