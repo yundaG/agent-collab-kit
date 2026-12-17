@@ -281,6 +281,14 @@ def find_run(c, run_id):
     sys.exit("运行账本里没有 %s（用 runs 子命令查看）" % run_id)
 
 
+def find_run_or_none(c, run_id):
+    """同 find_run，但账本里还没有这次运行时返回 {}（主持进程刚记下 current_run、运行还没写进账本的那一小段时间）。"""
+    for r in ledger_runs(c):
+        if r.get("run_id") == run_id:
+            return r
+    return {}
+
+
 OUTCOME_TEXT = {"running": "运行中", "ok": "正常结束", "failed": "非零退出", "timeout": "超时（未完成，待检查）",
                 "launch_failed": "没拉起来", "interrupted": "被中断", "quota": "额度/限流用完（已停止，不自动重试）",
                 "stalled": "疑似卡死（长时间无输出，已停止，待检查）", "aborted": "已人工中止（不自动续跑）",
@@ -5896,7 +5904,7 @@ def discuss_run(c, did, echo=True):
         if runner_alive(d):
             sys.exit("讨论 %s 正在跑（主持进程 %s），不重叠；要停就 `discuss stop %s`" % (did, d["runner"]["pid"], did))
         cur = d.get("current_run")
-        if cur and find_run(c, cur).get("status") == "running":   # 上一个主持进程没了，那次发言补记中断
+        if cur and find_run_or_none(c, cur).get("status") == "running":   # 上一个主持进程没了，那次发言补记中断
             ledger_append(c, {"run_id": cur, "status": "done", "outcome": "interrupted", "exit_code": None, "end": iso(now()),
                               "error_line": "讨论主持进程已不在，discuss run 续上时补记"})
         d.update(state=DS_RUNNING, reason="", current_run="", stop="", tried=[],
@@ -6055,7 +6063,9 @@ def cmd_discuss_stop(c, a):
     if d["state"] == DS_STOPPED:
         print("讨论 %s 已停止。" % a.id)
         return
-    if cur and find_run(c, cur).get("status") == "running":
+    row = find_run_or_none(c, cur) if cur else {}
+    # 账本里还没有这次运行 = 正在拉起（先取 CLI 版本、做快照，Windows 上要几秒）：照样写中止标记，进程一起来就会被停掉
+    if cur and (not row or row.get("status") == "running"):
         m = abort_marker(c, cur)
         m.parent.mkdir(parents=True, exist_ok=True)
         write_json(m, {"reason": "discuss stop：%s" % d["stop"], "time": iso(now())})

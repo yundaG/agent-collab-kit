@@ -291,13 +291,28 @@ class DiscussTest(unittest.TestCase):
 
     def test_stop_aborts_running_turn(self):
         self.new("s@sleep,b@agree", "--run")
-        wait_for(lambda: self.d().get("current_run") and collab.find_run(self.c, self.d()["current_run"]).get("child_pid"))
+        # current_run 先记进讨论、运行稍后才写进账本（Windows 上取 CLI 版本要几秒），所以用 find_run_or_none
+        wait_for(lambda: self.d().get("current_run") and collab.find_run_or_none(self.c, self.d()["current_run"]).get("child_pid"))
         rc, out = self.cli("discuss", "stop", "DSC-001", "--reason", "不要了")
         self.assertEqual(rc, 0, out)
         wait_for(lambda: self.d()["state"] == collab.DS_STOPPED, timeout=60)
         r = self.runs()[0]
         wait_for(lambda: collab.find_run(self.c, r["run_id"]).get("outcome") == "aborted")
         wait_for(lambda: not (self.d().get("runner") or {}).get("pid"))
+
+    def test_stop_before_run_in_ledger(self):
+        # 主持进程刚记下 current_run、运行还没写进账本时 stop：不报错，照样写中止标记
+        self.new("a@agree,b@agree")
+        def fake(d):
+            d.update(state=collab.DS_RUNNING, current_run="DSC-001-a-pending",
+                     runner={"pid": os.getpid(), "pid_started": collab.proc_info(os.getpid())[1], "start": collab.iso(collab.now())})
+        collab.discuss_update(self.c, "DSC-001", fake)
+        rc, out = self.cli("discuss", "stop", "DSC-001", "--reason", "不要了")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("DSC-001-a-pending", out)
+        self.assertTrue(collab.abort_marker(self.c, "DSC-001-a-pending").exists())
+        self.assertEqual(self.d()["stop"], "不要了")
+        collab.discuss_update(self.c, "DSC-001", lambda d: d.update(runner={}))   # 别让 tearDown 去杀测试进程自己
 
     def test_dead_runner_scan_and_resume(self):
         self.new("a@agree,b@agree")
