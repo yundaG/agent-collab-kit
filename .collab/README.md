@@ -18,6 +18,7 @@
 | [dispatch/](dispatch/README.md) | 可粘贴的开工指令 | 协调者 |
 | [results/](results/) | 产物，按 `<任务ID>/<AgentID>/` 放 | 对应 Agent |
 | [launchers.example.json](launchers.example.json) | 各平台拉起命令模板（复制为 launchers.json 后按本机修改），`collab.py launch` 读取 | 协调者 |
+| [agy-permissions.json](agy-permissions.json) | agy 无界面派活的会话级白名单：放行只读命令，拒绝读写 secrets、写 checks / scripts / launchers.json 等（相对路径按项目根目录算；`~/` 由 init 换成本机用户目录） | 协调者 |
 | [checks/](checks/README.md) | 验收合约，`collab.py verify` 执行 | 协调者 |
 | [disputes/](disputes/README.md) | 工作者对指令的异议、协调者回应、用户裁决（`collab.py dispute` 写） | collab.py |
 | [steer/](steer/README.md) | 插话信箱：运行中给 Agent 补充要求（`collab.py steer` 写） | collab.py |

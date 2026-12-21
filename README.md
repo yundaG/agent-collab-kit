@@ -198,6 +198,16 @@ collab.py discuss rule DSC-001 --text "用户原话"   # 用户确认或拍板�
 - **成本**：最多约「人数 × 轮数 + 1」次调用（3 人 3 轮约 10 次），token 大约是一个 Agent 单独出方案的 3 到 5 倍，按顺序跑 20 到 60 分钟。适合选错代价大的决定，小事不用。
 - 第一版不做：同一轮并行发言、主持人合稿后逐条投票、按 token 的预算、结论自动转任务。
 
+### v3.8.1：agy 也默认能读
+
+默认所有 Agent 都能读项目。codex、claude、opencode 的只读档本来就能读；agy 在 headless（`-p`）下跑命令要批准，批不了就直接拒掉（退出码仍是 0，常常整次没产出），以前模板没给它白名单，只读派活和讨论发言经常空跑。
+
+- kit 带一份通用的 `.collab/agy-permissions.json`（`tools/build_agy_permissions.py` 生成，不含本机路径）。放行：只读的列目录、读文件、搜索（`Get-ChildItem` / `Get-Content` / `Select-String` / `Test-Path` / `Get-Item` 等和常用别名，可接 `Select-Object` / `Where-Object` / `Sort-Object` 等过滤管道、用 `;` 串联）、只读 git（status / log / diff / show / blame / grep / branch 列表等）、`collab.py status / runs / related / access / verify / version / discuss show|list`。拒绝：读写项目的 `secrets`、读 `~/.gemini` `~/.ssh`、写 `checks` / `scripts` / `launchers.json` / 白名单本身；命令里带 secrets / token / credential 等字样或 `env:` 这类 PowerShell 驱动器的一律拒；git 的 `-c` 配置注入、`--output`、外部 diff 程序拒。不放行 curl 等联网命令，要的项目自己加。
+- `launchers.example.json` 的 antigravity 加了 `--settings {collab}/agy-permissions.json`（只对本次会话生效，不写 agy 自己的 settings.json）。
+- agy 规则里的相对路径按工作区根目录算，`~` 不展开：`init` 安装时把 `~/` 换成本机用户目录的绝对路径；手动复制 `.collab/` 的自己换。`launch` 发现白名单文件不在、或还有 `~/` 规则时会警告。
+- 2026-12-21 在 Windows 上用 agy 1.5.32（`--mode plan`）实测：带管道的 `Get-ChildItem … | Select-Object`、`git log`、`collab.py status`、`Get-Content … | Select-String` 都照跑；读文件工具读 `secrets/` 被 deny 规则拒（相对路径生效）。没放行的命令（如 `New-Item`）仍会让 headless 整次没输出就结束，所以只读派活的指令别让它跑写命令。
+- 其他平台的只读档：codex `--sandbox read-only` 能读文件、跑只读命令，写被沙箱拒（同日实测）；claude `--permission-mode plan` 能用 Read / Grep / Glob，opencode `--agent plan` 能用 read / grep / glob / list（按各自文档，本次没实测）。
+
 ## 平台启动方式参考
 
 以各自版本的 `--help` 为准，装好后先实测一次。把 `.collab/launchers.example.json` 复制为 `.collab/launchers.json`，改好 exe 路径，然后：
@@ -224,7 +234,7 @@ python .collab/scripts/collab.py launch T-001 codex --platform codex [--model X]
 | Codex CLI | `codex exec "<开工指令>"` | `-m <模型>` | `-c model_reasoning_effort=<low…>` | `--sandbox read-only` 挡不住 MCP 工具（如 node_repl 能读写文件），只读任务要在指令里写明禁止写并事后核对；`-o <文件>` 存最终回复；Windows Store 版 exe 在 WindowsApps 包内且路径带版本号，launchers 里用 `appx:` 解析 |
 | opencode | `opencode run "<开工指令>"` | `-m provider/model`（`opencode models` 列表） | 没有单独参数，写成 variant：`-m provider/model#<variant>` | 默认 `build` agent 能改文件，只读用 `--agent plan`，慎用 `--auto`；桌面版自带的 CLI 是桌面端后台服务的客户端，不需要 `--standalone`，但要能写 opencode 的 log 目录（沙箱里会 EPERM）；`opencode models` 不接受 provider 参数，只能全量列出再过滤。**杀掉 CLI 不会停掉后台会话**：abort 或超时后到桌面端手动停，结果从桌面端或 `opencode.db` 捞回（示例 launchers 配了 `kill_note` 会提醒） |
 | Claude Code | `claude -p "<开工指令>"` | `--model <别名或完整名>` | `--effort low\|medium\|high\|xhigh\|max` | `-p` 下需授权的工具会被拒，按需设 `--permission-mode`；也可由 claude.ai 云端会话通过 Remote Control 在用户电脑上启动 |
-| Antigravity CLI | `agy -p "<开工指令>"` | `--model <ID>`（`agy models` 列表，也认显示名） | `--effort low\|medium\|high\|xhigh\|max` | 示例配置默认 `--mode plan` 只读（plan 不写工作区文件，只写计划等批准），要写进度或改代码的派活加 `--write` 切到 `--mode accept-edits`；没有临时会话参数，`--ephemeral` 被忽略，会话总会保存（`agy conversations list`，`-r <ID>` 续接）。条款红线：agy 凭证只给 agy 用，不交给其他工具、不在 opencode 等工具里当模型、不共享账号；项目根目录放 `GEMINI.md` / `AGENTS.md` 让它读规则 |
+| Antigravity CLI | `agy -p "<开工指令>"` | `--model <ID>`（`agy models` 列表，也认显示名） | `--effort low\|medium\|high\|xhigh\|max` | 示例配置默认 `--mode plan` 只读（plan 不写工作区文件，只写计划等批准），带 `--settings .collab/agy-permissions.json` 放行只读命令（3.8.1），要写进度或改代码的派活加 `--write` 切到 `--mode accept-edits`；没有临时会话参数，`--ephemeral` 被忽略，会话总会保存（`agy conversations list`，`-r <ID>` 续接）。条款红线：agy 凭证只给 agy 用，不交给其他工具、不在 opencode 等工具里当模型、不共享账号；项目根目录放 `GEMINI.md` / `AGENTS.md` 让它读规则 |
 | 其他 IDE 型 Agent | 通常没有 | — | — | 走手动粘贴（launchers 里写 `auto: false`，`launch` 会提示改用 `prompt`） |
 
 ## 当成 skill 用：让 Agent 自己当协调者、自己建目录
@@ -282,8 +292,9 @@ python skills/collab-coordinator/scripts/bootstrap.py <项目目录>
   checks/（验收合约，README + example）   runs/（运行账本和日志，脚本写；watchdog/ 是定时巡检的状态）
   steer/（插话信箱，collab.py steer 写）   discuss/（群聊讨论，collab.py discuss 写）   watchdog.example.json（定时巡检、通知渠道、唤醒协调者的配置模板）
   templates/  PROGRESS.md  LOCK.md  MESSAGE.md  DISPATCH.md
-  launchers.example.json（launch 用的平台命令模板）
+  launchers.example.json（launch 用的平台命令模板）   agy-permissions.json（agy 的只读命令白名单和读写禁区，3.8.1）
   scripts/    collab.py（Python 3.7+，仅标准库）  blank/（init 用的空白总表）
 root-snippets/  AGENTS.md  CLAUDE.md  GEMINI.md
 skills/collab-coordinator/  SKILL.md  scripts/bootstrap.py  kit/（.collab 和 root-snippets 的副本）
+tools/  build_agy_permissions.py（生成 agy-permissions.json 模板）
 ```
