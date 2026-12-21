@@ -61,7 +61,7 @@ STALE_HOURS = 4
 ACTIVE_STATES = ("进行中", "阻塞", "有异议")
 LOCK_MARGIN_MIN = 15          # 工作区锁的有效期 = 超时 + 这么多分钟
 DEFAULT_TIMEOUT = 3600
-KIT_VERSION = "3.8.0"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
+KIT_VERSION = "3.8.1"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
 # Windows：后台监督进程是 DETACHED_PROCESS（没有控制台），它再拉起的控制台程序（agy、codex、git 等）
 # 会各自弹出新的控制台窗口。所有子进程都加 CREATE_NO_WINDOW 静默运行（3.1.1）。
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
@@ -1524,6 +1524,7 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, p
         notes.append("警告：launchers.json 里 %s 的 args 没用 {workdir}，平台可能仍在主目录工作；工作目录（cwd）已设为 worktree" % args.platform)
     exe, found = resolve_exe(spec.get("exe", []))
     argv = [exe] + expand_args(items, values)
+    notes.extend(agy_settings_notes(argv))
     used = ["%s=%s（launchers.json 默认）" % (k, v) for k, v, a in (
         ("模型", model, args.model), ("强度", effort, args.effort), ("速度", speed, getattr(args, "speed", None))) if v and not a]
     prompt_stdin = bool(spec.get("prompt_stdin"))
@@ -1581,6 +1582,52 @@ BUILTIN_ACCESS = {
         "build": {"args": [], "label": "build 代理（默认），要审批的操作会被拒"},
         "auto": {"args": ["--auto"], "danger": True, "label": "--auto：没明确 deny 的都自动批准"}}},
 }
+
+
+AGY_PERMS = "agy-permissions.json"
+_HOME_RULE = re.compile(r"^(read_file|write_file)\(~[/\\](.*)\)$")
+
+
+def expand_home_rules(path):
+    """3.8.1：agy 规则里的 ~ 不展开（官方文档只说相对路径按工作区根目录算），init 时把 ~/… 换成本机用户目录的绝对路径。"""
+    try:
+        d = json.loads(read(path))
+    except (OSError, ValueError):
+        return False
+    home = Path.home().as_posix()
+    changed = False
+    for key, rules in (d.get("permissions") or {}).items():
+        if not isinstance(rules, list):
+            continue
+        out = []
+        for r in rules:
+            m = _HOME_RULE.match(r) if isinstance(r, str) else None
+            if m:
+                r = "%s(%s/%s)" % (m.group(1), home, m.group(2))
+                changed = True
+            if r not in out:
+                out.append(r)
+        d["permissions"][key] = out
+    if changed:
+        Path(path).write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return changed
+
+
+def agy_settings_notes(argv):
+    """launch 前看一眼 agy 的 --settings 白名单：文件不在，agy 会起不来；还有 ~/… 规则，那几条 deny 不生效。"""
+    for i, a in enumerate(argv[:-1]):
+        if a == "--settings" and argv[i + 1].endswith(AGY_PERMS):
+            p = Path(argv[i + 1])
+            if not p.exists():
+                return ["警告：找不到 %s。agy 默认只读也要靠它放行只读命令（headless 下没放行的命令会被直接拒掉）；"
+                        "从 kit 模板复制一份，或去掉 launchers.json 里的 --settings" % p]
+            try:
+                rules = sum(((json.loads(read(p)).get("permissions") or {}).get(k) or [] for k in ("allow", "deny")), [])
+            except (OSError, ValueError) as e:
+                return ["警告：%s 读不了或不是合法 JSON（%s），agy 可能起不来" % (p, e)]
+            if any(isinstance(r, str) and _HOME_RULE.match(r) for r in rules):
+                return ["警告：%s 里还有 ~/ 开头的路径，agy 不展开 ~，这些规则不生效；改成本机用户目录的绝对路径（init 安装时会自动换）" % p]
+    return []
 
 
 def cli_family(spec):
@@ -6554,6 +6601,8 @@ def cmd_init(c, args):
     for box in ("coordinator", "user"):
         (target / "inbox" / box).mkdir(parents=True, exist_ok=True)
         (target / "inbox" / box / ".keep").write_text("", encoding="utf-8")
+    if expand_home_rules(target / AGY_PERMS):
+        print("agy-permissions.json 里的 ~/ 已换成 %s" % Path.home().as_posix())
     print("已安装到 %s。下一步：填 PROJECT.md 和 COORDINATOR.md，把 launchers.example.json 复制为 launchers.json 按本机修改，并在项目根目录的 AGENTS.md / CLAUDE.md / GEMINI.md 加一句「工作前读取并遵照 .collab/AGENTS.md」。" % target)
 
 
