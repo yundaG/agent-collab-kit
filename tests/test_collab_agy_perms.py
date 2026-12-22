@@ -74,6 +74,9 @@ class AgyPermsTest(unittest.TestCase):
             "py .collab/scripts/collab.py related T-001",
             "python .collab/scripts/collab.py discuss show DSC-002",
             "python .collab/scripts/collab.py version --check .collab",
+            "python .collab/scripts/collab.py deps --ready",
+            "python .collab/scripts/collab.py ask list",
+            "python .collab/scripts/collab.py ask show OBJ-T-001-1",
         ]:
             self.assertEqual(verdict(line), "allow", line)
 
@@ -92,6 +95,8 @@ class AgyPermsTest(unittest.TestCase):
             "curl.exe -sL https://example.com",
             "python .collab/scripts/collab.py launch T-001 a --platform codex",
             "python .collab/scripts/collab.py discuss say DSC-001 hi",
+            "python .collab/scripts/collab.py ask answer Q-001 A",
+            "python .collab/scripts/collab.py followup T-001 x",
             "python -c \"print(1)\"",
         ]:
             self.assertNotEqual(verdict(line), "allow", line)

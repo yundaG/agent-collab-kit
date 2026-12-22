@@ -5,7 +5,7 @@
 覆盖：第 1 轮背靠背（第二个人看不到第一个人的第 1 轮发言）；全员同意收尾、写总结和给用户的信；
 反对意见两轮不变提前交用户仲裁、rule 写 DECISIONS.md；到轮数上限；发言失败重试一次再缺席、人数不够暂停；
 没按格式回复取输出末尾；插话进记录；续接各自的会话、只读新发言；讨论里的 Agent 不能派活或开讨论；
-stop 中止正在发言的运行；主持进程没了巡检报、discuss run 续上；看板有「讨论」一节；额度用完记进账号的额度判断。
+stop 中止正在发言的运行；第 2 轮起被 @ 的人先发言（3.9.0）；拍板卡片（一个问题、选项、推荐项）和 ask answer；主持进程没了巡检报、discuss run 续上；看板有「讨论」一节；额度用完记进账号的额度判断。
 """
 import importlib.util
 import json
@@ -56,6 +56,10 @@ AGENT = textwrap.dedent('''
         os.makedirs(os.path.join(collab, "results", did, agent), exist_ok=True)
         open(os.path.join(collab, "results", did, agent, "last.md"), "w", encoding="utf-8").write("SECRET-%s-r%d" % (agent, rnd))
     print("session id: %s" % (session or str(uuid.uuid4())))
+    if "总结人" in prompt and mode == "card":
+        print("<<<总结\\n## 结论\\n没有一致结论\\n## 需要用户拍板\\n**问题：** 存储用文件还是数据库？\\n"
+              "- **A.** 用文件：部署简单，查询慢\\nB. 用数据库：查询快，要多装一个服务\\n推荐：A，理由：数据量小\\n## 建议的下一步\\nA. 这行不算选项\\n总结>>>")
+        sys.exit(0)
     if "总结人" in prompt:
         print("<<<总结\\n## 结论\\n按 %s 的方案做\\n## 分歧\\n无\\n总结>>>" % agent)
         sys.exit(0)
@@ -79,6 +83,9 @@ AGENT = textwrap.dedent('''
             r = subprocess.run([sys.executable, script, "--collab", collab] + a, capture_output=True, text=True, encoding="utf-8")
             open(os.path.join(collab, "nested-%s%s.txt" % (a[0], "-" + a[1] if a[0] == "discuss" else "")), "w",
                  encoding="utf-8").write("%d\\n%s" % (r.returncode, r.stdout + r.stderr))
+    if mode in ("ask-c", "card"):   # 第 2 轮点名 c
+        print("<<<发言\\n%s 第 %d 轮%s\\n立场：%s\\n发言>>>" % (agent, rnd, "：@c 你压测过吗？" if mode == "ask-c" else "", "反对" if mode == "card" else "补充"))
+        sys.exit(0)
     stance = {"agree": "同意" if rnd >= 2 else "补充", "oppose": "反对", "add": "补充", "nested": "同意" if rnd >= 2 else "补充"}[mode]
     text = {"oppose": "我反对用数据库，应该用文件存储，理由是部署简单、没有额外依赖、备份方便。"}.get(
         mode, "%s 第 %d 轮的方案：先做最小版，第 %d 次补充" % (agent, rnd, n))
@@ -86,7 +93,7 @@ AGENT = textwrap.dedent('''
     print("<<<发言\\n%s\\n立场：%s\\n发言>>>" % (text, stance))
 ''')
 
-MODES = ("agree", "oppose", "add", "fail", "quota", "sleep", "noformat", "nested", "noreply")
+MODES = ("agree", "oppose", "add", "fail", "quota", "sleep", "noformat", "nested", "noreply", "ask-c", "card")
 
 
 def wait_for(cond, timeout=60, step=0.1):
@@ -331,6 +338,83 @@ class DiscussTest(unittest.TestCase):
         a1 = [p for p in self.recs() if "-a-r1" in p.name][0].read_text(encoding="utf-8")
         self.assertIn("别忘了考虑备份", a1.split("--chat--")[1])
         self.assertIn("· 插话 · 协调者", a1)
+
+    def test_mentions_parse(self):
+        d = {"members": [{"agent": x} for x in ("codex", "codex-a", "claude", "agy")]}
+        f = lambda t, who="": collab.discuss_mentions(d, t, who)
+        self.assertEqual(f("@codex-a你看看，再请 @Claude，还有＠agy。"), ["codex-a", "claude", "agy"])   # 后面直接跟中文、大小写、全角都认
+        self.assertEqual(f("@codex 和 @codex"), ["codex"])
+        self.assertEqual(f("我是 @codex，问 @agy", "codex"), ["agy"])                     # 自己不算
+        self.assertEqual(f("邮箱 me@codex.com、包 @claude-code、@codex.js"), [])
+        self.assertEqual(f("`@codex`\n```\n@claude\n```\n> @agy 引用别人的话"), [])       # 代码和引用不算
+
+    def test_calls_order(self):
+        """最近一条点名先回应；点名后发过言就算回应过；第 1 轮发言里的 @ 不算；每人每轮仍只有一条。"""
+        ms = [{"agent": x} for x in "abcd"]
+        t = lambda n, r, a, text: {"kind": "turn", "n": n, "round": r, "agent": a, "text": text}
+        ents = [t(1, 1, "a", "@d"), t(2, 1, "b", ""), t(3, 1, "c", ""), t(4, 1, "d", "")]
+        d = {"members": ms, "round": 2, "entries": ents}
+        self.assertEqual(collab.discuss_next(d, ms)["agent"], "a")
+        ents.append(t(5, 2, "a", "@d 怎么看，@b 补数据"))
+        self.assertEqual(collab.discuss_next(d, ms[1:])["agent"], "d")
+        ents.append(t(6, 2, "d", "@c 你来；@a 我不同意"))
+        self.assertEqual(collab.discuss_next(d, [ms[1], ms[2]])["agent"], "c")
+        ents.append(t(7, 2, "c", ""))
+        self.assertEqual(collab.discuss_next(d, [ms[1]])["agent"], "b")
+        ents.append(t(8, 2, "b", ""))
+        self.assertEqual(collab.discuss_calls(d), {"a": [6]})      # a 这轮已经说过，留到下一轮先说
+        d["round"] = 3
+        self.assertEqual(collab.discuss_next(d, ms[1:] + ms[:1])["agent"], "a")
+        ents.append({"kind": "say", "n": 9, "from": "用户", "text": "@b 先说"})
+        self.assertEqual(collab.discuss_next(d, ms)["agent"], "b")
+        d["round"] = 1                                             # 第 1 轮照成员顺序
+        self.assertEqual(collab.discuss_next(d, ms)["agent"], "a")
+
+    def test_mentioned_member_speaks_next(self):
+        self.new("a@ask-c,b@add,c@add", "--rounds", "2")
+        out = self.run_d()
+        self.assertEqual([(e["agent"], e["round"]) for e in self.turns()],
+                         [("a", 1), ("b", 1), ("c", 1), ("a", 2), ("c", 2), ("b", 2)])   # 第 1 轮不变，第 2 轮 c 插到 b 前面
+        self.assertIn("c 被点名（@），先发言", out)
+        self.assertEqual(len(self.runs()), 7)                                             # 次数没变：3 人 × 2 轮 + 总结
+        rec = {k: [p for p in self.recs() if "-%s-r2" % k in p.name][0].read_text(encoding="utf-8").split("--chat--")[0] for k in "bc"}
+        self.assertIn("#4 里点名（@）了你", rec["c"])
+        self.assertNotIn("点名（@）了你", rec["b"])
+        self.assertIn("可以 @ 的：@a、@c", rec["b"])
+        a1 = [p for p in self.recs() if "-a-r1" in p.name][0].read_text(encoding="utf-8").split("--chat--")[0]
+        self.assertNotIn("可以 @ 的", a1)
+
+    def test_summary_card_and_answer(self):
+        self.new("x@card,y@card", "--rounds", "2")
+        self.run_d()
+        d = self.d()
+        self.assertEqual(d["state"], collab.DS_WAIT_USER, d)
+        self.assertEqual((d["ask"]["question"], d["ask"]["recommend"], d["ask"]["why"]), ("存储用文件还是数据库？", "A", "数据量小"))
+        self.assertEqual(d["ask"]["options"], ["用文件：部署简单，查询慢", "用数据库：查询快，要多装一个服务"])
+        letter = (self.c / "inbox" / "user" / self.user_letters()[0]).read_text(encoding="utf-8")
+        self.assertTrue(letter.startswith("# 需要你决定 DSC-001：存储用文件还是数据库？"), letter[:200])
+        self.assertIn("- A. 用文件：部署简单，查询慢（推荐）\n", letter)
+        self.assertIn("回「DSC-001 A」", letter)
+        rc, out = self.cli("ask", "list")
+        self.assertIn("DSC-001（讨论仲裁", out)
+        rc, out = self.cli("ask", "answer", "DSC-001", "C")
+        self.assertNotEqual(rc, 0)
+        rc, out = self.cli("ask", "answer", "dsc-001", "b", "--text", "B，查询要快", "--source", "飞书")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.d()["state"], collab.DS_RULED)
+        self.assertIn("选 B（用数据库：查询快，要多装一个服务）；原话：B，查询要快", (self.c / "DECISIONS.md").read_text(encoding="utf-8"))
+
+    def test_card_fallback_from_stances(self):
+        ents = [{"kind": "turn", "round": 2, "agent": a, "stance": s, "n": i} for i, (a, s) in enumerate((("a", "同意"), ("b", "补充"), ("c", "反对")))]
+        d = {"id": "DSC-009", "title": "T", "members": [{"agent": x} for x in "abc"], "entries": ents, "outcome": "split", "why": "到了上限"}
+        k = collab.discuss_ask(d, "## 分歧\n没按格式写")
+        self.assertEqual(k["options"], ["按 a、b 支持的方案做", "按 c 的替代方案做"])
+        self.assertEqual(k["recommend"], "A")
+        ents[0]["stance"] = ents[1]["stance"] = "反对"
+        k = collab.discuss_ask(d, "")
+        self.assertEqual((len(k["options"]), k["recommend"]), (3, ""))
+        self.assertIn("没有推荐项", "\n".join(collab.ask_card(k)))
+        self.assertEqual(collab.discuss_ask(dict(d, outcome="agreed"), "")["recommend"], "A")
 
     def test_nested_commands_refused(self):
         self.new("a@nested,b@agree", "--rounds", "2")
