@@ -169,7 +169,7 @@ class WakeTest(unittest.TestCase):
         prompt = (self.c / "prompt-1.txt").read_text(encoding="utf-8")
         self.assertIn("20261216-1000-codex-T-001.md", prompt)
         self.assertIn("[A-1]", prompt)
-        self.assertIn("notify --kind question", prompt)
+        self.assertIn("collab.py ask ", prompt)             # 3.9.0：要用户拍板的统一用 ask（背景、选项、推荐项）
         self.assertIn("1|" + r["run_id"], prompt)               # COLLAB_WAKE=1、运行 ID 在环境变量里
         self.assertTrue(any("处理了 1 号唤醒" in x for x in self.sent()))   # 汇报走通知渠道
         # 唤醒的运行不写结束通知；收到的信已移走

@@ -11,6 +11,10 @@
          [--session <会话ID>|auto] [--speed fast] [--idle-timeout 1800] [--failover]
   python .collab/scripts/collab.py retry <运行ID> [--session <会话ID>] [--force]    超时/网络中断后续跑
                                                           （额度用完到重置前、已续跑过、同任务正在跑、人工中止过时拒绝）
+  python .collab/scripts/collab.py followup <任务ID或运行ID> "新要求" [--background]   完工后追加：接着原来的会话再跑一轮
+  python .collab/scripts/collab.py deps [T-003] [--ready]   任务依赖：前置通过没有、哪些任务可以派了
+  python .collab/scripts/collab.py ask "问题" --background "背景" --option "选项一" --option "选项二" --recommend A --why "理由"
+                                                          请用户拍板；ask list | show | answer <编号> <选项> --text "原话"
   python .collab/scripts/collab.py abort <运行ID> [--reason 方向不对]   人工中止：杀进程树、释放锁、记账、通知，挡住自动续跑
   python .collab/scripts/collab.py launch T-001 codex --platform codex --background --watch [--max-retries 3]
          [--watch-interval 5] [--stale-minutes 60] [--watch-hours 24]
@@ -61,7 +65,7 @@ STALE_HOURS = 4
 ACTIVE_STATES = ("进行中", "阻塞", "有异议")
 LOCK_MARGIN_MIN = 15          # 工作区锁的有效期 = 超时 + 这么多分钟
 DEFAULT_TIMEOUT = 3600
-KIT_VERSION = "3.8.1"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
+KIT_VERSION = "3.9.0"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
 # Windows：后台监督进程是 DETACHED_PROCESS（没有控制台），它再拉起的控制台程序（agy、codex、git 等）
 # 会各自弹出新的控制台窗口。所有子进程都加 CREATE_NO_WINDOW 静默运行（3.1.1）。
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
@@ -478,6 +482,7 @@ def cmd_status(c, args):
     if not tasks:
         print("（空）")
     alias = {}
+    dinfo = {i["task"]: i for i in deps_info(c)}
     for r in tasks:
         tid = r.get("任务 ID", "")
         owner_of[tid] = r.get("负责人", "").strip("` ")
@@ -492,10 +497,19 @@ def cmd_status(c, args):
             vtext = " | 验收 %s（%s）" % (v.get("verdict"), fmt(from_iso(v.get("time")) or now()))
         elif (c / "checks" / (tid + ".json")).exists():
             vtext = " | 验收合约已定，未跑"
+        di = dinfo.get(tid)
+        if di and di["deps"] and di["state"] != "closed":
+            vtext += " | 前置 %s%s" % (deps_text(di["deps"]), "  [可以派]" if di["state"] == "ready" else "")
         print("- %s %s | 负责人 %s | %s | 最近更新 %s%s" % (
             tid, r.get("标题", ""), r.get("负责人", ""), r.get("状态", ""), r.get("最近更新", ""), vtext))
 
     warnings = []
+    for di in dinfo.values():
+        if di["state"] == "ready" and di["deps"]:
+            warnings.append("%s 的前置都通过了，还没派：`launch %s %s --platform <平台> --background`" % (
+                di["task"], di["task"], di["owner"] or "<AgentID>"))
+        elif di["state"] == "problem":
+            warnings.append("%s 的前置写错了：%s" % (di["task"], "；".join(di["problems"])))
     roster = roster_ids(c)
     print("\n## 临时任务（手动提问，%s）" % ADHOC_FILE)
     arows = adhoc_rows(c)
@@ -666,7 +680,7 @@ def cmd_status(c, args):
             warnings.append("异议 %s（%s 对 %s）等协调者回应：`dispute show %s` 后 adopt / revise / rebut，回应前别重派原指令"
                             % (d["id"], d["agent"], d["task"], d["id"]))
         elif d["state"] == D_WAIT_USER:
-            warnings.append("异议 %s 等用户仲裁（%s）：提醒用户，拍板后 `dispute rule %s --side ... --text \"用户原话\"`"
+            warnings.append("异议 %s 等用户仲裁（%s）：提醒用户，拍板后 `ask answer %s <选项> --text \"用户原话\"`"
                             % (d["id"], d.get("user_letter", "inbox/user/"), d["id"]))
         elif d["state"] == D_WAIT_AGENT:
             warnings.append("异议 %s 已回应，等 %s 表态：`launch %s %s --platform <平台> --session auto` 把回应带过去"
@@ -683,9 +697,18 @@ def cmd_status(c, args):
         elif d["state"] == DS_PAUSED:
             warnings.append("讨论 %s 暂停：%s" % (d["id"], d.get("reason", "")))
         elif d["state"] in DS_NEED_USER:
-            warnings.append("讨论 %s %s，等用户%s：`discuss show %s`；用户说了以后 `discuss rule %s --text \"用户原话\"`"
+            warnings.append("讨论 %s %s，等用户%s：`discuss show %s`；用户说了以后 `ask answer %s <选项> --text \"用户原话\"`"
                             % (d["id"], d["state"], "确认" if d["state"] == DS_AGREED else "拍板", d["id"], d["id"]))
     if not open_t:
+        print("（无）")
+
+    print("\n## 等用户拍板（追问、异议仲裁、讨论）")
+    waiting = open_asks(c)
+    for x in waiting:
+        print("- " + ask_brief(x))
+        if x["kind"] == "追问":
+            warnings.append("%s 等用户答复：提醒用户，回了以后 `ask answer %s <选项> --text \"用户原话\"`" % (x["id"], x["id"]))
+    if not waiting:
         print("（无）")
 
     print("\n## 收件箱（未处理）")
@@ -761,7 +784,9 @@ def render_dispatch(c, r, task, agent, root, workdir=None, extra=None):
     if extra is None:
         extra = {"related_note": related_note(c, task),
                  "objection_note": OBJECTION_NOTE.format(task=task, agent=agent),
-                 "dispute_note": dispute_note(c, task, agent, since=last_launch_start(c, task, agent))}
+                 "dispute_note": dispute_note(c, task, agent, since=last_launch_start(c, task, agent)),
+                 "deps_note": deps_note(c, task)}
+    extra.setdefault("deps_note", "")
     for k, v in extra.items():
         if "{%s}" % k in text:
             text = text.replace("{%s}" % k, v)
@@ -771,6 +796,8 @@ def render_dispatch(c, r, task, agent, root, workdir=None, extra=None):
 
 
 def cmd_prompt(c, args):
+    for b in dep_blockers(c, args.task)[0]:
+        print("提醒：%s 的%s" % (args.task, b))
     text, out = build_prompt(c, args.task, args.agent, args.root or str(c.parent))
     print(text)
     print("\n（已写入 %s，可整段复制给客户端会话）" % out)
@@ -1740,7 +1767,7 @@ def start_row(c, plan, extra=None):
     row = {k: plan.get(k) for k in ("run_id", "task", "agent", "platform", "model", "effort", "writing", "write_flag", "readonly", "access",
                                  "root", "workdir", "branch", "prompt_file", "timeout", "idle_timeout", "retry_of", "session",
                                  "speed", "failover", "events", "account_group",
-                                 "background", "watch_chain")}
+                                 "background", "watch_chain", "followup", "followup_of")}
     row.update(kind="wake" if plan.get("wake") else "discuss" if plan.get("discuss") else "launch", status="running", start=iso(now()), kit_version=KIT_VERSION)
     row.update(extra or {})
     ledger_append(c, row)
@@ -2205,6 +2232,13 @@ def cmd_launch(c, args):
             print("%s：\n%s" % ("警告（--dry-run）" if args.dry_run else "按 --force 照派，忽略", text))
         else:
             sys.exit("不派 %s 给 %s：\n%s\n（确认要派就加 --force）" % (args.task, args.agent, text))
+    unmet, started = dep_blockers(c, args.task)
+    if unmet:
+        text = "\n".join("- " + b for b in unmet)
+        if args.dry_run or args.force or started:
+            print("%s：\n%s" % ("警告（--dry-run）" if args.dry_run else "按 --force 照派，忽略" if args.force else "提醒（任务已经开工，照派）", text))
+        else:
+            sys.exit("不派 %s：\n%s\n（前置在 TASKS.md 里改成「已交付」后再派；确认不用等就加 --force）" % (args.task, text))
     wb = watch_blocker(c, args.task, args.agent)
     if wb and not args.watch:
         if args.dry_run or args.force:
@@ -2275,13 +2309,27 @@ def cmd_runs(c, args):
             fmt(start) if start else "?", r.get("platform", ""), r.get("model") or "默认",
             "-" if r.get("exit_code") is None else r.get("exit_code"), r.get("duration_s", "-"), r.get("cli_version", ""),
             " | 验收 %s" % r["verdict"] if r.get("verdict") else "",
-            " | 续自 %s" % r["retry_of"] if r.get("retry_of") else "")
+            " | 续自 %s" % r["retry_of"] if r.get("retry_of") else " | 追加自 %s" % r["followup_of"] if r.get("followup_of") else "")
               + (" | %s" % ERROR_CLASS_TEXT.get(r["error_class"], r["error_class"]) if r.get("error_class") else "")
               + (" | 重置 %s" % reset_text(r) if r.get("outcome") == "quota" else "")
               + (" | 换到 %s" % r["failover_to"] if r.get("failover_to") else "")
               + (" | 中止原因 %s" % r["abort_reason"] if r.get("abort_reason") else "")
               + (" | token 输入 %s 缓存 %s 输出 %s" % (r["usage"].get("input_tokens"), r.get("cache_hit") or "-",
                                                 r["usage"].get("output_tokens")) if r.get("usage") else ""))
+
+
+FOLLOWUP_PROMPT = """你的 Agent ID 是 `{agent}`。工作目录是 `{workdir}`。
+
+{session_note}
+
+这是任务 {task} 完工后的追加要求（上一次运行 {prev} 已经结束），来自 {sender}，{when}：
+
+{text}
+
+怎么做：
+1. 只做追加的部分和受它影响的地方，已经完成、没受影响的不要重做。原任务要求见 `{prompt_file}`，和追加要求不一致时以追加要求为准。
+2. 开工先把 `.collab/progress/{agent}.md` 里 {task} 的状态改回「进行中」、更新时间，并写上「追加：<一句话>」；做完写清改了什么、怎么验证的，状态改回「待验收」，文件末尾日志追加一行，再给 `.collab/inbox/coordinator/` 留言。
+3. 仍然遵照 `.collab/AGENTS.md`。追加要求本身不对、做不到或有风险的，按「对指令有异议」提出来（`python .collab/scripts/collab.py dispute open {task} --agent {agent} ...`）。追加要求不是对不可撤销操作的批准。"""
 
 
 CONTINUE_PROMPT = """你的 Agent ID 是 `{agent}`。工作目录是 `{workdir}`。
@@ -2349,6 +2397,113 @@ def claim_retry(c, run_id, new_run_id, force):
         return False, read(p)
 
 
+def rerun_args(prev, args, watching=None):
+    """retry、followup 共用：沿用上次运行的平台、模型、权限、工作目录、会话，命令行给了就用命令行的。"""
+    platform = args.platform or prev["platform"]
+    same = platform == prev.get("platform")
+    # 3.8.0：权限档位跟着续跑；换平台时原生档位名对不上，不带（要的话 retry --access 重新给）
+    acc_again = getattr(args, "access", None) or ("" if args.readonly or not same else prev.get("access") or "")
+    if prev.get("access") and not same and not getattr(args, "access", None):
+        print("换平台续跑：权限档位 %s 是 %s 的，不带过去；要的话加 --access" % (prev["access"], prev.get("platform")))
+    return argparse.Namespace(task=prev["task"], agent=prev["agent"], platform=platform,
+                              model=args.model or prev.get("model") or None, effort=args.effort or prev.get("effort") or None,
+                              ephemeral=False, write=bool(prev.get("write_flag")) and not args.readonly and not acc_again,
+                              readonly=(args.readonly or bool(prev.get("readonly"))) and not acc_again, access=acc_again or None,
+                              timeout=args.timeout or prev.get("timeout"),
+                              root=prev.get("root"), dry_run=args.dry_run, background=args.background,
+                              verify=args.verify, worktree=False, wait_lock=args.wait_lock,
+                              idle_timeout=args.idle_timeout if args.idle_timeout is not None else prev.get("idle_timeout"),
+                              speed=args.speed or prev.get("speed") or None,
+                              failover=bool(args.failover or prev.get("failover")),
+                              failover_tried=list(getattr(args, "failover_tried", None) or []),
+                              account_group=getattr(args, "account_group", None) or prev.get("account_group"),
+                              session=args.session or (prev.get("session") if same else "") or "",
+                              watch_info=watching)
+
+
+# ---------- 完工后追加（followup，3.9.0）----------
+# 插话（steer）只对运行中的 Agent 有用；任务做完了又有新要求，用 followup 接着它原来的会话再跑一轮，只发追加的部分。
+
+def followup_prompt(c, prev, fu, ns):
+    cfg, _ = load_launchers(c)
+    spec = platform_cfg(cfg, ns.platform) or {}
+    resumed = ns.session and uses_key(spec.get("args", []), "session")
+    return FOLLOWUP_PROMPT.format(
+        agent=prev["agent"], workdir=prev.get("workdir") or prev.get("root"), task=prev["task"], prev=prev.get("followup_of") or prev["run_id"],
+        sender=fu["from"], when=fmt(from_iso(fu["time"])), text=fu["text"], prompt_file=fu.get("prompt_file", ""),
+        session_note="你原来的会话已经续上，之前的上下文都还在。" if resumed else
+        "这是新开的会话，没有你上次的记忆：先读 `.collab/AGENTS.md`、`.collab/PROJECT.md` 的「共同约束」，再读 `.collab/progress/%s.md` 里 %s 的段落和 "
+        "`.collab/results/%s/` 里的产物。" % (prev["agent"], prev["task"], prev["task"]))
+
+
+def followup_target(c, key, agent=None):
+    """运行ID 或任务ID → 这个任务、这个 Agent 最近一次运行。"""
+    runs = [r for r in ledger_runs(c) if r.get("kind") == "launch"]
+    hit = next((r for r in runs if r["run_id"] == key), None)
+    same = [r for r in runs if r.get("task") == (hit or {}).get("task", key) and
+            (r.get("agent") == hit.get("agent") if hit else not agent or r.get("agent") == agent)]
+    if not same:
+        sys.exit("账本里没有运行或任务 %s%s（`collab.py runs` 查看）。没派过的任务用 `launch`" % (key, " / " + agent if agent else ""))
+    who = sorted({r.get("agent") for r in same})
+    if len(who) > 1:
+        sys.exit("%s 有几个 Agent 做过（%s），加 --agent 指定，或直接给运行ID" % (key, "、".join(who)))
+    if hit and same[-1]["run_id"] != key:
+        print("提示：%s 之后还有更新的运行，接着最近那次 %s 追加" % (key, same[-1]["run_id"]))
+    return same[-1]
+
+
+def cmd_followup(c, a):
+    text = _steer_text(a)
+    if not text:
+        sys.exit("追加要求是空的：`collab.py followup <任务ID或运行ID> \"新要求\"`，长内容用 --file")
+    prev = followup_target(c, a.target, a.agent)
+    rid, task, agent = prev["run_id"], prev["task"], prev["agent"]
+    if prev.get("status") == "running":
+        sys.exit("%s 的 %s 还在跑（%s），不用等它做完：`collab.py steer %s \"...\"` 插话就行。确认进程已经没了就先 `watch` 或 `abort` 收尾"
+                 % (agent, task, rid, rid))
+    st, _, phash = task_progress(c, agent, task)
+    why = []
+    if prev.get("outcome") != "ok" and st not in DONE_STATES:
+        why.append("上次运行 %s 是「%s」，进度里也没写做完：先 `retry %s` 把它做完；想顺便带上新要求，先 `steer %s \"...\"` 再 retry"
+                   % (rid, OUTCOME_TEXT.get(prev.get("outcome"), prev.get("outcome")), rid, rid))
+    wb = watch_blocker(c, task, agent)
+    why += ([wb] if wb else []) + retry_blockers(c, prev, a.platform or prev["platform"])
+    if why:
+        t = "\n".join("- " + w for w in why)
+        if not a.force and not a.dry_run:
+            sys.exit("不追加：\n%s\n（确认要追加就加 --force）" % t)
+        print("%s：\n%s" % ("警告（--dry-run）" if a.dry_run and not a.force else "按 --force 追加，忽略", t))
+    ns = rerun_args(prev, a)
+    if not ns.session:
+        notes = []
+        ns.session = auto_session(c, task, agent, ns.platform, notes, True)
+        print("\n".join(notes).replace("--session auto", "续接会话"))
+    # prompt_file 取最初那次的开工指令；progress 是追加时的进度哈希：看门狗、自动续跑靠它判断「待验收」是不是追加之前写的
+    fu = {"text": text, "from": a.sender or os.environ.get("COLLAB_STEER_FROM") or "用户", "time": iso(now()), "progress": phash,
+          "prompt_file": (prev.get("followup") or prev).get("prompt_file", "")}
+    # 文件名带时间，几次追加各存一份
+    plan = prepare(c, ns, prompt_override=followup_prompt(c, dict(prev, followup_of=""), fu, ns),
+                   suffix="-followup-" + now().strftime("%Y%m%d-%H%M%S"))
+    plan.update(followup=fu, followup_of=rid)
+    if prev.get("workdir") and prev["workdir"] != plan["workdir"]:
+        plan.update(workdir=prev["workdir"], branch=prev.get("branch", ""))
+    print_plan(plan, a.dry_run)
+    if a.dry_run:
+        print("（--dry-run，未运行）")
+        return
+    ok, held = claim_retry(c, rid, plan["run_id"], a.force)
+    if not ok:
+        sys.exit("%s 刚被另一个 retry / followup 认领（%s），不重复跑；确认那次没在跑再加 --force" % (rid, held.strip()))
+    row = next((r for r in md_table(read(c / "TASKS.md")) if r.get("任务 ID") == task), None)
+    if row and first_state(row.get("状态", "")) in DEP_OK_STATES + ("待验收",):
+        print("提醒协调者：TASKS.md 里 %s 还是「%s」，把它改回「进行中」（以它为前置、还没派的任务会重新等它），做完再验收一次。"
+              % (task, first_state(row["状态"])))
+    if a.background:
+        spawn_background(c, plan)
+        return
+    sys.exit(exit_code(follow_failover(c, execute(c, plan, notify=a.notify), plan)))
+
+
 def cmd_retry(c, args):
     res = retry_run(c, args)
     if res:
@@ -2383,34 +2538,25 @@ def retry_run(c, args):
         t = parse_time(fl.get("更新时间", ""))
         if tid == task and t and start and t >= start - dt.timedelta(minutes=1):
             latest = t if not latest or t > latest else latest
-    # 3.8.0：权限档位跟着续跑；换平台时原生档位名对不上，不带（要的话 retry --access 重新给）
-    acc_again = getattr(args, "access", None) or ("" if args.readonly or not same_platform else prev.get("access") or "")
-    if prev.get("access") and not same_platform and not getattr(args, "access", None):
-        print("换平台续跑：权限档位 %s 是 %s 的，不带过去；要的话加 --access" % (prev["access"], prev.get("platform")))
-    ns = argparse.Namespace(task=task, agent=agent, platform=args.platform or prev["platform"],
-                            model=args.model or prev.get("model") or None, effort=args.effort or prev.get("effort") or None,
-                            ephemeral=False, write=bool(prev.get("write_flag")) and not args.readonly and not acc_again,
-                            readonly=(args.readonly or bool(prev.get("readonly"))) and not acc_again, access=acc_again or None,
-                            timeout=args.timeout or prev.get("timeout"),
-                            root=prev.get("root"), dry_run=args.dry_run, background=args.background,
-                            verify=args.verify, worktree=False, wait_lock=args.wait_lock,
-                            idle_timeout=args.idle_timeout if args.idle_timeout is not None else prev.get("idle_timeout"),
-                            speed=args.speed or prev.get("speed") or None,
-                            failover=bool(args.failover or prev.get("failover")),
-                            failover_tried=list(getattr(args, "failover_tried", None) or []),
-                            account_group=getattr(args, "account_group", None) or prev.get("account_group"),
-                            session=args.session or (prev.get("session") if same_platform else "") or "",
-                            watch_info=watching)
+    ns = rerun_args(prev, args, watching)
+    fu = prev.get("followup")   # 3.9.0：上次是完工后追加的运行，续跑要带上追加要求，不能退回去重发原任务
     if latest and not args.full:
         print("对方在上次运行后有进度（%s），发「继续」而不是整段重发。" % fmt(latest))
         prompt = CONTINUE_PROMPT.format(agent=agent, workdir=prev.get("workdir") or prev.get("root"), task=task,
                                         prev=args.run_id, outcome=OUTCOME_TEXT.get(prev.get("outcome"), prev.get("outcome")),
-                                        when=fmt(latest), prompt_file=prev.get("prompt_file", ""))
+                                        when=fmt(latest), prompt_file=(fu or prev).get("prompt_file", ""))
+        if fu:
+            prompt += "\n\n这次续跑的是完工后的追加要求（来自 %s），只做追加的部分：\n\n%s" % (fu.get("from"), fu.get("text"))
         plan = prepare(c, ns, prompt_override=prompt, suffix="-continue", retry_of=args.run_id)
+    elif fu:
+        print("上次运行后没有找到 %s 的新进度，%s重发追加要求。" % (task, "按 --full " if args.full else ""))
+        plan = prepare(c, ns, prompt_override=followup_prompt(c, prev, fu, ns), suffix="-followup", retry_of=args.run_id)
     else:
         print("上次运行后没有找到 %s 的新进度，%s整段重发原指令。" % (task, "按 --full " if args.full else ""))
         ns.session = args.session or ""
         plan = prepare(c, ns, retry_of=args.run_id)
+    if fu:
+        plan.update(followup=fu, followup_of=prev.get("followup_of", ""))
     if prev.get("workdir") and prev.get("workdir") != plan["workdir"]:
         plan["workdir"] = prev["workdir"]
         plan["branch"] = prev.get("branch", "")
@@ -2775,7 +2921,9 @@ def quota_free_at(c, w, row):
 def watch_decide(c, w, row):
     """看一次运行的终态，决定看门狗下一步：(动作, 说明)。动作：done / stop / resume / wait_quota。"""
     outcome, eclass = row.get("outcome"), row.get("error_class")
-    st = task_progress(c, w["agent"], w["task"])[0]
+    st, _, phash = task_progress(c, w["agent"], w["task"])
+    if (row.get("followup") or {}).get("progress") and row["followup"]["progress"] == phash:
+        st = "进行中"   # 完工后追加的运行：进度段落还是追加之前那份，上面的「待验收」说的是上一轮
     if outcome == "aborted":
         return "stop", "运行被人工中止（%s），人工中止优先，不自动续跑" % (row.get("abort_reason") or "没写原因")
     if outcome == "interrupted" and not row.get("error_line"):
@@ -3863,6 +4011,170 @@ def cmd_related(c, args):
     print("\n".join(lines) if lines else "（没有找到相似度 ≥ %.0f%% 的任务）" % (RELATED_MIN_SCORE * 100))
 
 
+# ---------- 任务依赖（3.9.0）----------
+# TASKS.md 的「前置」一栏写任务编号（老表没有这一栏时，写在备注里「前置：T-001、T-002」也认）。
+# 前置在总表里都是「已交付」才算通过：总表只由协调者写，Agent 自己进度里写「已交付」、只跑过验收合约都不算。
+# 巡检发现某个还没开工的任务前置都通过了，就报一条消息提醒协调者派；只提醒，不自动派活。
+
+DEP_COL = "前置"
+DEP_OK_STATES = ("已交付", "已验收", "已完成")
+DEP_WAIT_STATES = ("", "待派", "未开始", "待开始", "排队")   # 明确还没派的状态
+DEP_IDLE_STATES = DEP_WAIT_STATES + ("进行中", "阻塞", "疑似停滞")   # 这些状态下，没有运行和进度也算还没开工
+DEP_NOTE_RE = re.compile(r"前置\s*[:：]\s*([^；;。\n]*)")
+
+
+def task_deps(r):
+    """一行任务的前置 → (任务编号列表, 写错的说明)。"""
+    cell = (r.get(DEP_COL) or "").strip().strip("`")
+    if cell and cell not in _EMPTY_CELL:
+        ids = list(dict.fromkeys(TASK_ID_RE.findall(cell)))
+        return ids, "" if ids else "「%s」一栏写的「%s」认不出任务编号（写成 T-001、T-002 这样）" % (DEP_COL, cell[:40])
+    return list(dict.fromkeys(i for x in DEP_NOTE_RE.findall(r.get("备注") or "") for i in TASK_ID_RE.findall(x))), ""
+
+
+def dep_state(c, rows, dep):
+    """一个前置任务现在算不算通过 → (通过没有, 状态说明, 写错的说明)。"""
+    r = rows.get(dep)
+    if not r:
+        a = adhoc_row(c, dep) if ADHOC_ID_RE.fullmatch(dep) else None
+        if not a:
+            return False, "找不到", "前置 %s 不在 TASKS.md 里" % dep
+        st = a.get("状态", "")
+        if st in ("已转正", "放弃"):
+            return False, st, "前置 %s 是临时任务，已经「%s」，%s" % (dep, st, "改写成转正后的编号" if st == "已转正" else "去掉它或换一个")
+        return st == "已完成", st, ""
+    st = first_state(r.get("状态", ""))
+    v = latest_verdict(c, dep) or {}
+    if st in DEP_OK_STATES:
+        vt, ut = from_iso(v.get("time")), parse_time(r.get("最近更新", ""))
+        if v.get("verdict") == "refuted" and (not vt or not ut or vt > ut + dt.timedelta(minutes=1)):
+            return False, st + "，但之后重跑验收没通过", ""   # 用户在验收没过之后仍拍板交付的（总表更新得更晚），以总表为准
+        return True, st, ""
+    return False, (st or "没写状态") + ("，验收合约已通过，等协调者确认后改成「已交付」"
+                                     if st == "待验收" and v.get("verdict") == "verified" else ""), ""
+
+
+def dep_cycle(rows, task):
+    """从 task 顺着前置往上走能回到自己，就返回这个环，否则空列表。"""
+    stack, seen = [(task, [task])], set()
+    while stack:
+        cur, path = stack.pop()
+        for d in task_deps(rows.get(cur) or {})[0]:
+            if d == task:
+                return path + [task]
+            if d not in seen:
+                seen.add(d)
+                stack.append((d, path + [d]))
+    return []
+
+
+def task_started(c, runs, task):
+    """派过（账本里有运行）或已有人写进度，就算开工了。"""
+    if any(r.get("kind") == "launch" and r.get("task") == task for r in runs):
+        return True
+    return any(tid == task for f in (c / "progress").glob("*.md") if f.name.lower() != "readme.md"
+               for tid, _, _ in progress_sections(read(f)))
+
+
+def deps_info(c, only=None):
+    """每个任务的依赖情况：state 是 ready（可以派）/ waiting（等前置）/ problem（前置写错）/ started（已开工）/ closed（不用派）。"""
+    rows = {r["任务 ID"]: r for r in md_table(read(c / "TASKS.md")) if r.get("任务 ID")}
+    out, runs = [], None
+    for tid, r in rows.items():
+        if only and tid != only:
+            continue
+        ids, bad = task_deps(r)
+        st = first_state(r.get("状态", ""))
+        if not ids and not bad and st not in DEP_WAIT_STATES:
+            continue
+        deps, problems = [], [bad] if bad else []
+        for d in ids:
+            ok, text, err = dep_state(c, rows, d)
+            deps.append({"id": d, "ok": ok, "text": text})
+            if err:
+                problems.append(err)
+        ring = dep_cycle(rows, tid) if ids else []
+        if ring:
+            problems.append("前置成环：%s" % " → ".join(ring))
+        if st not in DEP_IDLE_STATES:
+            state = "closed"
+        else:
+            runs = ledger_runs(c) if runs is None else runs
+            state = ("started" if task_started(c, runs, tid) else "problem" if problems else
+                     "ready" if all(d["ok"] for d in deps) else "waiting")
+        out.append({"task": tid, "row": r, "owner": r.get("负责人", "").strip("` "), "deps": deps, "problems": problems, "state": state})
+    return out
+
+
+def deps_text(deps):
+    return "、".join("%s（%s）" % (d["id"], d["text"]) for d in deps) or "无"
+
+
+DEP_STATE_TEXT = {"ready": "可以派", "waiting": "等前置", "problem": "前置写错", "started": "已开工", "closed": "不用派"}
+
+
+def dep_line(i):
+    return "- %s %s | %s | 负责人 %s | 前置 %s%s" % (
+        i["task"], i["row"].get("标题", ""), DEP_STATE_TEXT[i["state"]], i["owner"] or "没定", deps_text(i["deps"]),
+        " | " + "；".join(i["problems"]) if i["problems"] else "")
+
+
+def dep_blockers(c, task):
+    """派活前查前置 → (没通过或写错的说明列表, 是不是已经开工)。"""
+    i = next(iter(deps_info(c, task)), None)
+    if not i:
+        return [], False
+    return ["前置 %s 还没通过（%s）" % (d["id"], d["text"]) for d in i["deps"] if not d["ok"] and d["text"] != "找不到"] + i["problems"], \
+        i["state"] == "started"
+
+
+def deps_note(c, task):
+    """开工指令里附上前置任务和它们的产物在哪，接手的人直接用。"""
+    i = next(iter(deps_info(c, task)), None)
+    if not i or not i["deps"]:
+        return ""
+    rows = {r.get("任务 ID", ""): r for r in md_table(read(c / "TASKS.md"))}
+    lines = ["前置任务（先读它们的产物和进度，已经验收过的结论直接用；标着没通过的不要当成定论）："]
+    for d in i["deps"]:
+        r = rows.get(d["id"]) or adhoc_row(c, d["id"]) or {}
+        owner = r.get("负责人", "").strip("` ")
+        where = ["产物 `.collab/results/%s/`" % d["id"]] if (c / "results" / d["id"]).is_dir() else []
+        if owner and (c / "progress" / (owner + ".md")).exists():
+            where.append("进度 `.collab/progress/%s.md`" % owner)
+        lines.append("- %s %s（负责人 %s，%s%s）%s" % (d["id"], r.get("标题", ""), owner or "?", "" if d["ok"] else "还没通过：", d["text"],
+                                                "：" + "、".join(where) if where else ""))
+    return "\n".join(lines)
+
+
+def cmd_deps(c, args):
+    if args.task and args.task not in {r.get("任务 ID") for r in md_table(read(c / "TASKS.md"))}:
+        sys.exit("TASKS.md 里没有任务 %s" % args.task)
+    items = [i for i in deps_info(c, args.task) if not args.ready or i["state"] == "ready"]
+    if not items:
+        print("（没有%s）" % ("现在可以派的任务" if args.ready else "写了前置或标着「待派」的任务"))
+    for i in items:
+        print(dep_line(i))
+
+
+def scan_deps(c):
+    """巡检：前置都通过、还没开工的任务提醒派；前置写错（编号不存在、成环）的提醒改，不然会一直等下去。"""
+    events = []
+    for i in deps_info(c):
+        tid = i["task"]
+        if i["state"] == "ready" and i["deps"]:
+            events.append(_ev("dep-ready", "dep-ready:%s:%s" % (tid, ",".join(sorted(d["id"] for d in i["deps"]))),
+                              "%s「%s」的前置都通过了（%s），可以派给 %s" % (
+                                  tid, i["row"].get("标题", "")[:40], "、".join(d["id"] for d in i["deps"]), i["owner"] or "合适的 Agent"),
+                              "先看前置的产物，再 `collab.py launch %s %s --platform <平台> --background`；现在不做就把状态改成「暂停」"
+                              % (tid, i["owner"] or "<AgentID>"), task=tid, agent=i["owner"]))
+        elif i["state"] == "problem":
+            why = "；".join(i["problems"])
+            events.append(_ev("dep-config", "dep-config:%s:%s" % (tid, hashlib.sha256(why.encode("utf-8")).hexdigest()[:12]),
+                              "%s 的前置写错了：%s" % (tid, why), "改 TASKS.md 里 %s 的「%s」；不改的话它会一直等" % (tid, DEP_COL),
+                              task=tid, agent=i["owner"]))
+    return events
+
+
 # ---------- 异议与仲裁：工作者觉得指令不对时可以提，协调者必须回应，谈不拢交用户裁决 ----------
 # 一条异议一个目录 disputes/<异议ID>/：每次发言一个编号文件（只由发言人经 collab.py 写一次），
 # state.json 由 collab.py 维护。这样仍然是「一个文件一个写入人」。
@@ -3975,29 +4287,51 @@ def dispute_mail(c, box, d, subject, need):
         return ""
 
 
-def escalate(c, d, by, reason):
+def entry_body(text):
+    """去掉发言文件的标题和字段，只留正文。"""
+    parts = text.split("\n\n", 2)
+    return (parts[2] if len(parts) > 2 else text).strip()
+
+
+def dispute_ask(c, d, reason="", side="", why=""):
+    """异议仲裁的卡片：A 按工作者，B 按协调者。推荐项写明是谁推荐的（没人指定时取协调者的回应，协调者还没回应就取工作者的建议）。"""
+    _, obj = last_entry(c, d, ("open", "object"))
+    e, resp = last_entry(c, d, ("revise", "rebut"))
+    obj, resp = entry_body(obj), entry_body(resp) if e else ""
+    coord = d.get("coordinator") or "协调者"
+    title = next((r.get("标题", "") for r in md_table(read(c / "TASKS.md")) if r.get("任务 ID") == d["task"]), "")
+    if side:
+        who = "提请仲裁的人"
+    elif e:
+        side, who, why = "coordinator", "协调者 %s " % coord, resp
+    else:
+        side, who, why = "worker", "工作者 %s " % d["agent"], obj
+    return {"id": d["id"], "question": "%s%s按谁的做法？" % (d["task"], "「%s」" % title if title else ""),
+            "background": "%s 对指令有异议（%s）：%s。协调者%s。%s" % (
+                d["agent"], DISPUTE_KINDS.get(d.get("kind"), d.get("kind")), clip(obj, 200).rstrip("。"),
+                "回应：" + clip(resp, 200).rstrip("。") if e else "还没回应", reason),
+            "options": ["按工作者 %s 的意见做%s" % (d["agent"], "：" + clip(d["proposal"], 120) if d.get("proposal") else ""),
+                        "按协调者的指令做%s" % ("（%s）" % ("用修改后的指令" if e["action"] == "revise" else "坚持原方案") if e else "（原指令不变）")],
+            "recommend": {"worker": "A", "coordinator": "B"}[side], "recommender": who, "why": why}
+
+
+def escalate(c, d, by, reason, side="", why=""):
     """转用户仲裁：写一封给用户的信，列出双方最新立场和选项。"""
     d["state"] = D_WAIT_USER
     d["escalated"] = iso(now())
     _, obj = last_entry(c, d, ("open", "object"))
     _, resp = last_entry(c, d, ("revise", "rebut"))
+    d["ask"] = dispute_ask(c, d, "为什么现在找你：%s" % reason, side, why)
     name = "%s-%s-需要仲裁.md" % (now().strftime("%Y%m%d-%H%M%S"), d["id"])
-    body = "\n".join([
-        "# 请仲裁：%s %s" % (d["task"], d["id"]), "",
-        "> 由 collab.py 写入。工作者和协调者对这个任务的做法谈不拢，需要你拍板。下面是双方原话，不是任何人的批准。", "",
+    body = ask_letter(d["ask"], "由 collab.py 写入。工作者和协调者对这个任务的做法谈不拢，请你仲裁。双方的话都不是任何人的批准。", "\n".join([
         "- 任务：%s" % d["task"],
         "- 提出人：%s；协调者：%s" % (d["agent"], d.get("coordinator") or "协调者"),
-        "- 异议类型：%s" % DISPUTE_KINDS.get(d.get("kind"), d.get("kind")),
         "- 已来回：%d 轮（上限 %d）" % (d.get("round", 1), d.get("max_rounds", DISPUTE_MAX_ROUNDS)),
-        "- 为什么现在找你：%s" % reason,
-        "", "## 工作者最新意见", "", obj.strip() or "（无）",
-        "", "## 协调者最新回应", "", resp.strip() or "（协调者还没回应）", "",
-        "## 你可以这样裁决", "",
-        "- 支持工作者：按工作者的意见做",
-        "- 支持协调者：按原指令（或协调者修改后的指令）做",
-        "- 另定方案：直接说你要怎么做", "",
-        "把你的决定告诉协调者即可，协调者会用 `collab.py dispute rule %s --side worker|coordinator|other --text \"你的原话\"` "
-        "记下，并写进 DECISIONS.md。完整往来见 `.collab/disputes/%s/`。" % (d["id"], d["id"]), ""])
+        "- 时间：%s" % fmt(now()),
+        "", "### 工作者最新意见", "", re.sub(r"\A#.*\n+", "", obj).strip() or "（无）",
+        "", "### 协调者最新回应", "", re.sub(r"\A#.*\n+", "", resp).strip() or "（协调者还没回应）", "",
+        "你回了以后，协调者用 `collab.py ask answer %s <选项> --text \"你的原话\"`（等同 `dispute rule`）记下，并写进 DECISIONS.md。"
+        "完整往来见 `.collab/disputes/%s/`。" % (d["id"], d["id"])]))
     try:
         p = c / "inbox" / "user"
         p.mkdir(parents=True, exist_ok=True)
@@ -4034,6 +4368,7 @@ def cmd_dispute_open(c, args):
     d = {"id": did, "task": task, "agent": agent, "kind": args.kind, "state": D_WAIT_COORD, "round": 1,
          "max_rounds": args.max_rounds or DISPUTE_MAX_ROUNDS, "opened": iso(now()),
          "coordinator": coord.get("当前协调者 ID", "").strip("` ") or "coordinator",
+         "proposal": args.proposal or "",
          "run_id": args.run or os.environ.get("COLLAB_RUN_ID", ""), "entries": []}
     add_entry(c, d, agent, "open", reason, {"类型": DISPUTE_KINDS[args.kind], "建议做法": args.proposal,
                                             "相关运行": d["run_id"]})
@@ -4120,7 +4455,9 @@ def cmd_dispute_escalate(c, args):
     d = load_dispute(c, args.id)
     if d["state"] not in (D_WAIT_COORD, D_WAIT_AGENT):
         sys.exit("%s 现在是「%s」，不能再转仲裁" % (d["id"], d["state"]))
-    escalate(c, d, args.by or "coordinator", _text_arg(args) or "一方提请用户仲裁")
+    if args.why and not args.recommend:
+        sys.exit("--why 要和 --recommend 一起用")
+    escalate(c, d, args.by or "coordinator", _text_arg(args) or "一方提请用户仲裁", args.recommend or "", args.why or "")
     save_dispute(c, d)
 
 
@@ -4416,7 +4753,8 @@ def cmd_steer_add(c, a):
         print("Agent 下一步检查信箱时会看到（长任务、循环任务每完成一步查一次）；%s 分钟内没在进度里确认，巡检（collab.py watch）会报一条消息。"
               % mins_ack)
     else:
-        print("注意：运行 %s 已经结束（%s），Agent 看不到这条。下次 launch / retry %s 给 %s 时会自动带进指令。"
+        print("注意：运行 %s 已经结束（%s），Agent 看不到这条。下次 launch / retry / followup %s 给 %s 时会自动带进指令；"
+              "已经做完、现在就要它接着做的，用 `collab.py followup <任务ID> \"新要求\"`。"
               % (r["run_id"], OUTCOME_TEXT.get(r.get("outcome"), r.get("outcome") or "不在运行"), r.get("task"), r.get("agent")))
 
 
@@ -4544,7 +4882,7 @@ SCAN_KIND_TEXT = {"inbox": "收件箱", "run-dead": "运行已死", "run-orphan"
                   "steer": "插话未确认", "retry": "已自动续跑", "retry-refused": "自动续跑被拒",
                   "retry-max": "自动续跑用完", "retry-stop": "不自动续跑", "config": "配置错误",
                   "wake-failed": "唤醒协调者失败", "wake-capped": "唤醒次数用完", "wake-config": "唤醒配置错误",
-                  "discuss": "讨论停在半路"}
+                  "discuss": "讨论停在半路", "dep-ready": "前置已通过", "dep-config": "前置写错"}
 SCAN_INFO_KINDS = ("retry",)  # 只是通知，不算待处理消息
 
 
@@ -4736,11 +5074,17 @@ def scan_inbox(c, cfg, state, run_events):
                 summary = paras[0].lstrip("# ")
             elif paras and paras[0].startswith("#"):
                 summary = next((x for x in paras[1:] if not x.startswith(">")), "")
+            card = []
+            if box == "user" and title.startswith(ASK_TITLE):   # 3.9.0：要用户拍板的信，卡片原样推送，每张单独发一条
+                card = [l[2:].strip() for l in head.split("\n## ", 1)[0].splitlines() if l.startswith("- ")]
+                summary = " ".join(card)
             m = re.search(r"运行ID：\s*(\S+)", head)
             folded = m.group(1) if m and m.group(1) in known_runs else ""
-            events.append(_ev("inbox", "inbox:%s/%s" % (box, f.name), "inbox/%s 有新信：%s（%s）" % (box, f.name, title[:80]),
+            events.append(_ev("inbox", "inbox:%s/%s" % (box, f.name), "%s（inbox/user/%s）" % (title[:200], f.name) if card else
+                              "inbox/%s 有新信：%s（%s）" % (box, f.name, title[:80]),
                               "去看 .collab/inbox/%s/%s，处理完移到 inbox/%s/done/" % (box, f.name, box) if box == "coordinator"
-                              else "这是给用户的信，看完移到 inbox/user/done/", detail=summary[:SCAN_DETAIL_MAX], folded=folded))
+                              else "这是给用户的信，看完移到 inbox/user/done/", detail=summary[:SCAN_DETAIL_MAX], folded=folded,
+                              **({"card": card} if card else {})))
     return events
 
 
@@ -4920,7 +5264,9 @@ def scan_notify_text(c, new):
              "- 时间：%s" % fmt(now()), "- 工作台：%s" % c, ""]
     for a in new:
         lines.append("- [%s] %s：%s" % (a["id"], SCAN_KIND_TEXT.get(a["kind"], a["kind"]), a["title"]))
-        if a.get("detail"):
+        if a.get("card"):
+            lines += ["  - " + x for x in a["card"]]
+        elif a.get("detail"):
             lines.append("  - 详情：%s" % re.sub(r"\s+", " ", a["detail"])[:SCAN_DETAIL_MAX])
         if a.get("hint"):
             lines.append("  - 处理：%s" % a["hint"])
@@ -4984,8 +5330,22 @@ def scan_notify(c, cfg, state, new, dry):
             written = written or str(p)
         except OSError as e:
             state["last_notify_error"] = "汇总写入 inbox/%s 失败：%s" % (box, e)
-    push_channels(state, ncfg, {"title": head, "text": short, "body": body, "file": written, "count": str(len(new)),
-                                "project": c.parent.name}, short)
+    # 3.9.0：要用户拍板的一件事推一条，方便直接回复；其余的还是合成一条汇总
+    rest = [a for a in new if not a.get("card")]
+    if rest:
+        h, b, sh = (head, body, short) if len(rest) == len(new) else scan_notify_text(c, rest)
+        push_channels(state, ncfg, {"title": h, "text": sh, "body": b, "file": written, "count": str(len(rest)),
+                                    "project": c.parent.name}, sh)
+    first = dict(state.get("last_notify") or {}) if rest else {}
+    for a in [a for a in new if a.get("card")]:
+        t = a["title"].rsplit("（inbox/user/", 1)[0]
+        sh = t + "｜" + "；".join(a["card"])
+        push_channels(state, ncfg, {"title": t, "text": sh[:3000], "body": "\n".join(["# " + t, ""] + ["- " + x for x in a["card"]] + [""]),
+                                    "file": str(c / "inbox" / a["key"].split(":", 1)[1]), "count": "1", "project": c.parent.name}, sh[:1500])
+        ln = state.get("last_notify") or {}
+        if first and not first.get("ok") and ln.get("ok"):
+            state["last_notify"] = first   # 前面有没发出去的，看板上要看得到
+        first = dict(state.get("last_notify") or {})
     return written, body
 
 
@@ -5017,6 +5377,7 @@ def push_channels(state, ncfg, values, short):
         v = dict(values)
         if p:
             v["text"] = ("%s（另有上次没发出去的：%s）" % (values.get("text", ""), "；".join(x[:200] for x in p)))[:3000]
+            v["body"] = "%s\n\n上次没发出去的：\n\n%s\n" % (values.get("body", "").rstrip(), "\n".join("- " + x for x in p))
         ok, msg = scan_run_command(cmd, v, float(ncfg.get("timeout_seconds", SCAN_NOTIFY_TIMEOUT_S)))
         results.append((name, ok, msg))
         pend[name] = [] if ok else (p + [short])[-10:]
@@ -5072,6 +5433,7 @@ def watch_scan(c, dry=False, retry=True, notify=True, wake=True):
     events += scan_inbox(c, cfg, state, run_events)
     events += scan_progress(c, cfg, state)
     events += scan_locks(c)
+    events += scan_deps(c)
     events += scan_steers(c, cfg, runs, dry)
     if retry and not dry:
         events += scan_auto_retry(c, cfg, state, runs)
@@ -5259,14 +5621,14 @@ WAKE_PROMPT = """你是项目「{project}」的协调者（ID `{agent}`）。这
 ## 这次要处理的（巡检的未处理消息）
 
 {alerts}
-
+{asks}
 ## 怎么做
 
 1. 逐条处理上面的消息和 `.collab/inbox/coordinator/` 里的信。协调者权限内能办的直接办：看进度和日志、跑验收、`retry`、按 TASKS.md 派下一步、回应异议、更新 TASKS.md。派活一律 `launch ... --background`，派出去就算办完。
 2. 办完一封信就把它移到 `.collab/inbox/coordinator/done/`；不是信的消息办完跑 `python .collab/scripts/collab.py watch ack <编号> --note "怎么处理的"`。条件已经消失的消息不用管。
-3. 需要用户拍板的（不可撤销的操作、改目标或范围、额度或登录问题、异议仲裁、你拿不准的）不要自己定，问用户：
-   `python .collab/scripts/collab.py notify --kind question --title "<一句话问题>" "<背景、选项、你的建议>"`
-   它会推给用户并存进 inbox/user/，不用另写信。问过的消息 ack 时注明「已问用户」，信移到 done/。
+3. 需要用户拍板的（不可撤销的操作、改目标或范围、额度或登录问题、你拿不准的）不要自己定，问用户。一次只问一件事，有几件就分开问几条，每条都给背景、选项和你的推荐：
+   `python .collab/scripts/collab.py ask "<一句话问题>" --background "<为什么现在要定、已知情况>" --option "<选项一>" --option "<选项二>" --recommend A --why "<为什么推荐它>"`
+   它会推给用户并存进 inbox/user/，不用另写信。问过的消息 ack 时注明「已问用户 Q-…」，信移到 done/。异议和讨论转给用户时脚本已经写好同样的卡片，不用再问一遍。
 4. 最后发一条简短汇报（3–6 行：办了什么、在等用户什么、还有什么在跑），没办任何事也说明原因：
    `python .collab/scripts/collab.py notify --kind report "<汇报>"`
 {extra}
@@ -5414,13 +5776,23 @@ def wake_alert_lines(alerts, limit=30):
     return "\n".join(out) or "（巡检没有未处理消息；照常对账，看 inbox/coordinator/ 有没有信）"
 
 
+def wake_ask_lines(c):
+    """唤醒指令里附上还在等用户拍板的事：一次性会话没有记忆，不附就会重复问，也看不懂用户回的「A」。"""
+    items = open_asks(c)
+    if not items:
+        return ""
+    return "\n".join(["", "## 已经问过、在等用户答复的（不要重复问）", ""] + ["- " + ask_brief(x) for x in items[:15]] + (
+        ["- ……另有 %d 件，`python .collab/scripts/collab.py ask list` 查看" % (len(items) - 15)] if len(items) > 15 else []) + [
+        "", "用户回了的，先 `python .collab/scripts/collab.py ask answer <编号> <选项> --text \"用户原话\"` 记下，再接着办；没回的不要替用户选。", ""])
+
+
 def wake_prompt(c, w, alerts, run_id="", agent=None):
     w = w or {}
     extra = str(w.get("extra_instructions") or "").strip()
     return WAKE_PROMPT.format(
         project=c.parent.name, agent=agent or wake_agent(c, w), when=fmt(now()),
         run="，运行 ID `%s`" % run_id if run_id else "", root=c.parent, collab=c,
-        alerts=wake_alert_lines(alerts), extra=("\n补充要求（用户在 watchdog.json 里写的）：\n" + extra + "\n") if extra else "",
+        alerts=wake_alert_lines(alerts), asks=wake_ask_lines(c), extra=("\n补充要求（用户在 watchdog.json 里写的）：\n" + extra + "\n") if extra else "",
         reply=str(w.get("reply_instructions") or WAKE_REPLY_DEFAULT),
         timeout="%g" % wake_minutes(w, "timeout_minutes", WAKE_TIMEOUT_MIN))
 
@@ -5622,40 +5994,281 @@ def cmd_notify(c, args):
     text = (text or "").strip()
     if not text:
         sys.exit("内容是空的：notify \"内容\" 或 --file")
-    cfg, cfg_err = load_watchdog_cfg(c)
-    ncfg = cfg.get("notify") or {}
-    cmd = notify_channels(ncfg)
     sender = args.sender or os.environ.get("COLLAB_AGENT") or coordinator_id(c) or "协调者"
     title = args.title or "%s：%s" % (NOTIFY_KINDS[args.kind], c.parent.name)
-    body = "\n".join(["# %s" % title, "", "> 由 %s 用 collab.py notify 发出%s。" % (
-        sender, "，已经推送" if cmd else "（没配通知渠道，只写了这封信）"), "",
-        "- 发件人：%s" % sender, "- 类型：%s" % NOTIFY_KINDS[args.kind], "- 时间：%s" % fmt(now()), "", text, ""])
+    slug = re.sub(r"[^\w-]+", "-", args.title or args.kind).strip("-")[:30] or args.kind
+    if args.kind == "question":
+        print("提示：要用户在几个做法里选的，用 `collab.py ask`（带背景、选项、推荐项，用户回个选项就行，还能记住问过什么）")
+    p, n, ok, msg = deliver_to_user(c, title, lambda pushed: "\n".join([
+        "# %s" % title, "", "> 由 %s 用 collab.py notify 发出%s。" % (sender, "，已经推送" if pushed else "（没配通知渠道，只写了这封信）"), "",
+        "- 发件人：%s" % sender, "- 类型：%s" % NOTIFY_KINDS[args.kind], "- 时间：%s" % fmt(now()), "", text, ""]),
+        "%s｜%s" % (title, re.sub(r"\s+", " ", text)), slug)
+    if not n:
+        print("watchdog.json 没配通知渠道（notify.command / notify.channels）：只写了 %s（下次巡检会把它当新信报）%s" % (p, msg))
+        return
+    if ok:
+        print("已推送：%s（%d 个渠道，存档 %s）" % (title, n, p))
+        return
+    print("有渠道推送失败：%s。已存 %s，下次巡检给失败的渠道补发" % (msg, p))
+    sys.exit(1)
+
+
+# ---------- 要用户拍板的事（ask，3.9.0）----------
+# 协调者追问（Q-001）、异议仲裁（OBJ-…）、讨论的结论或分歧（DSC-…）给用户看的都是同一种卡片：一次一个问题，
+# 附背景、选项和推荐项，用户在手机上回「编号 选项」就行。卡片存在各自的 state（追问在 asks/<编号>.json），
+# `ask list` 一起列，`ask answer` 一个命令记，免得换了会话就忘了问过什么、选项是什么意思。
+
+ASK_TITLE = "需要你决定"
+ASK_VERBS = ("new", "list", "show", "answer", "cancel")
+ASK_OPEN, ASK_DONE, ASK_CANCELLED = "等答复", "已答复", "已取消"
+ASK_LETTERS = "ABCD"
+ASK_OPTION_MAX = 200          # 一个选项最多多少字（手机上要一眼看完）
+ASK_BACKGROUND_MAX = 600      # 卡片里背景最多多少字，超出的全文放在「详情」
+
+
+def clip(text, n):
+    t = re.sub(r"\s+", " ", text or "").strip()
+    return t if len(t) <= n else t[:n - 1] + "…"
+
+
+def ask_card(a):
+    """卡片正文，一行一条：背景、选项、推荐、怎么回。"""
+    rec = a.get("recommend", "")
+    lines = ["背景：" + clip(a.get("background"), ASK_BACKGROUND_MAX)] if a.get("background") else []
+    lines += ["%s. %s%s" % (k, clip(t, ASK_OPTION_MAX), "（推荐）" if k == rec else "") for k, t in zip(ASK_LETTERS, a["options"])]
+    lines.append("%s推荐 %s：%s" % (a.get("recommender", ""), rec, clip(a.get("why"), ASK_OPTION_MAX) or "没写理由") if rec else "没有推荐项：" +
+                 (clip(a.get("why"), ASK_OPTION_MAX) or "看下面的详情"))
+    lines.append("怎么回：回「%s %s」这样一个选项就行；都不合适就直接说你要怎么做。" % (a["id"], rec or "A"))
+    return lines
+
+
+def ask_letter(a, note, detail=""):
+    """给用户的信。标题和第一段列表就是卡片，巡检按这个格式原样推送。"""
+    lines = ["# %s %s：%s" % (ASK_TITLE, a["id"], a["question"]), "", "> " + note, ""] + ["- " + x for x in ask_card(a)] + [
+        "", "## 详情", ""]
+    if len(re.sub(r"\s+", " ", a.get("background") or "").strip()) > ASK_BACKGROUND_MAX:
+        lines += ["背景全文：", "", a["background"].strip(), ""]
+    return "\n".join(lines + [detail.strip() or "- 时间：%s" % fmt(now()), ""])
+
+
+def asks_dir(c):
+    return c / "asks"
+
+
+def all_asks(c):
+    out = []
+    for f in sorted(asks_dir(c).glob("Q-*.json")) if asks_dir(c).is_dir() else []:
+        try:
+            out.append(json.loads(read(f)))
+        except ValueError:
+            continue
+    return sorted(out, key=lambda a: natural_key(a.get("id", "")))
+
+
+def save_ask(c, a):
+    write_atomic(asks_dir(c) / (a["id"] + ".json"), json.dumps(a, ensure_ascii=False, indent=1) + "\n")
+
+
+def open_asks(c):
+    """所有在等用户拍板的事（追问、异议仲裁、讨论），按提出时间排。"""
+    out = [dict(a, kind="追问", since=a.get("time")) for a in all_asks(c) if a.get("state") == ASK_OPEN]
+    out += [dict(d.get("ask") or dispute_ask(c, d), kind="异议仲裁", since=d.get("escalated") or d.get("updated"))
+            for d in all_disputes(c) if d.get("state") == D_WAIT_USER]
+    out += [dict(d.get("ask") or discuss_ask(d, read(discuss_dir(c, d["id"]) / "summary.md")),
+                 kind="讨论确认" if d["state"] == DS_AGREED else "讨论仲裁", since=d.get("ended") or d.get("updated"))
+            for d in all_discussions(c) if d.get("state") in DS_NEED_USER]
+    return sorted(out, key=lambda a: a.get("since") or "")
+
+
+def ask_brief(a):
+    return "%s（%s，%s）%s | %s%s" % (
+        a["id"], a["kind"], age_text(from_iso(a.get("since"))), a["question"],
+        "；".join("%s %s" % (k, clip(t, 60)) for k, t in zip(ASK_LETTERS, a["options"])),
+        " | 推荐 %s" % a["recommend"] if a.get("recommend") else "")
+
+
+def deliver_to_user(c, title, make_body, short, slug, plain_slug=None):
+    """把一封信推给用户并存进 inbox/user/。make_body(已推送没有) 返回正文。返回 (信的路径, 渠道数, 全部成功, 说明)。"""
+    cfg, cfg_err = load_watchdog_cfg(c)
+    ncfg = cfg.get("notify") or {}
+    chans = notify_channels(ncfg)
+    body = make_body(bool(chans))
     d = c / "inbox" / "user"
     d.mkdir(parents=True, exist_ok=True)
-    slug = re.sub(r"[^\w-]+", "-", args.title or args.kind).strip("-")[:30] or args.kind
     # 推送过的叫 -notify-，巡检不再当新信报；没推送的按普通信写，巡检会报给用户
-    name = "%s-%s%s.md" % (now().strftime("%Y%m%d-%H%M%S"), "notify-" if cmd else "", slug)
+    name = "%s-%s.md" % (now().strftime("%Y%m%d-%H%M%S"), "notify-" + slug if chans else plain_slug or slug)
     p = d / name
     n = 2
     while p.exists():
         p = d / name.replace(".md", "-%d.md" % n)
         n += 1
     p.write_text(body, encoding="utf-8")
-    if not cmd:
-        print("watchdog.json 没配通知渠道（notify.command / notify.channels）：只写了 %s（下次巡检会把它当新信报）%s" % (
-            p, "；配置有错：%s" % cfg_err if cfg_err else ""))
-        return
-    short = "%s｜%s" % (title, re.sub(r"\s+", " ", text))
+    if not chans:
+        return p, 0, True, "；配置有错：%s" % cfg_err if cfg_err else ""
     with FileLock(watchdog_dir(c) / "scan", wait=120, stale=600):
         st = load_watchdog_state(c)
         _, ok = push_channels(st, ncfg, {"title": title, "text": short[:3000], "body": body, "file": str(p), "count": "1",
-                                         "project": c.parent.name}, short[:500])
+                                         "project": c.parent.name}, short[:1500])
         write_atomic(watchdog_state_path(c), json.dumps(st, ensure_ascii=False, indent=1) + "\n")
-    if ok:
-        print("已推送：%s（%d 个渠道，存档 %s）" % (title, len(cmd), p))
-        return
-    print("有渠道推送失败：%s。已存 %s，下次巡检给失败的渠道补发" % (st["last_notify"]["msg"], p))
-    sys.exit(1)
+    return p, len(chans), ok, st["last_notify"]["msg"]
+
+
+def option_letter(a, x):
+    k = (x or "").strip().upper().rstrip(".、．")
+    if k not in ASK_LETTERS[:len(a["options"])] or len(k) != 1:
+        sys.exit("%s 的选项只有 %s（%s 不对）；用户说的不在选项里就只写 --text \"用户原话\"" % (
+            a["id"], "、".join(ASK_LETTERS[:len(a["options"])]), x))
+    return k
+
+
+def cmd_ask_new(c, a):
+    q = re.sub(r"\s+", " ", a.question).strip()
+    bg = (a.background or "").strip() or (read(Path(a.file)).strip() if a.file else "")
+    opts = [re.sub(r"^[A-Da-d][.、．:：)）]\s*", "", re.sub(r"\s+", " ", o).strip()) for o in a.option or []]
+    miss = [x for x, ok in (("问题", q), ("--background（为什么现在要定、已知情况）", bg), ("--why（为什么推荐它）", (a.why or "").strip())) if not ok]
+    if miss:
+        sys.exit("还缺：%s" % "、".join(miss))
+    if not 2 <= len(opts) <= len(ASK_LETTERS) or not all(opts):
+        sys.exit("给 2 到 %d 个选项（--option 写几次），一次只问一个问题；没有选项的事不用这个命令" % len(ASK_LETTERS))
+    long = [o for o in opts if len(o) > ASK_OPTION_MAX]
+    if long:
+        sys.exit("选项要一句话说清（最多 %d 字），细节放 --background：%s" % (ASK_OPTION_MAX, long[0][:60] + "…"))
+    who = a.sender or os.environ.get("COLLAB_AGENT") or coordinator_id(c) or "协调者"
+    x = {"question": q, "background": bg, "options": opts, "why": a.why.strip(), "recommender": "", "task": a.task or "",
+         "from": who, "time": iso(now()), "state": ASK_OPEN, "id": "Q-000"}
+    x["recommend"] = option_letter(x, a.recommend)
+    asks_dir(c).mkdir(exist_ok=True)
+    with FileLock(asks_dir(c) / "new", wait=30, stale=60):
+        olds = all_asks(c)
+        same = next((o for o in olds if o.get("state") == ASK_OPEN and o["question"] == q), None)
+        if same:
+            sys.exit("这个问题已经问过，还在等答复：%s（%s）。不要重复问" % (same["id"], age_text(from_iso(same["time"]))))
+        x["id"] = "Q-%03d" % (max([int(o["id"].split("-")[1]) for o in olds] or [0]) + 1)
+        save_ask(c, x)
+    detail = "\n".join(["- 谁问的：%s" % who] + (["- 任务：%s" % x["task"]] if x["task"] else []) + ["- 时间：%s" % fmt(now())])
+    title = "%s %s：%s" % (ASK_TITLE, x["id"], q)
+    p, n, ok, msg = deliver_to_user(
+        c, title, lambda pushed: ask_letter(x, "由 %s 用 collab.py ask 发出%s。" % (
+            who, "，已经推送" if pushed else "（没配通知渠道，只写了这封信）"), detail),
+        title + "｜" + "；".join(ask_card(x)), x["id"], "ask-" + x["id"])
+    x["letter"] = "inbox/user/" + p.name
+    save_ask(c, x)
+    print("已问用户 %s：%s" % (x["id"], q))
+    if not n:
+        print("watchdog.json 没配通知渠道：只写了 %s（下次巡检会报给用户）%s" % (p, msg))
+    elif ok:
+        print("已推送（%d 个渠道，存档 %s）" % (n, p))
+    else:
+        print("有渠道推送失败：%s。已存 %s，下次巡检给失败的渠道补发" % (msg, p))
+    print("用户回了以后：`collab.py ask answer %s <选项> --text \"用户原话\"`，再接着办；没回之前不要重复问，也不要替用户选。" % x["id"])
+    if n and not ok:
+        sys.exit(1)
+
+
+def cmd_ask_list(c, a):
+    items = open_asks(c)
+    print("\n".join("- " + ask_brief(x) for x in items) if items else "（没有在等用户拍板的事）")
+    if a.all:
+        done = [x for x in all_asks(c) if x.get("state") != ASK_OPEN]
+        if done:
+            print("\n已结束的追问（异议、讨论用 `dispute list --all`、`discuss list --all` 看）：")
+        for x in done:
+            print("- %s %s | %s%s" % (x["id"], x["question"], x["state"], "：" + x["answer"]["text"] if x.get("answer") else ""))
+
+
+def find_ask(c, aid):
+    x = next((x for x in open_asks(c) if x["id"].upper() == aid.upper()), None)
+    if x:
+        return x
+    x = next((x for x in all_asks(c) if x["id"].upper() == aid.upper()), None)
+    sys.exit("%s 已经「%s」%s" % (x["id"], x["state"], "：" + x["answer"]["text"] if x.get("answer") else "") if x else
+             "没有在等用户拍板的 %s（`ask list` 查看）" % aid)
+
+
+def cmd_ask_show(c, a):
+    x = next((dict(x, kind="追问") for x in all_asks(c) if x["id"].upper() == a.id.upper()), None) or find_ask(c, a.id)
+    print("# %s %s：%s\n" % (x["id"], x["kind"], x["question"]))
+    print("\n".join("- " + l for l in ask_card(x)))
+    if x.get("answer"):
+        print("\n已答复（%s，%s）：%s" % (x["answer"]["by"], fmt(from_iso(x["answer"]["time"])), x["answer"]["text"]))
+
+
+def cmd_ask_answer(c, a):
+    x = find_ask(c, a.id)
+    said = (a.text or "").strip() or (read(Path(a.file)).strip() if a.file else "")
+    if not a.option and not said:
+        sys.exit("写用户选了哪个（ask answer %s A），或用 --text 写用户原话" % x["id"])
+    k = option_letter(x, a.option) if a.option else ""
+    text = "选 %s（%s）%s" % (k, clip(x["options"][ASK_LETTERS.index(k)], ASK_OPTION_MAX), "；原话：" + said if said else "") if k else said
+    ns = argparse.Namespace(id=x["id"], text=text, file=None, source=a.source, by=a.by, no_decision=a.no_decision)
+    if x["kind"] == "异议仲裁":
+        ns.side, ns.recorder = {"A": "worker", "B": "coordinator"}.get(k, "other"), None
+        return cmd_dispute_rule(c, ns)
+    if x["kind"] != "追问":
+        return cmd_discuss_rule(c, ns)
+    with FileLock(asks_dir(c) / "new", wait=30, stale=60):
+        cur = json.loads(read(asks_dir(c) / (x["id"] + ".json")))
+        if cur["state"] != ASK_OPEN:
+            sys.exit("%s 已经「%s」" % (cur["id"], cur["state"]))
+        who = a.by or "用户"
+        cur.update(state=ASK_DONE, answer={"option": k, "text": text, "by": who, "source": a.source or "", "time": iso(now())})
+        if not a.no_decision:
+            cur["decision"] = append_decision(c, [
+                "%s %s" % (fmt(now()), who), "%s：%s" % (cur["question"], text),
+                "%s 的追问 %s%s" % (cur["from"], cur["id"], "，适用于 " + cur["task"] if cur.get("task") else ""),
+                "asks/%s.json%s" % (cur["id"], "；" + a.source if a.source else ""), "有效"])
+            print("已写入 DECISIONS.md：%s" % cur["decision"])
+        save_ask(c, cur)
+    print("已记录 %s：%s。按这个接着办；选项不等于批准卡片里没写明的不可撤销操作。" % (cur["id"], text))
+
+
+def cmd_ask_cancel(c, a):
+    with FileLock(asks_dir(c) / "new", wait=30, stale=60):
+        x = next((x for x in all_asks(c) if x["id"].upper() == a.id.upper()), None)
+        if not x or x["state"] != ASK_OPEN:
+            sys.exit("%s 不是在等答复的追问（异议用 `dispute reply --action withdraw`，讨论用 `discuss rule`）" % a.id)
+        x.update(state=ASK_CANCELLED, cancel_reason=a.reason or "", cancelled=iso(now()))
+        save_ask(c, x)
+    print("已取消 %s，不再等答复。" % x["id"])
+
+
+def ask_parser():
+    ap = argparse.ArgumentParser(prog="collab.py ask", description="请用户拍板（3.9.0）：一次一个问题，附背景、选项、推荐项。"
+                                 "`ask \"问题\" ...` 等同 `ask new ...`")
+    sub = ap.add_subparsers(dest="verb", required=True)
+    p = sub.add_parser("new", help="问用户一个问题（默认动作）：推送并存进 inbox/user/")
+    p.add_argument("question", help="一句话问题，只问一件事")
+    p.add_argument("--background", help="背景：为什么现在要定、已知情况（也可以 --file）")
+    p.add_argument("--file", help="背景写在文件里时给路径（UTF-8）")
+    p.add_argument("--option", action="append", metavar="选项", help="一个选项，一句话说清做什么、代价是什么；写 2 到 4 次，按顺序是 A、B、C、D")
+    p.add_argument("--recommend", required=True, metavar="A", help="推荐哪个选项")
+    p.add_argument("--why", help="为什么推荐它")
+    p.add_argument("--task", help="相关任务 ID")
+    p.add_argument("--from", dest="sender", default="", help="谁问的（默认 COLLAB_AGENT 或协调者 ID）")
+    p = sub.add_parser("list", help="所有在等用户拍板的事：追问、异议仲裁、讨论（--all 含已结束的追问）")
+    p.add_argument("--all", action="store_true")
+    p = sub.add_parser("show", help="看一张卡片")
+    p.add_argument("id")
+    p = sub.add_parser("answer", help="记下用户的答复，写进 DECISIONS.md；Q-、OBJ-、DSC- 编号都行")
+    p.add_argument("id")
+    p.add_argument("option", nargs="?", help="用户选的选项（A、B……）；不在选项里就不写，只用 --text")
+    p.add_argument("--text", help="用户原话")
+    p.add_argument("--file")
+    p.add_argument("--source", help="出处，如「飞书 2026-12-22 12:00」")
+    p.add_argument("--by", help="拍板人（默认「用户」）")
+    p.add_argument("--no-decision", action="store_true", help="不写 DECISIONS.md")
+    p = sub.add_parser("cancel", help="问题不用问了")
+    p.add_argument("id")
+    p.add_argument("--reason", default="")
+    return ap
+
+
+def cmd_ask(c, args):
+    rest = list(args.rest or [])
+    if rest and rest[0] not in ASK_VERBS and rest[0] not in ("-h", "--help"):
+        rest.insert(0, "new")
+    a = ask_parser().parse_args(rest)
+    {"new": cmd_ask_new, "list": cmd_ask_list, "show": cmd_ask_show, "answer": cmd_ask_answer, "cancel": cmd_ask_cancel}[a.verb](c, a)
 
 
 # ---------- 群聊讨论（discuss，3.7.0）----------
@@ -5680,7 +6293,7 @@ DS_OPEN = (DS_NEW, DS_RUNNING, DS_PAUSED)
 DS_NEED_USER = (DS_AGREED, DS_WAIT_USER)
 DISCUSS_SAFE = ("show", "list")   # 讨论里的 Agent（COLLAB_DISCUSS）能跑的 discuss 子命令
 # 讨论里的 Agent 不能跑的命令（防递归、防派活、防改共享状态）；status、runs、related、version、prompt 等只读命令照常
-DISCUSS_BLOCKED = ("launch", "retry", "abort", "verify", "lock", "unlock", "init", "dispute", "adhoc", "steer", "wake",
+DISCUSS_BLOCKED = ("launch", "retry", "followup", "ask", "abort", "verify", "lock", "unlock", "init", "dispute", "adhoc", "steer", "wake",
                    "notify", "watch", "_supervise")
 
 DISCUSS_PROMPT = """你是 `{agent}`，在参加讨论 {id}「{title}」（项目 {project}，根目录 `{root}`）。成员：{members}。现在是第 {round}/{rounds} 轮{blind}。
@@ -5699,7 +6312,7 @@ DISCUSS_PROMPT = """你是 `{agent}`，在参加讨论 {id}「{title}」（项�
 立场：同意 / 补充 / 反对（三选一）
 发言>>>
 
-立场的意思：同意 = 赞成目前的主流方案、没有新意见，可以收尾；补充 = 基本赞成，但有需要采纳的修改或补充；反对 = 有根本分歧，必须写清理由和你的替代方案。{stance_note}
+立场的意思：同意 = 赞成目前的主流方案、没有新意见，可以收尾；补充 = 基本赞成，但有需要采纳的修改或补充；反对 = 有根本分歧，必须写清理由和你的替代方案。{stance_note}{mention_note}
 """
 
 DISCUSS_SUMMARY_PROMPT = """你是 `{agent}`，讨论 {id}「{title}」的总结人（项目 {project}，根目录 `{root}`）。讨论已经结束：{why}。
@@ -5715,9 +6328,12 @@ DISCUSS_SUMMARY_PROMPT = """你是 `{agent}`，讨论 {id}「{title}」的总结
 ## 分歧
 （还没谈拢的点：各方立场、可选项、你的建议；没有就写「无」）
 ## 需要用户拍板
-（要用户决定或确认的事）
+问题：（只问一件最关键的事，一句话；用户多半在手机上看，要不看全文也能懂）
+A. （选项：做什么、代价是什么，一句话）
+B. （选项；一共 2 到 4 个，各方还没谈拢的方案都要列进来；大家已经同意的，A 写按结论做，B 写最值得考虑的另一种做法）
+推荐：（选项字母），理由：（一句话）
 ## 建议的下一步
-（可以拆成哪些任务、建议谁做；只是建议，不要派活）
+（可以拆成哪些任务、建议谁做；别的要用户定的小事也列在这里，之后再一件一件问；只是建议，不要派活）
 总结>>>
 """
 
@@ -5882,6 +6498,45 @@ def discuss_reply(c, row, tag):
     return log.strip()[-DISCUSS_TAIL:], False
 
 
+def discuss_mentions(d, text, author=""):
+    """发言或插话里 @ 了哪些成员（按出现顺序，去重，不含自己）。代码块、行内代码、引用行里的不算。"""
+    ids = {m["agent"].lower(): m["agent"] for m in d["members"]}
+    text = re.sub(r"```.*?(```|\Z)|`[^`\n]*`", " ", text or "", flags=re.S)
+    text = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith(">"))
+    pat = r"(?<![A-Za-z0-9_.@＠-])[@＠](%s)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])" % "|".join(
+        re.escape(k) for k in sorted(ids, key=len, reverse=True))   # 长的在前：codex-a 不能认成 codex
+    hit = [ids.get(x.lower()) for x in re.findall(pat, text, re.I)]
+    return [x for x in dict.fromkeys(hit) if x and x != author]
+
+
+def discuss_calls(d):
+    """还没回应的点名：{成员: [点他名的记录编号]}，按该谁先说排好。
+    最近一条点名先回应，同一条里按 @ 的顺序；被点名后发过言就算回应过。第 1 轮（背靠背）发言里的 @ 不算，插话里的都算。
+    只看记录推出来，不另存队列，断点续跑结果一样。"""
+    ents = d.get("entries") or []
+    last = {}
+    for e in ents:
+        if e["kind"] == "turn":
+            last[e["agent"]] = max(last.get(e["agent"], 0), e["n"])
+    calls = {}
+    for e in reversed(ents):
+        if e["kind"] == "say" or (e["kind"] == "turn" and e["round"] >= 2):
+            for a in discuss_mentions(d, e["text"], e.get("agent", "")):
+                if e["n"] > last.get(a, 0):
+                    calls.setdefault(a, []).insert(0, e["n"])
+    return calls
+
+
+def discuss_next(d, todo):
+    """这一轮还没发言的人里，下一个叫谁：第 2 轮起被 @ 的先来，没人被 @ 就按成员顺序。每人每轮还是只发一条。"""
+    if d["round"] >= 2:
+        for a in discuss_calls(d):
+            for m in todo:
+                if m["agent"] == a:
+                    return m
+    return todo[0]
+
+
 def discuss_session(c, d, m):
     """这位成员上次发言的会话（同讨论、同 Agent、同平台）；账号组每次可能换账号，不续接。"""
     try:
@@ -5908,6 +6563,10 @@ def discuss_prompt(c, d, m, session):
         read_hint = "你的会话续上了：先读群聊记录里 #%d 以后的新发言（#%d 及以前的你已经看过）。" % (seen, seen)
     else:
         read_hint = "先把群聊记录从头读一遍。"
+    called = discuss_calls(d).get(m["agent"]) if rnd >= 2 else None
+    if called:
+        read_hint += "%s 里点名（@）了你：先回应那里问你的事，再说别的。" % "、".join("#%d" % n for n in called)
+    others = "、".join("@" + x["agent"] for x in d["members"] if x["agent"] != m["agent"])
     return DISCUSS_PROMPT.format(
         agent=m["agent"], id=d["id"], title=d["title"], project=c.parent.name, root=c.parent,
         members="、".join(member_text(x) for x in d["members"]), round=rnd, rounds=d["rounds"],
@@ -5915,6 +6574,8 @@ def discuss_prompt(c, d, m, session):
         chat=discuss_dir(c, d["id"]) / "chat.md", topic=discuss_dir(c, d["id"]) / "topic.md", read_hint=read_hint,
         what="你的方案：怎么做、为什么、主要风险和取舍" if rnd == 1 else
              "对别人方案的意见（同意什么、哪里有问题、依据），以及你现在的方案（可以改）",
+        mention_note="\n6. 想让某个人下一个先回应，就在发言里直接写 @他的ID（可以 @ 的：%s），写清要他回答什么。每人每轮只发一条：他这一轮已经说过的话，"
+                     "下一轮先轮到他。没有要问的就不要 @。" % others if rnd >= 2 else "",
         stance_note="第 1 轮还没有主流方案，立场写「补充」，有根本顾虑的写「反对」。" if rnd == 1 else
                     ("这是最后一轮，还有根本分歧就写「反对」，会交用户仲裁。" if rnd >= d["rounds"] else ""))
 
@@ -6011,22 +6672,57 @@ def discuss_round_end(d):
         d["round"] = rnd + 1
 
 
+def discuss_ask(d, summary):
+    """讨论的确认 / 仲裁卡片：优先用总结人在「需要用户拍板」里写的问题、选项、推荐；没按格式写就按最后一轮的立场列选项。"""
+    base = {"id": d["id"], "background": "%s 讨论「%s」：%s。" % ("、".join(m["agent"] for m in d["members"]), d["title"], d.get("why", ""))}
+    m = re.search(r"^#+\s*需要用户拍板\s*$(.*?)(?=^#+\s|\Z)", summary or "", re.M | re.S)
+    q, opts, rec, why = "", [], "", ""
+    for line in (m.group(1) if m else "").splitlines():
+        t = re.sub(r"\*\*", "", line).strip().lstrip("-*• ").strip()
+        x = re.match(r"^问题\s*[:：]\s*(.+)$", t)
+        if x:
+            q = x.group(1).strip()
+            continue
+        x = re.match(r"^([A-D])\s*[.、．:：)）]\s*(.+)$", t)
+        if x and len(opts) < len(ASK_LETTERS) and x.group(1) == ASK_LETTERS[len(opts)]:
+            opts.append(x.group(2).strip())
+            continue
+        x = re.match(r"^推荐\s*[:：]\s*(?:选项|选)?\s*([A-D])(?![A-Za-z])\W*(?:理由\s*[:：])?\s*(.*)$", t)
+        if x:
+            rec, why = x.group(1), x.group(2).strip()
+    if q and len(opts) >= 2:
+        if rec not in ASK_LETTERS[:len(opts)]:
+            rec = ""
+        return dict(base, question=q, options=opts, recommend=rec, recommender="总结人" if rec else "",
+                    why=why if rec else "总结人没给推荐，看总结里的分歧")
+    if d.get("outcome") == "agreed":
+        return dict(base, question="讨论「%s」有了结论，按它做吗？" % d["title"], options=["同意，按总结里的结论做", "先不做，要改（直接说怎么改）"],
+                    recommend="A", recommender="", why=d.get("why") or "没有人反对")
+    last = max([e["round"] for e in d.get("entries") or [] if e["kind"] == "turn"] or [1])
+    turns = round_turns(d, last)
+    yes, no = [e["agent"] for e in turns if e.get("stance") != "反对"], [e["agent"] for e in turns if e.get("stance") == "反对"]
+    opts = (["按 %s 支持的方案做" % "、".join(yes)] if yes else []) + ["按 %s 的替代方案做" % x for x in no]
+    if len(opts) < 2:
+        opts.append("都先不做，换个方向再讨论")
+    return dict(base, question="讨论「%s」没谈拢，按哪个方案做？" % d["title"], options=opts[:len(ASK_LETTERS)],
+                recommend="A" if len(yes) > len(no) else "", recommender="",
+                why="最后一轮 %d 人支持、%d 人反对" % (len(yes), len(no)) if len(yes) > len(no) else "总结人没给推荐，看总结里的分歧")
+
+
 def discuss_letter(c, d):
     """讨论结束，写信给用户（巡检会把它当新信推送）。"""
     box = c / "inbox" / "user"
     box.mkdir(parents=True, exist_ok=True)
     p = box / ("%s-discuss-%s-%s.md" % (now().strftime("%Y%m%d-%H%M%S"), d["id"], d["state"]))
     summary = read(discuss_dir(c, d["id"]) / "summary.md").strip()
-    need = ("讨论有了结论，请确认：同意就告诉协调者，由协调者记下来（`discuss rule %s --text \"你的原话\"`）再按结论派活；"
-            "不同意或要改，直接说怎么改。" % d["id"]) if d["state"] == DS_AGREED else \
-        ("讨论没谈拢，请拍板：看下面的分歧和选项，告诉协调者你选哪个，由协调者记下来"
-         "（`discuss rule %s --text \"你的原话\"`，会写进 DECISIONS.md）。" % d["id"])
-    body = ["# 讨论 %s %s：%s" % (d["id"], d["state"], d["title"]), "",
-            "- 发件人：collab.py discuss", "- 时间：%s" % fmt(now()),
+    body = ask_letter(d["ask"], "由 collab.py discuss 写入。讨论%s。Agent 的结论只是建议，你说了才算。" % (
+        "有了结论，请确认" if d["state"] == DS_AGREED else "没谈拢，请拍板"), "\n".join([
+            "- 讨论：%s「%s」，%s" % (d["id"], d["title"], d["state"]), "- 时间：%s" % fmt(now()),
             "- 成员：%s" % "、".join(member_text(m) for m in d["members"]),
-            "- 为什么结束：%s" % d.get("why", ""), "- 完整记录：`.collab/discuss/%s/chat.md`" % d["id"], "",
-            "## 需要你做什么", "", need, "", summary, ""]
-    p.write_text("\n".join(body), encoding="utf-8")
+            "- 为什么结束：%s" % d.get("why", ""), "- 完整记录：`.collab/discuss/%s/chat.md`" % d["id"],
+            "- 你回了以后，协调者用 `collab.py ask answer %s <选项> --text \"你的原话\"`（等同 `discuss rule`）记下，写进 DECISIONS.md，再按它派活" % d["id"],
+            "", summary]))
+    p.write_text(body, encoding="utf-8")
     return p
 
 
@@ -6051,6 +6747,7 @@ def discuss_finish_summary(c, d, echo):
     def fin(x):
         add_discuss_entry(x, "summary", body, agent=m["agent"], platform=m["platform"], run_id=row.get("run_id"), note=note)
         x["summary_file"] = "summary.md"
+        x["ask"] = discuss_ask(x, body)
         if failed and row.get("outcome") in ("quota", "launch_failed"):
             x.update(state=DS_PAUSED, reason="总结人没写成（%s），`discuss run %s` 重写总结" % (
                 OUTCOME_TEXT.get(row.get("outcome"), row.get("outcome")), x["id"]))
@@ -6274,7 +6971,10 @@ def discuss_run(c, did, echo=True):
                     print("讨论 %s 暂停：%s" % (did, d["reason"]))
                     return
                 continue
-            discuss_turn(c, d, todo[0], echo)
+            nxt = discuss_next(d, todo)
+            if nxt is not todo[0]:
+                print("%s 被点名（@），先发言" % nxt["agent"])
+            discuss_turn(c, d, nxt, echo)
     finally:
         el = spent + time.time() - t0
 
@@ -6566,7 +7266,7 @@ def scan_discussions(c):
 
 # ---------- init ----------
 
-KEEP_EMPTY = {"progress", "locks", "comms", "dispatch", "results", "inbox", "runs", "checks", "disputes", "steer", "discuss"}
+KEEP_EMPTY = {"progress", "locks", "comms", "dispatch", "results", "inbox", "runs", "checks", "disputes", "steer", "discuss", "asks"}
 
 
 def cmd_init(c, args):
@@ -6587,7 +7287,7 @@ def cmd_init(c, args):
                      and not n.lower().startswith("example")}
             if top == "inbox":
                 skip |= {n for n in names if (Path(d) / n).is_dir() and n not in ("coordinator", "user")}
-            elif top in ("runs", "results", "progress", "dispatch", "comms", "locks", "checks", "disputes", "steer", "discuss"):
+            elif top in ("runs", "results", "progress", "dispatch", "comms", "locks", "checks", "disputes", "steer", "discuss", "asks"):
                 skip |= {n for n in names if (Path(d) / n).is_dir()}
         return skip
 
@@ -6655,7 +7355,7 @@ def main():
                    help="在 <仓库>-worktrees/<任务>-<ID> 开独立 git worktree（分支 collab/<任务>-<ID>）里运行，适合并行写")
     p.add_argument("--root", help="项目根目录（默认 .collab 的上级目录）")
     p.add_argument("--force", action="store_true",
-                   help="该任务有未结异议（待协调者回应 / 待用户仲裁）或有看门狗在管时也照派")
+                   help="该任务有未结异议（待协调者回应 / 待用户仲裁）、前置没通过或有看门狗在管时也照派")
     p.add_argument("--watch", action="store_true",
                    help="看门狗：意外中断（进程退出没做完、进度长时间不动）自动续跑，额度用完等到点再续，"
                         "连续没进展超过 --max-retries 次就写信给用户后停。一般和 --background 一起用")
@@ -6720,6 +7420,15 @@ def main():
     p.add_argument("--force", action="store_true",
                    help="跳过账本检查（额度未重置、登录失效、已续跑过、同任务正在跑），确认情况后才用")
     add_run_opts(p)
+    p = sub.add_parser("followup", help="完工后追加（3.9.0）：给已经做完的 Agent 发新要求，接着它原来的会话再跑一轮；运行中的用 steer")
+    p.add_argument("target", help="任务ID 或运行ID（取这个任务、这个 Agent 最近一次运行）")
+    p.add_argument("text", nargs="*", help="追加的要求")
+    p.add_argument("--file", help="要求写在文件里时给路径（UTF-8）")
+    p.add_argument("--from", dest="sender", help="谁提的（默认取环境变量 COLLAB_STEER_FROM，再没有是「用户」；协调者写自己的 ID）")
+    p.add_argument("--agent", help="任务有几个 Agent 做过时指定")
+    p.add_argument("--platform", help="换平台做（默认同上次；换了就续接不了会话，会新开）")
+    p.add_argument("--force", action="store_true", help="上次没正常结束、人工中止过、额度没重置等情况下也追加")
+    add_run_opts(p)
     p = sub.add_parser("verify", help="跑验收合约 checks/<任务>.json，结果 verified / refuted / unverified")
     p.add_argument("task")
     p.add_argument("--run", help="对照哪次运行（默认该任务最近一次 launch），用于受保护文件和 diff_policy 的基线")
@@ -6742,6 +7451,9 @@ def main():
     p = sub.add_parser("related", help="找相关任务和它们进度里留下的要点（结论、坑、阻塞），派活前查重、开工前参考")
     p.add_argument("task", nargs="?")
     p.add_argument("--text", help="不给任务 ID 时，用一段任务描述去找")
+    p = sub.add_parser("deps", help="任务依赖（3.9.0）：看各任务的前置通过没有、哪些可以派；--ready 只列现在可以派的")
+    p.add_argument("task", nargs="?")
+    p.add_argument("--ready", action="store_true", help="只列前置都通过、还没开工的")
     p = sub.add_parser("dispute", help="异议：工作者对指令提意见，协调者回应，谈不拢交用户仲裁")
     dsub = p.add_subparsers(dest="dcmd", required=True)
     q = dsub.add_parser("open", help="工作者提异议")
@@ -6765,6 +7477,8 @@ def main():
     q.add_argument("--as", dest="by")
     q.add_argument("--text", help="为什么要用户来定")
     q.add_argument("--file")
+    q.add_argument("--recommend", choices=("worker", "coordinator"), help="给用户的推荐项（默认取协调者的回应，协调者没回应过就取工作者的建议）")
+    q.add_argument("--why", help="为什么推荐它")
     q = dsub.add_parser("rule", help="记录用户的裁决（协调者代记，--text 写用户原话），并写入 DECISIONS.md")
     q.add_argument("id")
     q.add_argument("--side", required=True, choices=list(RULE_SIDES), help="worker=支持工作者，coordinator=支持协调者，other=另定方案")
@@ -6784,6 +7498,9 @@ def main():
     p.add_argument("rest", nargs=argparse.REMAINDER)
     p = sub.add_parser("steer", help="插话信箱：steer <运行ID或任务ID> \"内容\" 给运行中的 Agent 补充要求；check / ack / list / show，"
                                      "`steer -h` 看细节", add_help=False)
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p = sub.add_parser("ask", help="请用户拍板（3.9.0）：ask \"问题\" --background ... --option ... --option ... --recommend A --why ...；"
+                                   "list / show / answer / cancel，`ask -h` 看细节", add_help=False)
     p.add_argument("rest", nargs=argparse.REMAINDER)
     p = sub.add_parser("discuss", help="群聊讨论（3.7.0）：discuss new \"议题\" --members codex@codex,claude@claude --run；"
                                        "run / say / stop / show / list / rule，`discuss -h` 看细节", add_help=False)
@@ -6806,7 +7523,7 @@ def main():
         if argv[i].startswith("--collab="):
             i += 1
             continue
-        if argv[i] in ("adhoc", "steer", "discuss"):
+        if argv[i] in ("adhoc", "steer", "ask", "discuss"):
             argv, rest = argv[:i + 1], argv[i + 1:]
         break
     args = ap.parse_args(argv)
@@ -6815,10 +7532,10 @@ def main():
     c = find_collab(args.collab)
     if os.environ.get("COLLAB_DISCUSS") and args.cmd in DISCUSS_BLOCKED:
         sys.exit("你在讨论 %s 里发言（COLLAB_DISCUSS）：只能读、只能发言，不能跑 %s" % (os.environ["COLLAB_DISCUSS"], args.cmd))
-    {"status": cmd_status, "prompt": cmd_prompt, "launch": cmd_launch, "runs": cmd_runs, "retry": cmd_retry,
+    {"status": cmd_status, "prompt": cmd_prompt, "launch": cmd_launch, "runs": cmd_runs, "retry": cmd_retry, "followup": cmd_followup,
      "verify": cmd_verify, "lock": cmd_lock, "unlock": cmd_unlock, "init": cmd_init, "abort": cmd_abort,
-     "version": cmd_version, "access": cmd_access, "related": cmd_related, "dispute": cmd_dispute, "watch": cmd_watch, "adhoc": cmd_adhoc,
-     "steer": cmd_steer, "wake": cmd_wake, "notify": cmd_notify, "discuss": cmd_discuss,
+     "version": cmd_version, "access": cmd_access, "related": cmd_related, "deps": cmd_deps, "dispute": cmd_dispute, "watch": cmd_watch, "adhoc": cmd_adhoc,
+     "steer": cmd_steer, "wake": cmd_wake, "notify": cmd_notify, "ask": cmd_ask, "discuss": cmd_discuss,
      "_supervise": cmd_supervise}[args.cmd](c, args)
 
 

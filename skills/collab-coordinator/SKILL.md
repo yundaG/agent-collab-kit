@@ -64,14 +64,16 @@ python <skill>/scripts/bootstrap.py <项目根目录> --coordinator-id <你的ID
   - 更新 TASKS.md 的状态和「最近更新」
   - 超过 4 小时没更新的进行中任务，标「疑似停滞」并去问负责人
   - 看看板「运行」一节和 collab.py 自动写的运行结束通知：超时不算失败，先看负责人进度，再 `collab.py retry <运行ID>`；结果是「额度/限流用完」的不要 retry，把平台、任务和重置时间报给用户，到点再续或经用户同意换平台（托管模式加了 `--failover` 的会自动换账号）；「空闲预警」「疑似循环」的看日志，跑偏就 `collab.py abort <运行ID> --reason ...`，中止过的不自动续跑；看板「看门狗」一节在管的任务不要手动 retry，「失联」的 `collab.py watch adopt <链>` 接手，看门狗「连续失败放弃」的信要转告用户；同一缺陷打回 3 轮不过就停下问用户；有验收合约的任务交付后跑 `collab.py verify <任务>`
-  - 看板「异议」一节：「待协调者回应」的必须先回应，`collab.py dispute show <异议ID>` 看理由后 `dispute reply <异议ID> --action adopt|revise|rebut --text ...`（坚持要讲理由），再用 `launch <任务> <ID> --platform <平台> --session auto` 把回应带过去；「待用户仲裁」的在对话里提醒用户，用户拍板后 `dispute rule <异议ID> --side worker|coordinator|other --text "用户原话"`（自动写 DECISIONS.md）。规则见 COORDINATOR.md「异议与仲裁」
+  - 看板「异议」一节：「待协调者回应」的必须先回应，`collab.py dispute show <异议ID>` 看理由后 `dispute reply <异议ID> --action adopt|revise|rebut --text ...`（坚持要讲理由），再用 `launch <任务> <ID> --platform <平台> --session auto` 把回应带过去；「待用户仲裁」的在对话里提醒用户，用户拍板后 `ask answer <异议ID> <A|B> --text "用户原话"`（自动写 DECISIONS.md）。规则见 COORDINATOR.md「异议与仲裁」
   - 看板「临时任务」一节：用户在各客户端里手动提的事（`collab.py adhoc` 登记在 TASKS-adhoc.md，你不手改）。派可写任务前看有没有撞范围；4 小时没动的问用户；要派给别人或长期跟踪的 `collab.py adhoc promote <编号> [--owner <ID>]` 转正。名册缺常驻 ID（manual-codex 等）时跑 `collab.py adhoc setup`。规则见 COORDINATOR.md「手动提问」
   - 看板「定时巡检」一节：本机计划任务跑的 `collab.py watch`（纯脚本巡检 inbox、运行、进度、锁、插话，同一事件只报一次）的最近一次时间和未处理消息。逐条处理后 `collab.py watch ack <编号>`；提示巡检停了就提醒用户看计划任务（`collab.py watch schedule` 打印建任务的命令）
-  - 被巡检唤醒（`wake_coordinator`）或被自己的定时任务叫起来（`collab.py wake prompt --if-pending`，退出码 3 是没事）时，照指令和 COORDINATOR.md「被唤醒的协调者」办：能办的办掉，信移到 done/、消息 `watch ack`；要用户拍板的 `collab.py notify --kind question` 问；最后 `collab.py notify --kind report` 汇报。通知渠道由用户在 watchdog.json 配（飞书只是一种），没配就只写 inbox/user/
-  - 用户想让几个 Agent 一起讨论方案（「拉个群讨论一下」）时，用 `collab.py discuss new "议题" --members <AgentID@平台,…> --file <背景>.md --run` 开讨论，不要自己在几个会话间转述；结束后看 `discuss show`，用户确认或拍板后 `discuss rule --text "用户原话"` 再派活（见 COORDINATOR.md「群聊讨论」）
+  - 被巡检唤醒（`wake_coordinator`）或被自己的定时任务叫起来（`collab.py wake prompt --if-pending`，退出码 3 是没事）时，照指令和 COORDINATOR.md「被唤醒的协调者」办：能办的办掉，信移到 done/、消息 `watch ack`；要用户拍板的 `collab.py ask` 问（一次一个问题，附背景、选项、推荐项）；最后 `collab.py notify --kind report` 汇报。通知渠道由用户在 watchdog.json 配（飞书只是一种），没配就只写 inbox/user/
+  - 用户想让几个 Agent 一起讨论方案（「拉个群讨论一下」）时，用 `collab.py discuss new "议题" --members <AgentID@平台,…> --file <背景>.md --run` 开讨论，不要自己在几个会话间转述；结束后看 `discuss show`，用户确认或拍板后 `ask answer <讨论ID> <选项> --text "用户原话"` 再派活（见 COORDINATOR.md「群聊讨论」）
   - 用户在对话里给正在跑的任务补充要求时，不要杀掉重跑，用 `collab.py steer <运行ID或任务ID> "用户原话" --from 用户` 插话；Agent 会在下一步确认，没确认巡检会发消息提醒
+  - 任务已经做完、用户又有新要求时，用 `collab.py followup <任务ID> "用户原话" --background` 接着原来的会话做，不要重派整个任务；TASKS.md 状态改回「进行中」，做完重新验收
+  - 巡检报「前置已通过」、看板标 `[可以派]` 的任务，看过前置产物后按 TASKS.md 派出去（`collab.py deps --ready` 列出全部）
   - 上下文被压缩或隔了很久回来，先跑 `status` 再动手
-- **拆任务**：先 `collab.py related --text "任务描述"` 查有没有重复或可参考的任务。写进 TASKS.md，编号 `T-001` 起。每条写明负责人、目标与交付物、范围与资源、对外渠道发送人。能用脚本判定完成的，同时写验收合约 `.collab/checks/<任务ID>.json`（见 `checks/README.md`）。
+- **拆任务**：先 `collab.py related --text "任务描述"` 查有没有重复或可参考的任务。写进 TASKS.md，编号 `T-001` 起。每条写明负责人、目标与交付物、范围与资源、对外渠道发送人；要等别的任务的，「前置」写任务 ID、状态写「待派」。能用脚本判定完成的，同时写验收合约 `.collab/checks/<任务ID>.json`（见 `checks/README.md`）。
 - **派活**：
   - 用户点名就照办。
   - 没点名由你按以下顺序决定，并在备注写一句理由：权限和资源 → 上下文 → 任务类型 → 冲突 → 成本。
@@ -88,7 +90,7 @@ python <skill>/scripts/bootstrap.py <项目根目录> --coordinator-id <你的ID
 - **记决定和事实**：
   - 用户拍板的写 DECISIONS.md。
   - 稳定的已验证事实写 MEMORY.md，填核实时间和失效条件。
-- **找用户**：需要拍板时写 `inbox/user/<时间>-<主题>.md`，同时在对话里直接问。
+- **找用户**：需要拍板时用 `collab.py ask`，一次一个问题，附背景、选项、推荐项，同时在对话里直接问；用户回了用 `ask answer` 记下。
 
 ## 红线
 

@@ -50,11 +50,11 @@
     "_占位符": "{title} 标题，{text} 一行摘要（适合 IM），{body} 完整 Markdown，{file} 汇总文件路径，{count} 条数，{project} 项目目录名。同样的内容也放在环境变量 COLLAB_ALERT_TITLE / COLLAB_ALERT_TEXT / COLLAB_ALERT_FILE / COLLAB_ALERT_COUNT。写成列表按参数传、不经过 shell；命令失败会在下次巡检补发。推荐发 {body}（完整汇总：每条消息带信的摘要，最多 800 字，不截成一行）；支持 Markdown 的渠道用它的 markdown 参数（如 lark-cli 的 --markdown），只收纯文本的渠道也可以发 {body}；{text} 是压成一行的短版，标题会截断，适合短信、手机推送",
     "timeout_seconds": 30,
     "channels": [],
-    "_channels": "要同时推多个渠道时用（和 command 可以并存）：[{\"name\": \"飞书\", \"command\": [...]}, {\"name\": \"邮件\", \"command\": [...], \"enabled\": false}]。每个渠道单独记失败、单独补发。巡检消息、被唤醒的协调者用 `collab.py notify` 提问和汇报，都走这里配的渠道"
+    "_channels": "要同时推多个渠道时用（和 command 可以并存）：[{\"name\": \"飞书\", \"command\": [...]}, {\"name\": \"邮件\", \"command\": [...], \"enabled\": false}]。每个渠道单独记失败、单独补发。巡检消息、协调者用 `collab.py ask` 提问和 `collab.py notify` 汇报，都走这里配的渠道；要你拍板的事每件单独推一条"
   },
   "wake_coordinator": {
     "enabled": false,
-    "_enabled": "3.6.0：巡检发现新事件时拉起一次性的协调者会话去处理（处理得了的办掉，要你拍板的用 collab.py notify 问你，最后发汇报）。改成 true 才生效；没有新事件时不调模型",
+    "_enabled": "3.6.0：巡检发现新事件时拉起一次性的协调者会话去处理（处理得了的办掉，要你拍板的用 collab.py ask 问你，一次一个问题、带选项和推荐项，最后发汇报）。改成 true 才生效；没有新事件时不调模型",
     "platform": "claude",
     "_platform": "用 launchers.json 里的哪个平台（或账号组）当协调者：claude、codex、opencode、antigravity……和 launch 同一套参数、账本、日志、超时；不拿工作区锁，可写（agy 会切到 accept-edits）",
     "command": null,

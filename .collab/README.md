@@ -23,8 +23,9 @@
 | [disputes/](disputes/README.md) | 工作者对指令的异议、协调者回应、用户裁决（`collab.py dispute` 写） | collab.py |
 | [steer/](steer/README.md) | 插话信箱：运行中给 Agent 补充要求（`collab.py steer` 写） | collab.py |
 | [discuss/](discuss/README.md) | 群聊讨论：几个 Agent 轮流发言讨论一个方案，谈不拢交用户拍板（`collab.py discuss` 写） | collab.py |
+| [asks/](asks/README.md) | 请用户拍板的问题和答复：一次一个问题，附背景、选项、推荐项（`collab.py ask` 写） | collab.py |
 | `watchdog.example.json` | 定时巡检配置模板（复制为 watchdog.json 后改：通知渠道、每任务阈值、自动续跑、唤醒协调者） | 用户 |
 | [runs/](runs/README.md) | 运行账本、日志（launch / retry / verify 自动写） | collab.py |
 | [templates/](templates/) | 进度、锁、消息、开工指令模板 | — |
 
-一眼看全局：`python .collab/scripts/collab.py status`。看最近的运行：`python .collab/scripts/collab.py runs --since 24h`。找相关任务和它们留下的要点：`python .collab/scripts/collab.py related T-001`。定时巡检（计划任务每 5 分钟跑，纯脚本）：`python .collab/scripts/collab.py watch`，建计划任务 `watch schedule --install`；有新事件时唤醒协调者在 watchdog.json 配 `wake_coordinator`，看状态 `collab.py wake`。给运行中的 Agent 插话：`python .collab/scripts/collab.py steer <运行ID> "补充要求"`。让几个 Agent 一起讨论方案：`python .collab/scripts/collab.py discuss new "议题" --members codex@codex,claude@claude --run`（见 [discuss/](discuss/README.md)）。客户端收到没有开工指令的手动请求：`python .collab/scripts/collab.py adhoc "<描述>" --id manual-<客户端>`（见 AGENTS.md「手动请求」）。
+一眼看全局：`python .collab/scripts/collab.py status`。看最近的运行：`python .collab/scripts/collab.py runs --since 24h`。找相关任务和它们留下的要点：`python .collab/scripts/collab.py related T-001`。定时巡检（计划任务每 5 分钟跑，纯脚本）：`python .collab/scripts/collab.py watch`，建计划任务 `watch schedule --install`；有新事件时唤醒协调者在 watchdog.json 配 `wake_coordinator`，看状态 `collab.py wake`。看哪些任务前置都通过、可以派了：`python .collab/scripts/collab.py deps --ready`。看有哪些事在等用户拍板：`python .collab/scripts/collab.py ask list`。给已经做完的 Agent 追加要求：`python .collab/scripts/collab.py followup T-001 "新要求" --background`。给运行中的 Agent 插话：`python .collab/scripts/collab.py steer <运行ID> "补充要求"`。让几个 Agent 一起讨论方案：`python .collab/scripts/collab.py discuss new "议题" --members codex@codex,claude@claude --run`（见 [discuss/](discuss/README.md)）。客户端收到没有开工指令的手动请求：`python .collab/scripts/collab.py adhoc "<描述>" --id manual-<客户端>`（见 AGENTS.md「手动请求」）。

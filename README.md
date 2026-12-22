@@ -13,6 +13,7 @@
 - **完成由脚本判定**：任务可以带验收合约，交付后由脚本跑检查，结果分 verified / refuted / unverified；Agent 自己说「做完了」不算。
 - **工作者可以提异议**：觉得指令不对可以提出来，协调者必须回应，来回 2 轮谈不拢交用户仲裁，裁决记进决策记录。
 - **先看别人走过的路**：开工指令自动附上相关任务留下的结论和踩过的坑，工作者开工前还要自己查一遍。
+- **要你拍板的事一眼能答**：一次一个问题，附背景、选项、推荐项，在手机上回个选项就行。
 - **每次运行都有账**：launch 记下模型、CLI 版本、起止时间、退出码和结果；可以后台跑，结束自动给协调者写信。
 
 ## 安装
@@ -36,6 +37,9 @@
 | 并行改同一个仓库 | `launch ... --worktree`，每个会话一个独立分支和目录；只读任务加 `--readonly` 不占锁 |
 | 占用共享环境 | `python .collab/scripts/collab.py lock <资源> --agent <ID> --task <任务> --hours 2`，用完 `unlock` |
 | 工作者觉得指令不对 | 工作者 `collab.py dispute open <任务> --agent <ID> --kind ... --text "理由"`；协调者 `dispute reply <异议ID> --action adopt\|revise\|rebut`；谈不拢自动写 `inbox/user/` 请你仲裁，协调者用 `dispute rule` 记下你的裁决 |
+| 任务有先后 | `TASKS.md` 的「前置」写 `T-001、T-002`、状态写「待派」；前置都「已交付」后巡检提醒协调者派下一个。`collab.py deps --ready` 看哪些可以派了 |
+| 做完了又有新要求 | `collab.py followup T-001 "新要求" --background`，接着那个 Agent 原来的会话做 |
+| 回答要你拍板的事 | 收到「需要你决定 Q-001」的消息，回「Q-001 A」就行；`collab.py ask list` 看还有哪些在等你 |
 | 在客户端里直接让 Agent 干活（没派活单） | 客户端按根目录 AGENTS.md / CLAUDE.md / GEMINI.md 的规则自己先跑 `collab.py adhoc "<描述>" --id manual-<客户端>` 登记成临时任务 `M-YYYYMMDD-NN`，你不用指定 ID；`status` 看板单列显示，协调者可 `adhoc promote` 转正 |
 | 查重、找可参考的任务 | `python .collab/scripts/collab.py related T-001` 或 `related --text "任务描述"` |
 | 给某个 Agent 留言 | 在 `inbox/<ID>/` 新建一个文件，模板见 `templates/MESSAGE.md` |
@@ -208,6 +212,19 @@ collab.py discuss rule DSC-001 --text "用户原话"   # 用户确认或拍板�
 - 2026-12-21 在 Windows 上用 agy 1.5.32（`--mode plan`）实测：带管道的 `Get-ChildItem … | Select-Object`、`git log`、`collab.py status`、`Get-Content … | Select-String` 都照跑；读文件工具读 `secrets/` 被 deny 规则拒（相对路径生效）。没放行的命令（如 `New-Item`）仍会让 headless 整次没输出就结束，所以只读派活的指令别让它跑写命令。
 - 其他平台的只读档：codex `--sandbox read-only` 能读文件、跑只读命令，写被沙箱拒（同日实测）；claude `--permission-mode plan` 能用 Read / Grep / Glob，opencode `--agent plan` 能用 read / grep / glob / list（按各自文档，本次没实测）。
 
+### v3.9：任务依赖、@ 点名、统一拍板格式、完工后追加
+
+看了 [Orca](https://github.com/stablyai/orca) 的编排和群聊以后，挑了四个能用「脚本 + 文件」做的点。
+
+- **任务依赖**：`TASKS.md` 多一栏「前置」。前置都验收通过（总表里「已交付」，只由协调者改）、任务还没开工时，巡检报一条「前置已通过」，唤醒协调者的也会叫醒它；只提醒，不自动派活。没通过时 `launch` 拒绝（`--force` 跳过）；编号写错、互相等会报「前置写错」。开工指令自动附上前置任务的产物位置。老表没有这一栏也不用改，在备注里写「前置：T-001」一样认。
+- **讨论里 @ 点名**：第 2 轮起，发言或插话里 `@成员ID` 谁，谁下一个先回应。只改顺序，每人每轮还是一条，轮数上限和第 1 轮背靠背不变。
+- **要你拍板的事统一格式**：协调者追问（新命令 `collab.py ask`，编号 `Q-001`）、异议仲裁、讨论的确认和仲裁，都是「一个问题 + 背景 + 选项 + 推荐项」的卡片，巡检每件单独推一条，回「Q-001 A」就行。推荐项写明是谁推荐的。协调者用 `ask answer <编号> <选项> --text "原话"` 记进 DECISIONS.md；问过的问题存在 `asks/`，被唤醒的一次性会话也看得到，不会重复问。`notify --kind question` 照旧能用，给不了选项的问题才用它。
+- **完工后追加**：`collab.py followup <任务ID或运行ID> "新要求" [--background]` 接着原来的会话再跑一轮，只发追加的部分；平台、模型、权限沿用上次，账本里记「追加自」。追加的运行断了，`retry`、自动续跑带的也是追加要求，不会退回去重做原任务。运行中的仍用 `steer`。
+
+2026-12-22 在 Windows 上用真实 Codex 试过：`followup` 续上了原会话（输入缓存命中 97%，记得上一条回复）；三个 Codex 成员讨论两轮，第 2 轮互相 @ 提问、被问的人先回应，总结人写出了能直接解析的拍板卡片。其他平台本次没有实跑。
+
+升级：替换 `collab.py`，把 `asks/README.md` 拷过去；TASKS.md 想用「前置」一栏就在表头和每行加一列。3.8 留下的待仲裁异议和待确认讨论，`ask list` 照样能列、能答。agy 的白名单多放行了 `collab.py deps` 和 `ask list|show`。
+
 ## 平台启动方式参考
 
 以各自版本的 `--help` 为准，装好后先实测一次。把 `.collab/launchers.example.json` 复制为 `.collab/launchers.json`，改好 exe 路径，然后：
@@ -274,7 +291,7 @@ python skills/collab-coordinator/scripts/bootstrap.py <项目目录>
 
 - Agent 不会自己醒来看信。后台运行结束会自动给协调者写信，但协调者本身也要被唤醒（用户发话、巡检唤醒或它自己的定时任务）才会去看；手动会话需要用户转告。
 - 后台运行靠一个脱离终端的监督进程。有的环境会在命令结束时清理所有子进程，这时看板会标「疑似中断」，改用前台运行。
-- 协调者只能启动新会话或留言，无法往一个已经打开的客户端窗口里插话。`steer` 插话靠 Agent 自己每步查信箱，只对 `launch` 拉起、开工指令里带了信箱的会话有效；Agent 一直不查的，巡检只能消息。
+- 协调者只能启动新会话、续接自己拉起过的会话（`followup`、`--session`）或留言，无法往一个已经打开的客户端窗口里插话。`steer` 插话靠 Agent 自己每步查信箱，只对 `launch` 拉起、开工指令里带了信箱的会话有效；Agent 一直不查的，巡检只能消息。
 - 定时巡检要电脑开着、用户登录着才跑（计划任务默认设置）。它本身只发现和通知；要它叫醒协调者，配 `wake_coordinator`（本机能拉起的协调者），或让协调者自己的定时任务跑 `wake prompt --if-pending`（云端协调者）。被唤醒的会话和你正在对话的协调者可能同时改 TASKS.md，要亲自盯的时段 `watch --no-wake` 或关掉 `enabled`。
 - 群聊讨论是脚本轮流点名，不是 Agent 随时插嘴；同一轮按顺序跑，不并行。讨论的结论只是建议，要用户确认后才变成任务。
 - 自动拉起的会话都是冷启动，所以总表和 MEMORY 要保持简短。
@@ -290,6 +307,7 @@ python skills/collab-coordinator/scripts/bootstrap.py <项目目录>
   TASKS-adhoc.md（手动提问的临时任务，collab.py adhoc 第一次登记时生成）
   progress/   inbox/coordinator/  inbox/user/   locks/   comms/   dispatch/   results/
   checks/（验收合约，README + example）   runs/（运行账本和日志，脚本写；watchdog/ 是定时巡检的状态）
+  asks/（请你拍板的问题和答复，collab.py ask 写）
   steer/（插话信箱，collab.py steer 写）   discuss/（群聊讨论，collab.py discuss 写）   watchdog.example.json（定时巡检、通知渠道、唤醒协调者的配置模板）
   templates/  PROGRESS.md  LOCK.md  MESSAGE.md  DISPATCH.md
   launchers.example.json（launch 用的平台命令模板）   agy-permissions.json（agy 的只读命令白名单和读写禁区，3.8.1）

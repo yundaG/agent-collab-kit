@@ -7,6 +7,7 @@
 范围与资源：{scope}（另含你自己的进度文件和给协调者的交付信）
 对外渠道发送人：{comms}
 备注：{notes}
+{deps_note}
 {checks_note}
 {dispute_note}
 

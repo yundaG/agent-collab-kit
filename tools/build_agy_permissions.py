@@ -61,8 +61,9 @@ SEG = "(%s)" % "|".join([
 # collab.py 的只读子命令（verify 只跑协调者写的验收合约，合约目录不许 agy 写）
 COLLAB_ARG = r"""( [^;|&<>`$(){}\r\n]*)?"""
 COLLAB = (r"(python|python3|py)(\.exe)? [.]collab[/\\]scripts[/\\]collab[.]py "
-          r"(status|access|runs%s|related%s|verify T-[0-9]+|version( --check( [^ ;|&<>`$]+)?)?|discuss (show|list)( DSC-[0-9]+| --all)?)\s*"
-          % (COLLAB_ARG, COLLAB_ARG))
+          r"(status|access|runs%s|related%s|deps%s|verify T-[0-9]+|version( --check( [^ ;|&<>`$]+)?)?|discuss (show|list)( DSC-[0-9]+| --all)?|"
+          r"ask (list|show)( (Q|OBJ|DSC)-[A-Za-z0-9-]+| --all)?)\s*"
+          % (COLLAB_ARG, COLLAB_ARG, COLLAB_ARG))
 
 PERMS = {
     "permissions": {
