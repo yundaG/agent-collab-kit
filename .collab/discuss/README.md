@@ -38,7 +38,7 @@
 
 ```
 python .collab/scripts/collab.py discuss new "议题一句话" --members codex@codex,claude@claude,agy@antigravity,opencode@opencode \
-       [--file 背景.md | --text "背景"] [--rounds 3] [--summarizer claude] [--model AgentID=模型 ...] [--effort AgentID=强度 ...] [--access AgentID=档位 ...] \
+       [--file 背景.md | --text "背景"] [--rounds 3] [--summarizer claude] [--model AgentID=模型 ...] [--effort AgentID=强度 ...] [--preset 组名] [--access AgentID=档位 ...] \
        [--turn-timeout 30] [--max-hours 4] [--failover] [--run]
 python .collab/scripts/collab.py discuss run DSC-001 [--background]     # 开跑；暂停、主持进程没了以后也用它从断点续上
 python .collab/scripts/collab.py discuss say DSC-001 "补充要求" [--from 协调者ID]   # 插话，下一个发言的人会看到
@@ -48,7 +48,7 @@ python .collab/scripts/collab.py discuss stop DSC-001 [--reason "..."]  # 停止
 python .collab/scripts/collab.py discuss rule DSC-001 --text "用户原话" [--source "出处"]   # 记用户的确认或拍板，写 DECISIONS.md
 ```
 
-成员写成 `AgentID@平台`。模型和推理强度按成员指定：`--model codex=<模型> --effort codex=xhigh --effort agy=high`（可写多次，值的写法和 `launch --model / --effort` 一样，按平台各自的规矩：opencode 的强度要和模型一起写），不写就用 launchers.json 里该平台的 `default_model` / `default_effort`，再没有就用平台自己的设置；记录和账本里会写上每人用的模型和强度。平台是 launchers.json 里的平台或账号组（`auto: false` 的不行）。同一个平台要两个人就起不同的 ID（`codex-a@codex,codex-b@codex`）。账号组每次可能换账号，所以不续接会话，每次都从头读记录。
+成员写成 `AgentID@平台`。模型和推理强度按成员指定：`--model codex=<模型> --effort codex=xhigh --effort agy=high`（可写多次，值的写法和 `launch --model / --effort` 一样，按平台各自的规矩：opencode 的强度要和模型一起写），不写就用 launchers.json 里该平台的 `default_model` / `default_effort`，再没有就用平台自己的设置；一次给全场选一组用 `--preset <组名>`（3.10.0，`collab.py presets` 列出有哪些，单独写的 `--model` / `--effort` 优先，值在建讨论时定下）；记录和账本里会写上每人用的模型和强度。平台是 launchers.json 里的平台或账号组（`auto: false` 的不行）。同一个平台要两个人就起不同的 ID（`codex-a@codex,codex-b@codex`）。账号组每次可能换账号，所以不续接会话，每次都从头读记录。
 
 ## 成本和适用场景
 

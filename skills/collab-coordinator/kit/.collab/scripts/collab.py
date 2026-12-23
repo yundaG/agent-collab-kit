@@ -4,7 +4,7 @@
 用法（在项目根目录执行，或任意目录用 --collab 指定 .collab 路径）：
   python .collab/scripts/collab.py status                 看板：任务、验收、运行、进度、停滞、收件箱、锁
   python .collab/scripts/collab.py prompt T-001 codex     生成可粘贴的开工指令到 dispatch/
-  python .collab/scripts/collab.py launch T-001 codex --platform codex [--model X] [--effort low]
+  python .collab/scripts/collab.py launch T-001 codex --platform codex [--model X] [--effort low] [--preset 组名]
          [--write | --readonly] [--background] [--verify] [--worktree] [--wait-lock 30] [--dry-run]
                                                           按 launchers.json 拉起非交互会话，记入运行账本
   python .collab/scripts/collab.py runs [--task T-001] [--since 24h] [--last 20]   看运行账本
@@ -38,6 +38,7 @@
   python .collab/scripts/collab.py discuss new "议题" --members codex@codex,claude@claude [--rounds 3] [--file 背景.md] [--run]
                                                           群聊讨论：第 1 轮背靠背各出方案，之后轮流发言，全员同意收尾，谈不拢交用户拍板
   python .collab/scripts/collab.py discuss run <讨论ID> [--background] | say <讨论ID> "插话" | stop | show | list | rule ...
+  python .collab/scripts/collab.py presets                 各平台默认的模型和强度，以及能用 --preset 选的成组配置
   python .collab/scripts/collab.py version [--check D:/ds]  打印版本和哈希，核对其他副本是否一致
   python .collab/scripts/collab.py verify T-001 [--run <运行ID>]                    跑验收合约 checks/T-001.json
   python .collab/scripts/collab.py lock test-env --agent codex --task T-001 --hours 2 --note "跑基线"
@@ -65,7 +66,7 @@ STALE_HOURS = 4
 ACTIVE_STATES = ("进行中", "阻塞", "有异议")
 LOCK_MARGIN_MIN = 15          # 工作区锁的有效期 = 超时 + 这么多分钟
 DEFAULT_TIMEOUT = 3600
-KIT_VERSION = "3.9.0"       # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
+KIT_VERSION = "3.10.0"      # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
 # Windows：后台监督进程是 DETACHED_PROCESS（没有控制台），它再拉起的控制台程序（agy、codex、git 等）
 # 会各自弹出新的控制台窗口。所有子进程都加 CREATE_NO_WINDOW 静默运行（3.1.1）。
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
@@ -1295,6 +1296,56 @@ def platform_cfg(cfg, name, _seen=()):
     return merged
 
 
+# ---------- 成组配置（presets，3.10.0）----------
+# launchers.json 顶层 "presets"：{"组名": {"平台": {"model": "...", "effort": "...", "speed": "..."}}}，
+# launch / retry / followup / discuss new 用 --preset 组名 一次选整组。取值顺序：命令行 > 组 > default_* > 平台自己的配置。
+PRESET_KEYS = ("model", "effort", "speed")
+
+
+def presets_of(cfg):
+    return {k: v for k, v in (cfg.get("presets") or {}).items() if not k.startswith("_")}
+
+
+def preset_values(cfg, name, platform):
+    """这一组给该平台定的模型、强度、速度；没给组名或组里没有这个平台时返回 {}。组名不存在就退出。
+    平台自己没写时按 extends 往上找（codex-b 用 codex 的）；账号组先看组名，再看组里第一个账号。"""
+    if not name:
+        return {}
+    ps = presets_of(cfg)
+    if not isinstance(ps.get(name), dict):
+        sys.exit("launchers.json 的 presets 里没有 %s（有：%s）" % (name, "、".join(ps) or "无"))
+    plats, groups = cfg.get("platforms") or {}, cfg.get("accounts") or {}
+    seen, cur = set(), platform
+    while cur and cur not in seen:
+        seen.add(cur)
+        val = ps[name].get(cur)
+        if val is not None:
+            bad = [k for k in val if k not in PRESET_KEYS and not k.startswith("_")] if isinstance(val, dict) else ["（要写成对象）"]
+            if bad:
+                sys.exit("launchers.json 的 presets.%s.%s 写错：%s；只能有 %s" % (name, cur, "、".join(bad), " / ".join(PRESET_KEYS)))
+            return {k: str(val[k]) for k in PRESET_KEYS if val.get(k)}
+        cur = (groups[cur] or [""])[0] if cur in groups and cur not in plats else (plats.get(cur) or {}).get("extends")
+    return {}
+
+
+def cmd_presets(c, args):
+    """列出各平台不指定时用什么，以及能用 --preset 选的组。"""
+    cfg, path = load_launchers(c)
+    show = lambda v: "、".join(x for x in (v.get("model"), v.get("effort") and "强度 " + v["effort"],
+                                          v.get("speed") and "速度 " + v["speed"]) if x)
+    print("## 不指定时（%s 的 default_*，没写的用平台自己的配置）" % path.name)
+    for name in cfg.get("platforms") or {}:
+        spec = platform_cfg(cfg, name) or {}
+        print("- %s：%s" % (name, show({k: spec.get("default_" + k) for k in PRESET_KEYS}) or "平台自己的配置"))
+    for g, items in presets_of(cfg).items():
+        print("\n## --preset %s" % g)
+        for name in items:
+            if not name.startswith("_"):
+                print("- %s：%s" % (name, show(preset_values(cfg, g, name)) or "同不指定时"))
+    if not presets_of(cfg):
+        print("\n还没有成组配置：在 launchers.json 顶层加 presets，写法见 launchers.example.json")
+
+
 def account_group(cfg, platform):
     """返回 (组名, 成员列表)；平台不在任何组里时返回 ("", [platform])。"""
     for g, members in (cfg.get("accounts") or {}).items():
@@ -1502,10 +1553,18 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, p
     if not args.dry_run:
         Path(prompt_file).parent.mkdir(exist_ok=True)
         Path(prompt_file).write_text(prompt, encoding="utf-8")
-    model = args.model or spec.get("default_model") or ""
-    effort = args.effort or spec.get("default_effort") or ""
-    speed = getattr(args, "speed", None) or spec.get("default_speed") or ""
+    preset = getattr(args, "preset", None) or ""
+    pre = preset_values(cfg, preset, args.platform)
+    model = args.model or pre.get("model") or spec.get("default_model") or ""
+    if spec.get("effort_requires_model") and (args.model or pre.get("model")):
+        # 强度跟着模型走的平台（opencode）：换了模型就不套别处定的强度，那个模型不一定有这一档
+        effort = args.effort or ("" if args.model else pre.get("effort")) or ""
+    else:
+        effort = args.effort or pre.get("effort") or spec.get("default_effort") or ""
+    speed = getattr(args, "speed", None) or pre.get("speed") or spec.get("default_speed") or ""
     notes = pre_notes
+    if preset and not pre:
+        notes.append("提示：成组配置 %s 里没有平台 %s，按不指定时的默认跑" % (preset, args.platform))
     if effort and spec.get("effort_requires_model") and not model:
         notes.append("警告：%s 的推理强度要和模型一起写，未指定 --model，已忽略 --effort %s" % (args.platform, effort))
         effort = ""
@@ -1552,8 +1611,9 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, p
     exe, found = resolve_exe(spec.get("exe", []))
     argv = [exe] + expand_args(items, values)
     notes.extend(agy_settings_notes(argv))
-    used = ["%s=%s（launchers.json 默认）" % (k, v) for k, v, a in (
-        ("模型", model, args.model), ("强度", effort, args.effort), ("速度", speed, getattr(args, "speed", None))) if v and not a]
+    used = ["%s=%s（%s）" % (k, v, "成组配置 " + preset if pre.get(key) else "launchers.json 默认") for k, key, v, a in (
+        ("模型", "model", model, args.model), ("强度", "effort", effort, args.effort),
+        ("速度", "speed", speed, getattr(args, "speed", None))) if v and not a]
     prompt_stdin = bool(spec.get("prompt_stdin"))
     if prompt_stdin and mentions(items, "prompt"):
         notes.append("警告：%s 配了 prompt_stdin 但 args 里还有 {prompt}，指令会传两遍；改成 \"-\"" % args.platform)
@@ -2405,15 +2465,18 @@ def rerun_args(prev, args, watching=None):
     acc_again = getattr(args, "access", None) or ("" if args.readonly or not same else prev.get("access") or "")
     if prev.get("access") and not same and not getattr(args, "access", None):
         print("换平台续跑：权限档位 %s 是 %s 的，不带过去；要的话加 --access" % (prev["access"], prev.get("platform")))
+    preset = getattr(args, "preset", None)
+    old = {} if preset else prev   # 3.10.0：续跑时改选一组，就不沿用上次的模型和强度
     return argparse.Namespace(task=prev["task"], agent=prev["agent"], platform=platform,
-                              model=args.model or prev.get("model") or None, effort=args.effort or prev.get("effort") or None,
+                              model=args.model or old.get("model") or None, effort=args.effort or old.get("effort") or None,
+                              preset=preset,
                               ephemeral=False, write=bool(prev.get("write_flag")) and not args.readonly and not acc_again,
                               readonly=(args.readonly or bool(prev.get("readonly"))) and not acc_again, access=acc_again or None,
                               timeout=args.timeout or prev.get("timeout"),
                               root=prev.get("root"), dry_run=args.dry_run, background=args.background,
                               verify=args.verify, worktree=False, wait_lock=args.wait_lock,
                               idle_timeout=args.idle_timeout if args.idle_timeout is not None else prev.get("idle_timeout"),
-                              speed=args.speed or prev.get("speed") or None,
+                              speed=args.speed or old.get("speed") or None,
                               failover=bool(args.failover or prev.get("failover")),
                               failover_tried=list(getattr(args, "failover_tried", None) or []),
                               account_group=getattr(args, "account_group", None) or prev.get("account_group"),
@@ -6584,7 +6647,7 @@ def discuss_exec(c, d, m, prompt, echo, label):
     """跑一次发言或总结（只读、前台，跑完才返回）。返回终态行。"""
     session = discuss_session(c, d, m)
     ns = argparse.Namespace(task=d["id"], agent=m["agent"], platform=m["platform"], model=m.get("model") or None,
-                            effort=m.get("effort") or None, speed=None, write=False, readonly=not m.get("access"),
+                            effort=m.get("effort") or None, speed=m.get("speed") or None, write=False, readonly=not m.get("access"),
                             access=m.get("access") or None, root=None,
                             ephemeral=False, dry_run=False, timeout=float(d.get("turn_timeout_min") or DISCUSS_TURN_TIMEOUT_MIN) * 60,
                             idle_timeout=None, session=session, background=False, wait_lock=0, verify=False,
@@ -7045,6 +7108,14 @@ def cmd_discuss_new(c, a):
                 sys.exit("总结人 %s 不是成员；不是成员就写成 AgentID@平台" % a.summarizer)
     else:
         summ = members[0]
+    if a.preset:   # 3.10.0：建讨论时就把组里的值记到成员上，之后改 launchers.json 不影响这一场
+        for m in members + ([summ] if summ not in members else []):
+            pre = preset_values(cfg, a.preset, m["platform"])
+            if not pre:
+                print("提示：成组配置 %s 里没有平台 %s，%s 按不指定时的默认跑" % (a.preset, m["platform"], m["agent"]))
+            for k in ("model", "effort", "speed"):
+                if pre.get(k):
+                    m.setdefault(k, pre[k])
     for m in members + ([summ] if summ not in members else []):   # 3.8.0：权限档位先核对，开跑后才发现写错就晚了
         if m.get("access"):
             spec = platform_cfg(cfg, m["platform"]) or {}
@@ -7207,6 +7278,8 @@ def discuss_parser():
                    help="给某个成员指定模型，可写多次（如 --model codex=gpt-x --model claude=opus）；不写就用 launchers.json 的 default_model")
     p.add_argument("--effort", action="append", metavar="AgentID=强度",
                    help="给某个成员指定推理强度，可写多次（如 --effort codex=xhigh --effort agy=high）；不写就用 default_effort")
+    p.add_argument("--preset", metavar="组名",
+                   help="用 launchers.json 里 presets 的一组模型和强度（3.10.0）；--model / --effort 单独给的优先。`collab.py presets` 列出有哪些")
     p.add_argument("--access", action="append", metavar="AgentID=档位",
                    help="给某个成员指定权限档位，可写多次（如 --access codex=full --access claude=bypassPermissions）："
                         "平台原生模式名，或通用写法 readonly / write / full；不写就是只读（讨论默认）")
@@ -7311,6 +7384,9 @@ def cmd_init(c, args):
 def add_run_opts(p):
     p.add_argument("--model", help="模型；不给就用 launchers.json 的 default_model，再没有就不带模型参数，用平台默认")
     p.add_argument("--effort", help="推理强度；不给就用 launchers.json 的 default_effort，再没有就不带强度参数")
+    p.add_argument("--preset", metavar="组名",
+                   help="用 launchers.json 里 presets 的一组模型和强度（3.10.0）；--model / --effort / --speed 单独给的优先。"
+                        "`collab.py presets` 列出有哪些")
     p.add_argument("--readonly", action="store_true",
                    help="只读任务：不拿工作区锁；平台配置里有 if: [\"readonly\"] 的项时切到只读参数")
     p.add_argument("--access", metavar="档位",
@@ -7507,6 +7583,7 @@ def main():
     p.add_argument("rest", nargs=argparse.REMAINDER)
     p = sub.add_parser("version", help="打印版本和哈希；--check 核对其他副本（文件或目录，目录会递归找 collab.py）")
     p.add_argument("--check", nargs="*", help="要核对的 collab.py 文件或目录")
+    sub.add_parser("presets", help="列出各平台默认的模型和强度，以及能用 --preset 选的成组配置（3.10.0）")
     p = sub.add_parser("access", help="列出各平台能选的权限档位（--access 用；3.8.0）")
     p.add_argument("platform", nargs="?", help="只看这个平台")
     p = sub.add_parser("init", help="把干净的 .collab 装到别的项目")
@@ -7534,7 +7611,7 @@ def main():
         sys.exit("你在讨论 %s 里发言（COLLAB_DISCUSS）：只能读、只能发言，不能跑 %s" % (os.environ["COLLAB_DISCUSS"], args.cmd))
     {"status": cmd_status, "prompt": cmd_prompt, "launch": cmd_launch, "runs": cmd_runs, "retry": cmd_retry, "followup": cmd_followup,
      "verify": cmd_verify, "lock": cmd_lock, "unlock": cmd_unlock, "init": cmd_init, "abort": cmd_abort,
-     "version": cmd_version, "access": cmd_access, "related": cmd_related, "deps": cmd_deps, "dispute": cmd_dispute, "watch": cmd_watch, "adhoc": cmd_adhoc,
+     "version": cmd_version, "access": cmd_access, "presets": cmd_presets, "related": cmd_related, "deps": cmd_deps, "dispute": cmd_dispute, "watch": cmd_watch, "adhoc": cmd_adhoc,
      "steer": cmd_steer, "wake": cmd_wake, "notify": cmd_notify, "ask": cmd_ask, "discuss": cmd_discuss,
      "_supervise": cmd_supervise}[args.cmd](c, args)
 

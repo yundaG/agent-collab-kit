@@ -230,10 +230,10 @@ collab.py discuss rule DSC-001 --text "用户原话"   # 用户确认或拍板�
 以各自版本的 `--help` 为准，装好后先实测一次。把 `.collab/launchers.example.json` 复制为 `.collab/launchers.json`，改好 exe 路径，然后：
 
 ```
-python .collab/scripts/collab.py launch T-001 codex --platform codex [--model X] [--effort low] [--write | --readonly | --access <档位>] [--background] [--verify] [--worktree] [--dry-run]
+python .collab/scripts/collab.py launch T-001 codex --platform codex [--model X] [--effort low] [--preset 组名] [--write | --readonly | --access <档位>] [--background] [--verify] [--worktree] [--dry-run]
 ```
 
-`launch` 复用 `prompt` 生成开工指令，按 launchers.json 拼命令并在项目根目录运行；没给 `--model` / `--effort` 时对应参数不出现。先用 `--dry-run` 看命令。`--write` 只对配置里写了 `write` 条件的平台生效（示例里是 Antigravity CLI，从只读的 plan 模式切到 accept-edits），其他平台忽略并提示。`--access <档位>`（3.8.0）按平台本来能选的权限模式跑：原生模式名（codex `read-only` / `workspace-write` / `danger-full-access` / `bypass`，claude `plan` / `acceptEdits` / `auto` / `dontAsk` / `bypassPermissions`，agy `plan` / `accept-edits` / `auto` / `skip`，opencode `plan` / `build` / `auto`），或通用写法 `readonly` / `write` / `full`；`collab.py access` 列出本机各平台的档位，档位表内置，launchers.json 不用改。
+`launch` 复用 `prompt` 生成开工指令，按 launchers.json 拼命令并在项目根目录运行；`--preset <组名>` 一次选好 launchers.json `presets` 里各平台的模型和强度（`collab.py presets` 列出有哪些，discuss new 也能用）；没给 `--model` / `--effort` 时对应参数不出现。先用 `--dry-run` 看命令。`--write` 只对配置里写了 `write` 条件的平台生效（示例里是 Antigravity CLI，从只读的 plan 模式切到 accept-edits），其他平台忽略并提示。`--access <档位>`（3.8.0）按平台本来能选的权限模式跑：原生模式名（codex `read-only` / `workspace-write` / `danger-full-access` / `bypass`，claude `plan` / `acceptEdits` / `auto` / `dontAsk` / `bypassPermissions`，agy `plan` / `accept-edits` / `auto` / `skip`，opencode `plan` / `build` / `auto`），或通用写法 `readonly` / `write` / `full`；`collab.py access` 列出本机各平台的档位，档位表内置，launchers.json 不用改。
 
 **默认持久化**：正式派活的会话会保存，能续接（客户端里能不能看到因平台而异，见「会话可见性」）。只有「只回复 OK」这类探测测试才加 `--ephemeral`：Codex 加 `--ephemeral`，opencode 映射为 `--archived`（仍保存，只是不进列表），Claude Code 加 `--no-session-persistence`；平台没有对应参数时忽略并提示。
 
