@@ -140,6 +140,7 @@ python .collab/scripts/collab.py launch T-003 codex --platform codex [--model X]
     - Claude Code：能显示，本机 Claude 会话（如 Remote Control 创建的）可以在 Claude 桌面端点开查看。
     - Antigravity：agy CLI 会话不会出现在桌面端。桌面端本地列表只读 `%USERPROFILE%\.gemini\antigravity\`，agy 读写独立的 `%USERPROFILE%\.gemini\antigravity-cli\`；只能在 CLI 里从桌面端单向导入（`/resume` 按 Tab 切到 Other 标签页），没有导回桌面端的功能。CLI 会话用 `agy conversations list` 查、`-r <ID>` 续接。
 - `--write`：只对配置里写了 `write` 条件的平台生效（示例配置里是 Antigravity CLI：默认 `--mode plan`，加 `--write` 切到 `--mode accept-edits`）；其他平台忽略并提示。
+- `--preset <组名>`（3.10.0）：用 launchers.json 顶层 `presets` 里的一组模型和强度，`launch` / `retry` / `followup` / `discuss new` 都能用。取值顺序：命令行单独给的 `--model` / `--effort` > 这一组 > `default_model` / `default_effort` > 平台自己的配置。`collab.py presets` 列出默认值和有哪些组。组里没有的平台按默认跑。
 - `--access <档位>`（3.8.0）：按平台本来能选的权限模式跑，写平台原生模式名，或通用写法 `readonly`（只读）/ `write`（工作区可写）/ `full`（完全访问）。codex：`read-only`、`workspace-write`、`danger-full-access`、`bypass`；claude：`plan`、`acceptEdits`、`auto`、`dontAsk`、`bypassPermissions`；agy：`plan`、`accept-edits`、`auto`、`skip`（`--dangerously-skip-permissions`）；opencode：`plan`、`build`、`auto`（`--auto`）。`collab.py access` 列出本机各平台的档位和对应参数。给了 `--access` 就不再写 `--readonly` / `--write`；只读档不拿工作区锁，其余拿锁；`retry` 沿用。完全访问只在用户明确要求时用。档位表内置在 collab.py，按 exe 文件名认 CLI，launchers.json 里不用改；平台自定义了参数时可写 `"family"` 或 `"access"` 覆盖。
 - 名册「启动方式」列写 `collab.py launch <任务> <ID> --platform <平台>`，不能自动拉起的写「仅手动粘贴」。
 
