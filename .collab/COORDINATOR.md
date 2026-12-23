@@ -34,12 +34,12 @@
 
 协调者不一定一直在线。定时巡检（`collab.py watch`，纯脚本）发现新事件时，可以把协调者叫起来处理，有两种接法，按协调者在哪选：
 
-- **本机拉起（巡检唤醒）**：`watchdog.json` 里配 `wake_coordinator`（`enabled: true`，`platform` 写 launchers.json 里的平台或账号组，或用 `command` 写自定义命令）。巡检有新的、该协调者处理的消息（默认：`inbox/coordinator/` 的新信、运行失败或已死、进度停滞、锁过期、看门狗失联、插话没确认、自动续跑被拒或用完）时，在后台拉起一次性的协调者会话，指令由 `collab.py` 按模板生成（列出这次的消息）。冷却 `cooldown_minutes`（默认 30）、每天最多 `daily_max`（默认 12）次、一次最多 `timeout_minutes`（默认 30）分钟；上一次还在跑时不再拉起，冷却期间来的事件攒到下一次。没有新事件时不调模型。唤醒的运行在账本里是 `kind: wake`、任务 `WAKE`，不拿工作区锁，结束时不写信（免得自己唤醒自己）；失败或被杀时巡检通知用户，没处理成的消息冷却后再交一次。唤醒用的平台要能跑命令（collab.py、通知命令，往往要联网）：`claude -p` 的 acceptEdits 会拒绝 Bash、Codex 的 workspace-write 沙箱默认不联网，所以在 launchers.json 另配一个给协调者用的平台（见 README「v3.6」），先 `wake now --force --dry-run` 看命令再实跑一次。
+- **本机拉起（巡检唤醒）**：默认关着，因为会自动花额度。用户说“打开唤醒”时跑 `python .collab/scripts/collab.py wake on --prompt "<用户原话>"`，说“关掉”时跑 `wake off`；没说过不要开。打开后跟着现任协调者走（`platform: "auto"`，3.13.0）：用户换了协调者，下次唤醒的平台和 ID 自动跟着换。每次都是新会话，读文件接手，处理完就退出，不接回你开着的窗口；协调者的窗口 15 分钟内刚动过总表或派过活时先不唤醒。现任协调者在本机拉不起来或额度用完时，用 `--fallback <平台>` 指定的平台顶替，没指定就只通知用户。也可以在 `watchdog.json` 的 `wake_coordinator` 里写死 `platform`，或用 `command` 写自定义命令。巡检有新的、该协调者处理的消息（默认：`inbox/coordinator/` 的新信、运行失败或已死、进度停滞、锁过期、看门狗失联、插话没确认、自动续跑被拒或用完）时，在后台拉起一次性的协调者会话，指令由 `collab.py` 按模板生成（列出这次的消息）。冷却 `cooldown_minutes`（默认 30）、每天最多 `daily_max`（默认 12）次、一次最多 `timeout_minutes`（默认 30）分钟；上一次还在跑时不再拉起，冷却期间来的事件攒到下一次。没有新事件时不调模型。唤醒的运行在账本里是 `kind: wake`、任务 `WAKE`，不拿工作区锁，结束时不写信（免得自己唤醒自己）；失败或被杀时巡检通知用户，没处理成的消息冷却后再交一次。写死平台时，那个平台要能跑命令（collab.py、通知命令，往往要联网；`auto` 用 `work` 档，不用另配）：`claude -p` 的 acceptEdits 会拒绝 Bash、Codex 的 workspace-write 沙箱默认不联网，所以在 launchers.json 另配一个给协调者用的平台（见 README「v3.6」），先 `wake now --force --dry-run` 看命令再实跑一次。
 - **协调者自己的定时任务**：协调者在云端或客户端里有定时任务（如 Claude 项目的定时任务、Claude Code / Codex 的定时任务）时，不用开 `wake_coordinator`，让它的定时任务在本机跑 `python .collab/scripts/collab.py wake prompt --if-pending`：退出码 3 表示没有待处理消息，直接结束；否则照打印出的指令做。`wake_coordinator` 里可以只写 `agent`、`reply_instructions`、`extra_instructions`，`enabled` 保持 false。
 
 被唤醒时（两种接法一样）：
 
-1. 先读本文件和 AGENTS.md，跑 `status` 对账，再逐条处理指令里列的消息和 `inbox/coordinator/` 的信。权限内能办的直接办（看进度、验收、retry、按 TASKS.md 派下一步、回应异议、更新 TASKS.md），派活一律 `--background`，派出去就算办完，不轮询、不等。
+1. 先读本文件和 AGENTS.md，跑 `status` 对账，再处理指令里列的消息，然后是 `inbox/coordinator/` 的信，一次最多 20 封，剩下的写进汇报、下次接着办。改总表和派活都带 `--as <指令里给你的 ID>`；提示不在任，说明用户刚换了人，马上停手结束。权限内能办的直接办（看进度、验收、retry、按 TASKS.md 派下一步、回应异议、更新 TASKS.md），派活一律 `--background`，派出去就算办完，不轮询、不等。
 2. 办完的信移到 `inbox/coordinator/done/`；不是信的消息办完 `collab.py watch ack <编号> --note "怎么处理的"`。
 3. 要用户拍板的（不可撤销的操作、改目标或范围、额度或登录、拿不准的）不自己定：按「请用户拍板」用 `collab.py ask` 问，一次一个问题，对应消息 ack 时注明「已问用户 Q-…」。异议仲裁和讨论的卡片脚本已经写好，不用再问一遍。指令里会列出已经问过、还在等答复的，不要重复问。用户的答复在哪看由 `reply_instructions` 说明（默认：常驻对话或 `inbox/coordinator/`），有答复先 `ask answer` 记下再办。
 4. 最后 `collab.py notify --kind report "<3–6 行汇报>"`：办了什么、在等用户什么、还有什么在跑。
@@ -117,7 +117,7 @@ python .collab/scripts/collab.py ask answer Q-001 B --text "用户原话" --sour
 - **看到「⚠ full」**：那是完全访问，备注里有派活人记下的用户原话。脚本核实不了真假，和用户对一下，对不上就 `abort`。
 - **数量和层数**：一个任务默认最多同时跑 4 个子任务（各层合计），最多派两层（被派来的可以再派一层，编号照样往下排，记着是谁派的）。在 launchers.json 顶层 `"delegate": {"max_running": 4, "max_depth": 2}` 改，层数最多 3。
 - **换主负责人**：临时任务由客户端自己 `adhoc handover`，你不用管。正式任务会收到「请把 T-xxx 的负责人改成某某」的信，用户确认过就改 TASKS.md，再按「接手别人的任务」派过去。
-- **派活人在沙箱里**：Codex 的沙箱写不了别家 CLI 的状态目录，直接拉起时对方存不下会话（续跑、追加会新开会话），agy 用不了 auto 模式、跑不了测试，opencode 可能起不来。Claude 实测能正常干完。可以由用户在 watchdog.json 打开 `delegate_requests`，由沙箱外的巡检检查后代为拉起。默认关闭，因为这等于让沙箱里的会话间接启动沙箱外的程序。
+- **派活人在沙箱里**：Codex 的沙箱写不了别家 CLI 的状态目录，直接拉起时对方存不下会话（续跑、追加会新开会话），agy 用不了 auto 模式、跑不了测试，opencode 可能起不来。Claude 实测能正常干完；在 Codex 沙箱里再拉 codex 一定起不来，脚本会直接拒绝。协调者用 `launch` 派正式任务也一样。可以由用户在 watchdog.json 打开 `delegate_requests`，由沙箱外的巡检检查后代为拉起（子任务和正式任务都管）。默认关闭，因为这等于让沙箱里的会话间接启动沙箱外的程序。
 
 ## 谁定派活、按什么派
 

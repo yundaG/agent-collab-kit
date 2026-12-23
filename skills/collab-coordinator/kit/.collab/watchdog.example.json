@@ -55,12 +55,24 @@
   "wake_coordinator": {
     "enabled": false,
     "_enabled": "3.6.0：巡检发现新事件时拉起一次性的协调者会话去处理（处理得了的办掉，要你拍板的用 collab.py ask 问你，一次一个问题、带选项和推荐项，最后发汇报）。改成 true 才生效；没有新事件时不调模型",
-    "platform": "claude",
-    "_platform": "用 launchers.json 里的哪个平台（或账号组）当协调者：claude、codex、opencode、antigravity……和 launch 同一套参数、账本、日志、超时；不拿工作区锁，可写（agy 会切到 accept-edits）",
+    "platform": "auto",
+    "_platform": "auto（3.13.0，推荐）：跟着现任协调者走，用户换了协调者，唤醒的平台和 ID 自动跟着换，权限用 work。也可以写死 launchers.json 里的一个平台或账号组。和 launch 同一套参数、账本、日志、超时；不拿工作区锁",
+    "fallback_platform": "",
+    "_fallback_platform": "现任协调者在本机拉不起来（例如在云端），或它的额度用完时，用哪个平台顶替；留空就不唤醒，只通知你",
+    "platforms": {},
+    "_platforms": "auto 认错了，或想给协调者单独配一个平台时写：{\"manual-codex\": \"codex-coord\"}",
+    "preset": "",
+    "_preset": "auto 时用 launchers.json 的哪组模型和强度；留空用各平台默认。platform 是 auto 时下面的 model / effort 不生效",
+    "access": "",
+    "_access": "权限档位，留空时 auto 用 work（能改文件、跑命令，不是完全访问）",
+    "quiet_minutes": 15,
+    "_quiet_minutes": "协调者的窗口这么多分钟内刚动过总表或派过活，就先不唤醒，免得两边同时改",
+    "max_letters": 20,
+    "_max_letters": "一次唤醒最多处理多少封信，剩下的下次接着办",
     "command": null,
     "_command": "不用 launchers 的话写自定义命令（参数列表，不经 shell），和 platform 二选一。占位符 {prompt_file} 指令文件、{prompt} 指令全文、{collab} {root} {project} {run_id} {agent}；prompt_stdin: true 时指令从 stdin 传。例：[\"my-agent\", \"run\", \"--file\", \"{prompt_file}\"]",
     "agent": "",
-    "_agent": "协调者 ID（记账和发信署名用），留空取 COORDINATOR.md 的「当前协调者 ID」，再没有就是 coordinator",
+    "_agent": "协调者 ID（记账和发信署名用）。platform 是 auto，或用 coord 换过协调者的项目，这里不生效，一律用现任协调者的 ID；其余情况留空取 COORDINATOR.md 的「当前协调者 ID」，再没有就是 coordinator",
     "model": "",
     "effort": "",
     "cooldown_minutes": 30,
@@ -83,7 +95,7 @@
   },
   "delegate_requests": {
     "enabled": false,
-    "_enabled": "3.11.0：负责人在沙箱里（如 Codex workspace-write）派子任务、拉不起别的 CLI 时，留一个请求，由巡检在沙箱外重新检查负责人、权限和范围后拉起。不接受 full、验收合约和任意命令。打开等于让沙箱里的会话间接启动沙箱外的程序，而且沙箱里的会话本来就能改项目里的 .collab 文件，所以这不是安全边界，信得过才开"
+    "_enabled": "3.11.0：负责人或协调者在沙箱里（如 Codex workspace-write）派活、拉不起别的 CLI 时，留一个请求，由巡检在沙箱外重新检查负责人、权限和范围后拉起。不接受 full、验收合约和任意命令。打开等于让沙箱里的会话间接启动沙箱外的程序，而且沙箱里的会话本来就能改项目里的 .collab 文件，所以这不是安全边界，信得过才开"
   },
   "tasks": {
     "*": {},

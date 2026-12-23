@@ -158,6 +158,35 @@ class PowerTest(Base):
         self.assertIn("现在的协调者是 manual-claude", self.no("launch", "T-001", "codex", "--platform", "p", "--as", "boss"))
         self.ok("launch", "T-001", "codex", "--platform", "p", "--as", "manual-claude")
 
+    def test_launch_request_checked_again_outside(self):
+        """沙箱里的协调者派正式任务：巡检在沙箱外重新核对，合格才拉起；没打开、不在任、改过字段的都拒绝。"""
+        self.ok("task", "new", "x", "--as", "boss", "--owner", "codex")
+        cfg = json.loads((self.c / "launchers.json").read_text(encoding="utf-8"))
+        cfg["platforms"]["p"]["access"] = {"aliases": {"work": "w"}, "modes": {"w": {"args": []}}}
+        cfg["platforms"]["p"]["args"].append({"access": True})
+        (self.c / "launchers.json").write_text(json.dumps(cfg), encoding="utf-8")
+        good = {"kind": "launch", "task": "T-001", "agent": "codex", "platform": "p", "by": "boss", "access": "work"}
+
+        def ask(**k):
+            collab.write_json(self.c / "runs" / "requests" / "launch-T-001-codex.json", dict(good, **k))
+            return self.ok("watch")
+        runs = lambda: [r for r in collab.ledger_runs(self.c) if r.get("task") == "T-001"]
+        self.assertIn("没打开", ask())
+        (self.c / "watchdog.json").write_text(json.dumps({"delegate_requests": {"enabled": True}}), encoding="utf-8")
+        for bad in ({"by": "other"}, {"access": "full"}, {"task": "T-009"}, {"model": "--x"}, {"agent": "a b"}, {"platform": "q"}):
+            self.assertIn("代为拉起没成", ask(**bad), bad)
+        self.assertEqual(runs(), [])
+        ask()
+        for i in range(100):
+            if runs() and runs()[0].get("status") == "done":
+                break
+            time.sleep(0.1)
+        self.assertEqual(runs()[0]["outcome"], "ok")
+
+    def test_codex_in_sandbox_refused(self):
+        self.assertIn("没有派出去", collab.sandbox_refusal({"exe": ["codex"]}, "codex", "~/.codex"))
+        self.assertEqual(collab.sandbox_refusal({"exe": ["claude"]}, "claude", "~/.claude"), "")
+
     def test_misaligned_row_not_touched(self):
         with open(self.c / "TASKS.md", "a", encoding="utf-8") as f:
             f.write("| T-001 | 少几格 | x |\n")

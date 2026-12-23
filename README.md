@@ -39,6 +39,7 @@
 | 工作者觉得指令不对 | 工作者 `collab.py dispute open <任务> --agent <ID> --kind ... --text "理由"`；协调者 `dispute reply <异议ID> --action adopt\|revise\|rebut`；谈不拢自动写 `inbox/user/` 请你仲裁，协调者用 `dispute rule` 记下你的裁决 |
 | 任务有先后 | `TASKS.md` 的「前置」写 `T-001、T-002`、状态写「待派」；前置都「已交付」后巡检提醒协调者派下一个。`collab.py deps --ready` 看哪些可以派了 |
 | 做完了又有新要求 | `collab.py followup T-001 "新要求" --background`，接着那个 Agent 原来的会话做 |
+| 让协调者有信就自动起来处理 | 说「打开唤醒」，它跑 `collab.py wake on`；会花额度，默认关着。`collab.py wake off` 关掉 |
 | 回答要你拍板的事 | 收到「需要你决定 Q-001」的消息，回「Q-001 A」就行；`collab.py ask list` 看还有哪些在等你 |
 | 在客户端里直接让 Agent 干活（没派活单） | 客户端按根目录 AGENTS.md / CLAUDE.md / GEMINI.md 的规则自己先跑 `collab.py adhoc "<描述>" --id manual-<客户端>` 登记成临时任务 `M-YYYYMMDD-NN`，你不用指定 ID；`status` 看板单列显示，协调者可 `adhoc promote` 转正 |
 | 让 Codex 自己叫 Claude（或任意一家叫另一家）帮忙 | 直接在客户端里说「开发交给 Claude」。它按规则用 `collab.py delegate` 派子任务、等结果、验收后再汇报，不用换协调者 |
@@ -153,7 +154,7 @@ schtasks /Create /F /SC MINUTE /MO 5 /TN collab-watch-ds /TR "\"C:\...\pythonw.e
 
 **两种接法**（按协调者在哪选，细则见 COORDINATOR.md「被唤醒的协调者」）：
 
-- **巡检唤醒**：`watchdog.json` 加 `wake_coordinator`：
+- **巡检唤醒**（3.13.0 起用 `wake on` 打开，默认跟着现任协调者走，见 v3.13；下面是写死平台的写法）：`watchdog.json` 加 `wake_coordinator`：
 
   ```json
   "wake_coordinator": {
@@ -261,6 +262,24 @@ python .collab/scripts/collab.py delegate done T-003-S1 --summary "测试过了"
 6. **共同约束**：优先于所有 Agent；和用户当面说的冲突时先指出来，以用户确认的为准。
 
 同一个客户端的几个窗口共用一个 ID，脚本分不出是哪个窗口，规则写明只有收到委托的那个窗口算。
+
+### v3.13：唤醒跟着现任协调者走
+
+协调者的窗口不会自己醒来看信。3.6 就有巡检唤醒，但平台和 ID 是写死的，换了协调者还会去叫原来那个。现在：
+
+```
+python .collab/scripts/collab.py wake on --prompt "用户原话" --fallback claude   # 用户说了才开
+python .collab/scripts/collab.py wake                                            # 看状态：会用哪个平台、为什么先不唤醒
+python .collab/scripts/collab.py wake off
+```
+
+1. **跟着人走**：`wake_coordinator.platform` 写 `auto`，每次唤醒时看谁在任，用他那家的命令行、以他的 ID 拉起。`manual-codex` 用 codex，`manual-agy` 用 antigravity；要换平台，`coord take --platform` 或配置里的 `platforms`。
+2. **每次新会话**：读文件接手，处理完就退出，不反复接回同一个会话，所以不会越来越长，也不会和你开着的窗口抢。
+3. **不和窗口撞车**：协调者 15 分钟内刚用自己的 ID 动过总表或派过活，先不唤醒，事件留到下次。被唤醒期间用户换了人，它再改总表、派活会被拒绝。
+4. **顶替**：现任协调者在云端、本机拉不起来，或额度用完时，用 `fallback_platform`；没写就不唤醒，只通知用户。
+5. **控制花费**：默认关着；只有新来的事才触发，一次最多处理 20 封信，仍有冷却（30 分钟）和每日上限（12 次）。
+
+原来写死平台的配置照旧能用，想改成跟着走就 `wake on --follow --prompt "用户原话"`。
 
 ## 平台启动方式参考
 
