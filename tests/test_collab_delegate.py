@@ -386,6 +386,7 @@ class ScanTest(Base):
         self.assertNotIn("运行失败", out)
         self.assertEqual(len(list((self.c / "inbox" / "codex").glob("*.md"))), 1)
         self.assertIn("没做完", self.ok("delegate", "show", "T-001-S1"))
+        self.assertIn("整段重发原指令", self.no("retry", "T-001-S1"))     # 脚本代记的状态不算执行人的进度
 
     def test_dispute_goes_to_delegator(self):
         self.ok(*self.dele("--wait", "50"))
@@ -406,10 +407,12 @@ class PlatformTest(unittest.TestCase):
 
     def test_example_sessions(self):
         cfg = json.loads((REPO / ".collab" / "launchers.example.json").read_text(encoding="utf-8"))
-        for p in ("claude", "opencode"):
-            self.assertTrue(collab.uses_key(cfg["platforms"][p]["args"], "new_session"), p)
-        self.assertEqual(cfg["platforms"]["antigravity"]["events"], "agy-json")
-        self.assertTrue(cfg["platforms"]["antigravity"]["session_regex"])
+        self.assertTrue(collab.uses_key(cfg["platforms"]["claude"]["args"], "new_session"))
+        self.assertFalse(collab.uses_key(cfg["platforms"]["opencode"]["args"], "new_session"))   # 自己定 ID 会被免费模型当成额度用完
+        for p, ev, sid in (("antigravity", "agy-json", "1657f712-a5ea-441a-a912-642d269891e5"), ("opencode", "opencode-json", "ses_d5e6a0c87ffeuG6y")):
+            spec = cfg["platforms"][p]
+            self.assertEqual(spec["events"], ev)
+            self.assertEqual(collab.find_session(spec, "session id: %s\n" % sid), sid)
 
     def test_deny(self):
         with tempfile.TemporaryDirectory() as t:
@@ -441,6 +444,19 @@ class PlatformTest(unittest.TestCase):
         self.assertNotIn("failed", st)
         collab.agy_event_lines({"event": "result", "result": {"status": "SUCCESS", "response": "", "denied_actions": [{"action": "command"}]}}, st)
         self.assertIn("没放行", st["failed"])
+
+    def test_opencode_events(self):
+        st, out = {}, []
+        for e in ({"type": "step_start", "sessionID": "ses_1", "part": {}},
+                  {"type": "text", "sessionID": "ses_1", "part": {"text": "一\n二"}},
+                  {"type": "tool_use", "sessionID": "ses_1", "part": {"tool": "shell", "state": {"input": {"command": "x"}, "output": "42\r\n"}}}):
+            out += collab.opencode_event_lines(e, st)
+        self.assertEqual(out, ["session id: ses_1", "一", "二", "exec", 'shell {"command": "x"}', "42"])
+        err = collab.opencode_event_lines({"type": "error", "sessionID": "ses_1", "error": {
+            "type": "provider.free-limit", "message": "Free usage limit reached.", "retryAfterMs": 4491000}}, st)
+        row = collab.classify_error("failed", "\n".join(err))
+        self.assertEqual(row["error_class"], "quota")
+        self.assertTrue(row.get("reset_at"), row)
 
 
 if __name__ == "__main__":

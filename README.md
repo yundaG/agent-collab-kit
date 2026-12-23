@@ -241,7 +241,7 @@ python .collab/scripts/collab.py delegate done T-003-S1 --summary "测试过了"
 3. **权限**：默认 `work`（能改文件、能跑项目命令），只看用 `readonly`，`full` 要带用户原话。子任务的权限不能高于派活人；查不到派活人的权限时（你自己开的窗口）最高 `work`。
 4. **锁**：子任务借用派活人那次运行的工作区锁，不再报冲突；一个目录包含另一个也算冲突，`launch` 同样适用。
 5. **结果**：写信到派活人的信箱，列出改动的文件和范围外的改动。派活人已经结束的，加了 `--resume-parent` 就自动接回它的会话，否则通知你去客户端说「继续」。
-6. **续跑和追加**：`retry`、`followup`、`steer`、`abort`、`verify` 都认子任务编号，权限沿用派出时的。Claude 和 opencode 的会话 ID 由脚本先定好，agy 从事件里取，中途被杀也能接回原会话。
+6. **续跑和追加**：`retry`、`followup`、`steer`、`abort`、`verify` 都认子任务编号，权限沿用派出时的。Claude 的会话 ID 由脚本先定好，agy 和 opencode 从第一条事件里取，中途被杀也能接回原会话。
 7. **禁止访问的路径**：launchers.json 顶层 `deny_paths`，任何档位都生效。Claude 和 agy 会硬拦，Codex 和 opencode 只靠规则约束，派出前会提示。
 8. **派活人在沙箱里**：见 COORDINATOR.md「负责人自己派的子任务」，代为拉起默认关闭。
 

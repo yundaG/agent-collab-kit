@@ -1574,7 +1574,30 @@ def agy_event_lines(evt, st):
     return []
 
 
-EVENT_TRANSLATORS = {"codex-json": codex_event_lines, "agy-json": agy_event_lines}
+def opencode_event_lines(evt, st):
+    """opencode run --format json 的一行事件 → 日志行（3.11.0）。会话 ID 每条事件都有，第一条就记下；额度错误带重置时间。"""
+    out = []
+    if evt.get("sessionID") and not st.get("_sid"):
+        st["_sid"] = evt["sessionID"]
+        out.append("session id: %s" % evt["sessionID"])
+    kind, part = evt.get("type"), evt.get("part") or {}
+    if kind == "text":
+        out += str(part.get("text") or "").strip("\n").split("\n")
+    elif kind == "tool_use":
+        state = part.get("state") or {}
+        out += ["exec", "%s %s" % (part.get("tool", ""), clip(json.dumps(state.get("input") or {}, ensure_ascii=False), 400))]
+        text = state.get("error") or state.get("output") or ""
+        out += ([" 失败："] if state.get("error") else []) + [l for l in str(text).splitlines() if l.strip()][-20:]
+    elif kind == "error":
+        e = evt.get("error") if isinstance(evt.get("error"), dict) else {"message": str(evt.get("error") or "")}
+        msg = str(e.get("message") or (e.get("data") or {}).get("message") or e.get("type") or "")
+        if isinstance(e.get("retryAfterMs"), (int, float)):
+            msg += " Try again in %d minutes." % (e["retryAfterMs"] // 60000 + 1)
+        out.append("ERROR: %s" % msg)
+    return out
+
+
+EVENT_TRANSLATORS = {"codex-json": codex_event_lines, "agy-json": agy_event_lines, "opencode-json": opencode_event_lines}
 
 
 def turn_usage(c, plan, reported):
@@ -1688,7 +1711,7 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, p
     items = spec.get("args", [])
     lost = bool(sub) and not args.dry_run and bool(sandbox_blocks(spec))   # 在沙箱里拉起的，对方存不下会话，别记会话 ID，免得以后去续接
     if not session and not args.ephemeral and not lost and uses_key(items, "new_session"):   # 3.11.0：新会话的 ID 由这边先定好，中途被杀也能续接
-        values["new_session"] = "ses_" + os.urandom(13).hex() if cli_family(spec) == "opencode" else str(uuid.uuid4())
+        values["new_session"] = str(uuid.uuid4())
     if access:
         values["_access"] = {"args": acc_args, "placed": False}
         if not any(is_access_item(it) for it in items):
@@ -4653,7 +4676,8 @@ def sub_ended(c, row):
     changed, outside, how = sub_changes(c, s, row.get("workdir") or s["root"], row["run_id"], row.get("base_commit"))
     # 执行人已经结束，忘了改进度状态的话由脚本代记，不然会一直报「进度停滞」
     if task_progress(c, s["agent"], s["id"])[0] == "进行中":
-        progress_update(c, s["agent"], s["id"], sets={"状态": "待验收" if oc == "ok" else "阻塞", "更新时间": fmt(now())},
+        # 没做完时不动「更新时间」：retry 靠它判断执行人自己有没有留下进度，代记的不算
+        progress_update(c, s["agent"], s["id"], sets={"状态": "待验收", "更新时间": fmt(now())} if oc == "ok" else {"状态": "阻塞"},
                         log="collab.py 代记：运行 %s %s" % (row["run_id"], OUTCOME_TEXT.get(oc, oc)))
     return sub_update(c, s["id"], state=state, run_id=row["run_id"], outcome=oc, verdict=row.get("verdict") or "", changed=changed[:200],
                       outside=outside[:200], changes_note=how, ended=iso(now()))
