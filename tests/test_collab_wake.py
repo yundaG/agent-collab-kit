@@ -281,6 +281,108 @@ class WakeTest(unittest.TestCase):
         self.assertIn("a.md", prompt)
         self.assertIn(r["run_id"], prompt)
 
+    # ---- 3.13.0：跟着现任协调者走 ----
+
+    def seat(self, who, *a):
+        rc, out = self.cli("coord", "take", "--id", who, "--prompt", "你来协调", *a)
+        self.assertEqual(rc, 0, out)
+        (self.c / "runs" / "coord" / "seen.json").unlink()      # 当作窗口早就停下了
+        return out
+
+    def follow(self, **k):
+        """两个假平台冒充 codex 和 claude，唤醒配成 auto。"""
+        cfg = json.loads((self.c / "launchers.json").read_text(encoding="utf-8"))
+        acc = {"aliases": {"work": "w"}, "modes": {"w": {"args": []}}}
+        for n in ("codex", "claude"):
+            cfg["platforms"][n] = dict(cfg["platforms"]["ok"], family=n, access=acc, args=cfg["platforms"]["ok"]["args"] + [{"access": True}])
+        (self.c / "launchers.json").write_text(json.dumps(cfg), encoding="utf-8")
+        self.cfg(wake=dict({"platform": "auto", "cooldown_minutes": 0}, **k))
+
+    def test_follows_seat(self):
+        self.follow()
+        self.seat("manual-codex")
+        self.letter("a.md")
+        self.scan()
+        r = self.wait_wakes_done(1)[0]
+        self.assertEqual((r["platform"], r["agent"], r["access"]), ("codex", "manual-codex", "w"))
+        prompt = (self.c / "prompt-1.txt").read_text(encoding="utf-8")
+        self.assertIn("--as manual-codex", prompt)
+        self.assertIn("最多 20 封", prompt)
+        self.assertIn("平台 claude 拉起", self.seat("manual-claude"))
+        self.letter("b.md")
+        self.scan()
+        r = self.wait_wakes_done(2)[1]
+        self.assertEqual((r["platform"], r["agent"]), ("claude", "manual-claude"))
+        rc, out = self.cli("wake")
+        self.assertIn("跟着现任协调者 manual-claude", out)
+
+    def test_cloud_seat_needs_fallback(self):
+        self.follow()
+        self.seat("claude-cloud-1")
+        self.letter("a.md")
+        self.scan()
+        self.assertIn("在本机拉不起来", self.scan())
+        self.assertEqual(self.scan(), "")                       # 同一个原因只报一次
+        self.assertEqual(self.wakes(), [])
+        self.follow(fallback_platform="claude")
+        self.scan()
+        r = self.wait_wakes_done(1)[0]
+        self.assertEqual((r["platform"], r["agent"]), ("claude", "claude-cloud-1"))
+
+    def test_quiet_window_and_quota(self):
+        self.follow()
+        self.seat("manual-codex")
+        self.cli("task", "new", "x", "--as", "manual-codex")
+        self.letter("a.md")
+        self.scan()
+        time.sleep(0.5)
+        self.assertEqual(self.wakes(), [])                      # 协调者的窗口刚动过总表
+        self.assertIn("先不唤醒", self.cli("wake")[1])
+        (self.c / "runs" / "coord" / "seen.json").unlink()
+        until = collab.iso(collab.now() + dt.timedelta(hours=1))
+        collab.ledger_append(self.c, {"run_id": "q", "kind": "launch", "platform": "codex", "status": "done", "outcome": "quota", "start": until, "reset_at": until})
+        self.scan()
+        time.sleep(0.5)
+        self.assertEqual(self.wakes(), [])                      # 额度没恢复，不去撞
+        self.follow(fallback_platform="claude")
+        self.scan()
+        self.assertEqual(self.wait_wakes_done(1)[0]["platform"], "claude")
+
+    def test_woken_session_loses_power_when_replaced(self):
+        self.follow()
+        self.seat("manual-codex")
+        self.cli("task", "new", "x", "--as", "manual-codex")
+        self.seat("manual-claude")
+        e = dict(os.environ, PYTHONIOENCODING="utf-8", COLLAB_WAKE="1", COLLAB_AGENT="manual-codex", COLLAB_RUN_ID="w")
+        for a in (["task", "set", "T-001", "--as", "manual-codex", "--state", "暂停"], ["launch", "T-001", "z", "--platform", "ok"]):
+            r = subprocess.run([sys.executable, str(SCRIPT), "--collab", str(self.c)] + a, capture_output=True, text=True, encoding="utf-8", env=e)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("现在的协调者是 manual-claude", r.stderr)
+
+    def test_switch_on_off(self):
+        self.follow()
+        self.cfg()
+        self.seat("manual-codex")
+        rc, out = self.cli("wake", "on")
+        self.assertIn("只有用户能打开", out)
+        rc, out = self.cli("wake", "on", "--prompt", "打开唤醒", "--daily-max", "3")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("平台 codex", out)
+        self.assertIn("从没跑过", out)
+        w = json.loads((self.c / "watchdog.json").read_text(encoding="utf-8"))
+        self.assertEqual((w["wake_coordinator"]["platform"], w["wake_coordinator"]["daily_max"]), ("auto", 3))
+        self.assertTrue(w["notify"]["command"])                 # 其余配置不动
+        self.assertEqual(self.cli("wake", "off")[0], 0)
+        self.letter("a.md")
+        self.scan()
+        time.sleep(0.5)
+        self.assertEqual(self.wakes(), [])
+        self.seat("coordinator")
+        rc, out = self.cli("wake", "on", "--prompt", "打开唤醒")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("没打开", out)
+        self.assertFalse(json.loads((self.c / "watchdog.json").read_text(encoding="utf-8"))["wake_coordinator"]["enabled"])
+
     def test_bad_wake_config_reported(self):
         self.cfg(wake={"platform": None})
         out = self.scan()

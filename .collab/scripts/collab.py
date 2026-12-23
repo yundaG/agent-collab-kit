@@ -23,6 +23,7 @@
   python .collab/scripts/collab.py watch [--quiet]        定时巡检一次（计划任务每 3–5 分钟跑，纯脚本不调模型）：inbox 新信、
                                                           运行失败/进程已死、进度停滞、锁过期、插话没确认；同一事件只报一次
   python .collab/scripts/collab.py watch alerts | ack <A-n|all> | schedule [--every 5] [--install]   消息、确认、建计划任务
+  python .collab/scripts/collab.py wake on --prompt "用户原话" [--fallback claude] | off   开、关唤醒；默认跟着现任协调者的平台走
   python .collab/scripts/collab.py wake [status] | now [--force] | prompt [--if-pending]   唤醒协调者：巡检有新事件时按 watchdog.json
                                                           的 wake_coordinator 拉起一次性协调者会话（冷却、每日上限、不重叠）
   python .collab/scripts/collab.py notify "内容" [--kind question|report] [--title 标题]   用 watchdog.json 的通知命令推给用户
@@ -75,7 +76,7 @@ STALE_HOURS = 4
 ACTIVE_STATES = ("进行中", "阻塞", "有异议")
 LOCK_MARGIN_MIN = 15          # 工作区锁的有效期 = 超时 + 这么多分钟
 DEFAULT_TIMEOUT = 3600
-KIT_VERSION = "3.12.0"      # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
+KIT_VERSION = "3.13.0"      # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
 # Windows：后台监督进程是 DETACHED_PROCESS（没有控制台），它再拉起的控制台程序（agy、codex、git 等）
 # 会各自弹出新的控制台窗口。所有子进程都加 CREATE_NO_WINDOW 静默运行（3.1.1）。
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
@@ -1418,7 +1419,7 @@ def account_group(cfg, platform):
 
 def quota_block(runs, platform):
     """这个账号（平台）最近一次运行是否额度用完、还没到重置时间。返回 None 或一句说明。"""
-    done = [r for r in runs if r.get("kind") in ("launch", "discuss") and r.get("platform") == platform and r.get("status") == "done"]
+    done = [r for r in runs if r.get("kind") in ("launch", "discuss", "wake") and r.get("platform") == platform and r.get("status") == "done"]
     if not done or done[-1].get("outcome") != "quota":
         return None
     r = done[-1]
@@ -2505,6 +2506,8 @@ def cmd_launch(c, args):
             print("%s：%s" % ("警告（--dry-run）" if args.dry_run else "按 --force 照派，忽略", wb))
         else:
             sys.exit(wb + "\n（确认要另派就加 --force）")
+    if not args.dry_run and launch_from_sandbox(c, args):
+        return
     if args.watch:
         args.watch_info = watch_params(c, args)
     plan = prepare(c, args)
@@ -4984,12 +4987,92 @@ def requests_enabled(c):
     return isinstance(cfg, dict) and cfg.get("enabled") is True
 
 
+def sandbox_refusal(spec, platform, blocked):
+    """在沙箱里直接拉起一定不成的（实测：Codex 沙箱里再起 codex）→ 说明；还能试的返回空串。"""
+    if cli_family(spec) != "codex":
+        return ""
+    return ("你在沙箱里，写不了 %s，%s 起不来，没有派出去。可以改派 claude；或者告诉用户在 watchdog.json 打开 delegate_requests，由沙箱外的巡检代为拉起。"
+            "汇报时照实写没派成" % (blocked, platform))
+
+
+def launch_from_sandbox(c, args):
+    """协调者在沙箱里派正式任务：用户打开了代为拉起就留请求（返回 True），一定拉不起来的直接拒绝，其余照常试。"""
+    try:
+        spec = platform_cfg(load_launchers(c)[0], args.platform) or {}
+    except SystemExit:
+        return False
+    blocked = sandbox_blocks(spec)
+    if not blocked:
+        return False
+    if not requests_enabled(c):
+        why = sandbox_refusal(spec, args.platform, blocked)
+        if why:
+            sys.exit(why)
+        print("警告：你在沙箱里，写不了 %s：对方存不下会话，之后续跑会新开会话；agy 跑不了测试，opencode 可能起不来。" % blocked)
+        return False
+    req = {"kind": "launch", "task": args.task, "agent": args.agent, "platform": args.platform, "by": args.by or os.environ.get("COLLAB_AGENT") or "",
+           "access": args.access or ("readonly" if args.readonly else "work"), "model": args.model or "", "effort": args.effort or "", "preset": args.preset or "",
+           "time": iso(now())}
+    bad = launch_request_bad(c, req)
+    if bad:
+        sys.exit("你在沙箱里，要由巡检代为拉起，但这次不行：" + bad)
+    write_json(requests_dir(c) / ("launch-%s-%s.json" % (args.task, args.agent)), req)
+    print("你在沙箱里，已留下代为拉起的请求，巡检下一轮（最多几分钟）检查后派给 %s。%s" % (args.agent, "验收合约不会自动跑，结束后自己 `verify`。" if args.verify else ""))
+    return True
+
+
+def launch_request_bad(c, r):
+    """代为拉起正式任务的请求只认这几个字段，逐个检查；不合格返回原因。"""
+    if not r.get("by") or r["by"] != coordinator_id(c):
+        return "派活人 %s 不是现任协调者 %s" % (r.get("by") or "（没写 --as）", coordinator_id(c) or "（空）")
+    if not re.fullmatch(r"T-[0-9]+", str(r.get("task"))) or not parent_row(c, r["task"]):
+        return "TASKS.md 里没有任务 %s" % str(r.get("task"))[:40]
+    if r.get("access") not in ("readonly", "work"):
+        return "权限只能是 readonly 或 work"
+    if not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,60}", str(r.get("agent"))):
+        return "Agent ID 写法不对"
+    cfg = load_launchers(c)[0]
+    if r.get("platform") not in (cfg.get("platforms") or {}) and r.get("platform") not in (cfg.get("accounts") or {}):
+        return "launchers.json 里没有平台 %s" % str(r.get("platform"))[:40]
+    for k in ("model", "effort", "preset"):
+        if r.get(k) and not re.fullmatch(r"[A-Za-z0-9][\w./:#@-]{0,119}", str(r[k])):
+            return "%s 的写法不对" % k
+    return ""
+
+
+def scan_launch_request(c, f):
+    """巡检（沙箱外）代为派一个正式任务。返回 (拒绝的原因, 输出)。"""
+    try:
+        r = json.loads(read(f))
+    except ValueError:
+        return "请求不是合法 JSON", ""
+    why = "watchdog.json 没打开 delegate_requests，不代为拉起" if not requests_enabled(c) else launch_request_bad(c, r) if isinstance(r, dict) else "请求格式不对"
+    if why:
+        return why, ""
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--collab", str(c), "launch", r["task"], r["agent"], "--platform", r["platform"],
+           "--as", r["by"], "--access", r["access"], "--background"]
+    for k in ("model", "effort", "preset"):
+        cmd += ["--" + k, str(r[k])] if r.get(k) else []
+    x = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, cwd=str(c.parent),
+                       env=dict({k: v for k, v in os.environ.items() if not k.startswith("COLLAB_")}, PYTHONIOENCODING="utf-8"), **NO_WINDOW)
+    out = (x.stdout or "") + (x.stderr or "")
+    return (tail(out.strip(), 300) or "launch 退出码 %s" % x.returncode) if x.returncode else "", out
+
+
 def scan_requests(c, dry):
     """派活人在沙箱里拉不起别的 CLI 时留下的请求：重新检查一遍，合格才由巡检（沙箱外）拉起。默认关闭，由用户在 watchdog.json 打开。"""
     events = []
     d = requests_dir(c)
     for f in sorted(d.glob("*.json")) if d.is_dir() and not dry else []:
         sid = f.stem
+        if sid.startswith("launch-"):
+            why, out = scan_launch_request(c, f)
+            (d / "done").mkdir(exist_ok=True)
+            write_json(d / "done" / ("%s-%s.json" % (sid, now().strftime("%Y%m%d-%H%M%S"))), {"request": read(f)[:2000], "time": iso(now()), "refused": why, "output": tail(out, 1500)})
+            f.unlink()
+            if why:
+                events.append(_ev("sub-request", "launch-request:%s:%s" % (sid, os.urandom(4).hex()), "%s 代为拉起没成：%s" % (sid[7:], why[:200]), "协调者改好再派"))
+            continue
         s = load_sub(c, sid)
         why, buf = "", io.StringIO()
         if not requests_enabled(c):
@@ -5087,6 +5170,8 @@ def cmd_delegate_new(c, a):
     use_request = bool(a.request) or (bool(blocked) and requests_enabled(c))
     if a.request and not requests_enabled(c):
         sys.exit("代为拉起没打开。要用户在 .collab/watchdog.json 写 \"delegate_requests\": {\"enabled\": true}，并装好定时巡检")
+    if blocked and not use_request and sandbox_refusal(spec, a.to, blocked):
+        sys.exit(sandbox_refusal(spec, a.to, blocked))
     if use_request:
         bad, _ = sub_validate(c, s, request=True)
         if bad:
@@ -5373,9 +5458,11 @@ def need_seat(c, me, what):
     if me != cur:
         sys.exit("现在的协调者是 %s，不是 %s，不能%s。有事写信到 inbox/coordinator/；用户刚说了换你来，就先 `collab.py coord take --id %s --prompt \"用户原话\"`"
                  % (cur, me, what, me))
+    if not os.environ.get("COLLAB_WAKE"):
+        coord_seen(c, me)   # 有窗口在干活，巡检先不唤醒
 
 
-def coord_switch(c, new, prompt, note="", hours=None, where="", auto=False):
+def coord_switch(c, new, prompt, note="", hours=None, where="", auto=False, platform=""):
     """换人：留快照、改表、记任期、移交没结的异议和子任务、通知旧协调者和用户。返回 (旧 ID, 快照目录)。"""
     t = now()
     with FileLock(c / "COORDINATOR.md"):
@@ -5398,7 +5485,8 @@ def coord_switch(c, new, prompt, note="", hours=None, where="", auto=False):
             "任期开始": fmt(t) + ("（到 %s 自动交回）" % fmt(from_iso(until)) if until else ""),
             "指定人": "用户" + ("（到时间自动交回）" if auto else "，原话：「%s」" % clip(prompt, 200)),
             "怎么找它": mine.get("怎么找它") or "给 `inbox/coordinator/` 写信；用户在 %s 里直接找" % client})
-        terms.append({"n": (terms[-1]["n"] if terms else 0) + 1, "id": new, "start": iso(t), "until": until, "prompt": prompt,
+        platform = platform or next((x.get("platform") for x in reversed(terms) if x["id"] == new and x.get("platform")), "")
+        terms.append({"n": (terms[-1]["n"] if terms else 0) + 1, "id": new, "platform": platform, "start": iso(t), "until": until, "prompt": prompt,
                       "note": note or ("到时间自动交回" if auto else ""), "snapshot": snap.name})
         coord_save_terms(c, terms)
     for d in all_disputes(c):   # 没结的异议以后由新协调者回应
@@ -5464,6 +5552,10 @@ def cmd_coord_take(c, a):
     late = coord_expire(c)
     if late:
         print(late)
+    if a.platform:
+        lc = load_launchers(c)[0]
+        if a.platform not in (lc.get("platforms") or {}) and a.platform not in (lc.get("accounts") or {}):
+            sys.exit("launchers.json 里没有平台 %s" % a.platform)
     cur = coordinator_id(c)
     if cur == a.id and a.hours and coord_terms(c):   # 还是同一个人，只改时限
         with FileLock(c / "COORDINATOR.md"):
@@ -5476,7 +5568,7 @@ def cmd_coord_take(c, a):
     elif cur == a.id:
         print("你（%s）已经是协调者，不用再换。当前情况：\n" % a.id)
     else:
-        old, snap = coord_switch(c, a.id, prompt, " ".join(a.note or []), a.hours, a.where or "")
+        old, snap = coord_switch(c, a.id, prompt, " ".join(a.note or []), a.hours, a.where or "", platform=a.platform or "")
         print("协调者：%s → %s%s\n- 换之前的总表快照：%s\n- 任期记录：%s" % (
             old or "（空）", a.id, "，%g 小时后自动交回" % a.hours if a.hours else "，直到用户再换人", snap.as_posix(), (c / COORD_LOG).as_posix()))
         who = client_name(a.id)
@@ -5490,9 +5582,12 @@ def cmd_coord_take(c, a):
             print("警告：通知用户失败，你要当面告诉用户已经换人：%s" % e)
         if a.id not in roster_ids(c):
             print("提醒：PROJECT.md 名册里还没有 %s，你来补上" % a.id)
-        w = load_watchdog_cfg(c)[0].get("wake_coordinator") or {}
-        if w.get("enabled"):
-            print("提醒：巡检唤醒协调者用的还是 watchdog.json 里的平台 %s%s，要换成你这边的，请用户改" % (w.get("platform") or "（自定义命令）", "、ID %s" % w["agent"] if w.get("agent") else ""))
+        coord_seen(c, a.id)
+        w, _ = wake_cfg(load_watchdog_cfg(c)[0])
+        if w:
+            plat, _, bad, _ = wake_target(c, w)
+            print("巡检唤醒开着：%s" % (bad or ("有新事件、你这个窗口又没在干活时，会用平台 %s 拉起一个你的分身处理" % plat if w.get("platform") == "auto" else
+                                         "用的是写死的%s，要跟着你走就请用户同意后 `wake on --follow --prompt \"原话\"`" % ("平台 " + plat if plat else "自定义命令"))))
         print("%s 的窗口如果还开着，告诉用户它不再是协调者了。\n" % client_name(old)) if old and old != a.id else None
     print(COORD_POWERS.format(id=a.id))
     print("\n# 接手清单\n\n" + coord_brief(c))
@@ -5557,6 +5652,7 @@ def coord_parser():
     p.add_argument("--prompt-file", help="原话在这个 UTF-8 文件里")
     p.add_argument("--hours", type=float, help="用户说了时限才加，到点自动交回前一任；不加就一直到用户再换人")
     p.add_argument("--where", help="平台与位置怎么写（默认按 ID 认客户端）")
+    p.add_argument("--platform", help="巡检唤醒你时用 launchers.json 里的哪个平台（默认按 ID 认，如 manual-codex 用 codex）")
     p.add_argument("--note", nargs="+", help="说明")
     p = sub.add_parser("back", help="交回前一任")
     p.add_argument("--id", help="现任协调者自己交回时写自己的 ID")
@@ -5665,7 +5761,7 @@ def cmd_task(c, args):
 def launch_seat_check(c, args):
     """派正式任务要在任的协调者。换过协调者的项目必须报 ID（--as），免得被换下的那个窗口还在派。"""
     env = os.environ.get("COLLAB_AGENT", "")
-    me = args.by or (env if not os.environ.get("COLLAB_WAKE") else "")
+    me = args.by or (env if not os.environ.get("COLLAB_WAKE") or coord_terms(c) else "")
     if me:
         need_seat(c, me, "派正式任务（自己的任务要找帮手用 `collab.py delegate`）")
     elif len(coord_terms(c)) > 1 and not os.environ.get("COLLAB_WAKE") and not args.dry_run:
@@ -7479,6 +7575,8 @@ WAKE_TASK = "WAKE"            # 唤醒运行在账本里的任务 ID（kind=wake
 WAKE_COOLDOWN_MIN = 30        # 两次唤醒之间至少隔这么久（分钟）
 WAKE_DAILY_MAX = 12           # 每天最多唤醒几次
 WAKE_TIMEOUT_MIN = 30         # 一次唤醒最多跑多久（分钟）
+WAKE_QUIET_MIN = 15           # 现任协调者这么多分钟内刚动过总表或派过活，说明有窗口在干，先不唤醒
+WAKE_LETTERS = 20             # 一次唤醒最多处理多少封信，剩下的下次接着办
 WAKE_EXIT_NOTHING = 3         # wake prompt --if-pending：没有待处理时的退出码
 WAKE_SKIP_KINDS = ("retry", "config", "wake-failed", "wake-capped", "wake-config")   # 这些消息只通知用户，不唤醒
 NOTIFY_KINDS = {"info": "通知", "question": "需要你回答", "report": "协调者处理报告"}
@@ -7493,7 +7591,7 @@ WAKE_PROMPT = """你是项目「{project}」的协调者（ID `{agent}`）。这
 {asks}
 ## 怎么做
 
-1. 逐条处理上面的消息和 `.collab/inbox/coordinator/` 里的信。协调者权限内能办的直接办：看进度和日志、跑验收、`retry`、按 TASKS.md 派下一步、回应异议、更新 TASKS.md。派活一律 `launch ... --background`，派出去就算办完。
+1. 先办上面的消息，再办 `.collab/inbox/coordinator/` 里的信，一次最多 {letters} 封，剩下的写进汇报，下次接着办。协调者权限内能办的直接办：看进度和日志、跑验收、`retry`、按 TASKS.md 派下一步、回应异议。改总表用 `python .collab/scripts/collab.py task set <任务> --as {agent} ...`，派活用 `launch ... --as {agent} --background`，派出去就算办完；派不成（例如你在沙箱里拉不起对方）就在汇报里照实写没派成、为什么。提示你不在任，说明用户刚换了协调者：马上停手，不要再改任何东西，直接结束。
 2. 办完一封信就把它移到 `.collab/inbox/coordinator/done/`；不是信的消息办完跑 `python .collab/scripts/collab.py watch ack <编号> --note "怎么处理的"`。条件已经消失的消息不用管。
 3. 需要用户拍板的（不可撤销的操作、改目标或范围、额度或登录问题、你拿不准的）不要自己定，问用户。一次只问一件事，有几件就分开问几条，每条都给背景、选项和你的推荐：
    `python .collab/scripts/collab.py ask "<一句话问题>" --background "<为什么现在要定、已知情况>" --option "<选项一>" --option "<选项二>" --recommend A --why "<为什么推荐它>"`
@@ -7533,7 +7631,77 @@ def coordinator_id(c):
 
 
 def wake_agent(c, w):
-    return re.sub(r"[^\w.-]+", "-", str((w or {}).get("agent") or coordinator_id(c) or "coordinator")).strip("-") or "coordinator"
+    """唤醒用谁的 ID：跟着现任协调者走。配置里写死的 agent 只在没用过 coord 换人、平台也不是 auto 时才算。"""
+    fixed = str((w or {}).get("agent") or "")
+    if coord_terms(c) or (w or {}).get("platform") == "auto":
+        fixed = coordinator_id(c) or fixed
+    return re.sub(r"[^\w.-]+", "-", fixed or coordinator_id(c) or "coordinator").strip("-") or "coordinator"
+
+
+SEAT_FAMILY = {"codex": "codex", "claude": "claude", "opencode": "opencode", "agy": "antigravity", "antigravity": "antigravity"}
+
+
+def seat_platform(c, w, seat):
+    """现任协调者在本机用 launchers.json 里的哪个平台拉起。认不出（云端的、用户本人）返回空串。"""
+    try:
+        cfg, _ = load_launchers(c)
+    except SystemExit:
+        return ""
+    plats = cfg.get("platforms") or {}
+    terms = coord_terms(c)
+    chosen = str((w.get("platforms") or {}).get(seat) or (terms[-1].get("platform") if terms and terms[-1]["id"] == seat else "") or "")
+    if chosen:
+        return chosen if chosen in plats or chosen in (cfg.get("accounts") or {}) else ""
+    parts = [x for x in seat.split("-") if x != "manual"]
+    fam = SEAT_FAMILY.get(parts[0]) if parts and "cloud" not in parts else None
+    hits = [n for n in plats if fam and cli_family(platform_cfg(cfg, n) or {}) == fam and (platform_cfg(cfg, n) or {}).get("auto", True)]
+    return fam if fam in hits else hits[0] if hits else ""
+
+
+def wake_target(c, w):
+    """这次唤醒用哪个平台 → (平台, 说明, 拉不起来的原因, 要等的原因)。写死了平台或自定义命令的照旧。"""
+    if w.get("platform") != "auto":
+        return str(w.get("platform") or ""), "", "", ""
+    seat, back = coordinator_id(c), str(w.get("fallback_platform") or "")
+    if not seat:
+        return "", "", "现任协调者没指定，唤醒不了。在任意客户端里说一句让谁当协调者", ""
+    plat = seat_platform(c, w, seat)
+    if not plat:
+        if back:
+            return back, "现任协调者 %s 在本机拉不起来，用后备平台 %s 顶替" % (seat, back), "", ""
+        return "", "", "现任协调者 %s 在本机拉不起来（不是本机的命令行客户端）。要么换一个本机的协调者，要么在 wake_coordinator 写 fallback_platform" % seat, ""
+    blocked = quota_block(ledger_runs(c), plat)
+    if blocked:
+        if back and back != plat and not quota_block(ledger_runs(c), back):
+            return back, "%s %s，先用后备平台 %s" % (plat, blocked, back), "", ""
+        return plat, "", "", "%s %s" % (plat, blocked)
+    return plat, "跟着现任协调者 %s" % seat, "", ""
+
+
+def coord_seen(c, seat=None):
+    """现任协调者最近一次以自己的身份动总表、派活的时间。给 seat 时记下来（被唤醒的会话不算）。"""
+    p = coord_dir(c) / "seen.json"
+    if seat:
+        try:
+            write_json(p, {"id": seat, "time": iso(now())})
+        except OSError:
+            pass
+        return None
+    try:
+        v = json.loads(read(p) or "{}")
+    except ValueError:
+        return None
+    return from_iso(v.get("time")) if v.get("id") == coordinator_id(c) else None
+
+
+def wake_hold(c, w, wait=""):
+    """现在不该唤醒的原因：额度没恢复，或协调者的窗口正在干活。"""
+    if wait:
+        return wait
+    t, quiet = coord_seen(c), wake_minutes(w, "quiet_minutes", WAKE_QUIET_MIN)
+    if t and (now() - t).total_seconds() < quiet * 60:
+        return "协调者 %s刚动过总表或派过活，等它停下 %g 分钟再唤醒" % (age_text(t), quiet)
+    return ""
 
 
 def wake_minutes(w, key, default):
@@ -7580,6 +7748,8 @@ def wake_scan_events(c, cfg, state, dry):
         events.append(_ev("wake-config", "wake-config:" + hashlib.sha256(err.encode("utf-8")).hexdigest()[:12], err,
                           "改好 .collab/%s 的 wake_coordinator；改好前不唤醒" % WATCHDOG_FILE))
     ws = state.get("wake") or {}
+    if w and str(ws.get("last_error") or "").startswith("现任协调者") and not wake_target(c, w)[2]:
+        ws["last_error"] = ""   # 换了本机能拉起的协调者，原来的问题没了
     if w and ws.get("last_error"):
         le = ws["last_error"]
         events.append(_ev("wake-config", "wake-config:" + hashlib.sha256(le.encode("utf-8")).hexdigest()[:12],
@@ -7665,23 +7835,32 @@ def wake_prompt(c, w, alerts, run_id="", agent=None):
         run="，运行 ID `%s`" % run_id if run_id else "", root=c.parent, collab=c,
         alerts=wake_alert_lines(alerts), asks=wake_ask_lines(c), extra=("\n补充要求（用户在 watchdog.json 里写的）：\n" + extra + "\n") if extra else "",
         reply=str(w.get("reply_instructions") or WAKE_REPLY_DEFAULT),
-        timeout="%g" % wake_minutes(w, "timeout_minutes", WAKE_TIMEOUT_MIN))
+        timeout="%g" % wake_minutes(w, "timeout_minutes", WAKE_TIMEOUT_MIN),
+        letters="%g" % wake_minutes(w, "max_letters", WAKE_LETTERS))
 
 
 def wake_plan(c, w, alerts, dry=False):
     """拼一次唤醒的运行计划（和 launch 同一套：账本、日志、超时、abort），不拿工作区锁、不带插话信箱。"""
     agent = wake_agent(c, w)
     timeout = int(wake_minutes(w, "timeout_minutes", WAKE_TIMEOUT_MIN) * 60)
+    auto = w.get("platform") == "auto"
     if w.get("platform"):
-        ns = argparse.Namespace(task=WAKE_TASK, agent=agent, platform=str(w["platform"]), model=w.get("model") or None,
-                                effort=w.get("effort") or None, speed=None, write=True, readonly=False, root=None,
+        plat, why, err, _ = wake_target(c, w)
+        if err:
+            sys.exit(err)
+        # auto：换了协调者平台就变，写死的模型名对不上，只认 preset；权限用 work（能改文件、能跑命令），可以在 access 里改
+        ns = argparse.Namespace(task=WAKE_TASK, agent=agent, platform=plat, model=None if auto else w.get("model") or None,
+                                effort=None if auto else w.get("effort") or None, speed=None, preset=w.get("preset") or None,
+                                write=not (auto or w.get("access")), readonly=False, access=w.get("access") or ("work" if auto else None), root=None,
                                 ephemeral=False, dry_run=dry, timeout=timeout, idle_timeout=w.get("idle_timeout_seconds"),
                                 session=None, background=True, wait_lock=0, verify=False, failover=False,
                                 failover_tried=[], account_group=None, worktree=False)
         prompt = wake_prompt(c, w, alerts, "", agent)   # 运行 ID 在环境变量 COLLAB_RUN_ID 里
         plan = prepare(c, ns, prompt_override=prompt, suffix="-wake", steer=False)
         if not plan["spec"].get("auto", True):
-            sys.exit("wake_coordinator.platform=%s 在 launchers.json 里是 auto: false，不能自动拉起" % w["platform"])
+            sys.exit("wake_coordinator.platform=%s 在 launchers.json 里是 auto: false，不能自动拉起" % plat)
+        if why:
+            plan["notes"].insert(0, why)
     else:
         cmd = w["command"]
         if not isinstance(cmd, list) or not cmd:
@@ -7739,6 +7918,13 @@ def wake_after_scan(c, cfg, state, new):
     last = from_iso(ws.get("last_start"))
     if last and (now() - last).total_seconds() < wake_minutes(w, "cooldown_minutes", WAKE_COOLDOWN_MIN) * 60:
         return
+    _, _, bad, wait = wake_target(c, w)
+    if bad:
+        ws["last_error"] = bad
+        return
+    ws["hold"] = wake_hold(c, w, wait)
+    if ws["hold"]:
+        return
     if len(wake_today(ws)) >= int(w.get("daily_max", WAKE_DAILY_MAX)):
         return
     todo = sorted((alerts[k] for k in pend), key=lambda a: int(a["id"].split("-")[1]))
@@ -7767,11 +7953,17 @@ def wake_status_lines(c, st):
     if not w:
         return lines, warns
     run = wake_running(c, ws)
+    plat, why, bad, wait = wake_target(c, w)
+    if bad:
+        warns.append("唤醒协调者：" + bad)
     lines.append("- 唤醒协调者：%s（ID %s，冷却 %g 分钟，今天 %d/%s 次）%s" % (
-        "平台 " + str(w["platform"]) if w.get("platform") else "自定义命令", wake_agent(c, w),
+        "平台 %s%s" % (plat or "拉不起来", "，" + why if why else "") if w.get("platform") else "自定义命令", wake_agent(c, w),
         wake_minutes(w, "cooldown_minutes", WAKE_COOLDOWN_MIN), len(wake_today(ws)), w.get("daily_max", WAKE_DAILY_MAX),
         "；正在跑 %s（%s）" % (run["run_id"], age_text(from_iso(run.get("start")))) if run else
         "；%d 条等下次唤醒" % len(ws.get("pending") or []) if ws.get("pending") else ""))
+    hold = wake_hold(c, w, wait) if ws.get("pending") and not run else ""
+    if hold:
+        lines.append("  - 先不唤醒：" + hold)
     lr = ws.get("last_result") or {}
     if lr:
         lines.append("  - 上次：%s %s（%s）" % (lr.get("run_id"), OUTCOME_TEXT.get(lr.get("outcome"), lr.get("outcome")),
@@ -7779,13 +7971,70 @@ def wake_status_lines(c, st):
         if lr.get("outcome") != "ok":
             warns.append("上次唤醒协调者 %s 没正常结束（%s）：看 `collab.py runs --task %s` 和日志" % (
                 lr.get("run_id"), OUTCOME_TEXT.get(lr.get("outcome"), lr.get("outcome")), WAKE_TASK))
-    if ws.get("last_error"):
+    if ws.get("last_error") and ws["last_error"] != bad and not (w.get("platform") == "auto" and ws["last_error"].startswith("现任协调者")):
         warns.append("唤醒协调者没拉起来：%s" % ws["last_error"])
     return lines, warns
 
 
 def cmd_wake(c, args):
-    {None: cmd_wake_status, "status": cmd_wake_status, "now": cmd_wake_now, "prompt": cmd_wake_prompt}[args.kcmd](c, args)
+    {None: cmd_wake_status, "status": cmd_wake_status, "now": cmd_wake_now, "prompt": cmd_wake_prompt, "on": cmd_wake_switch,
+     "off": cmd_wake_switch}[args.kcmd](c, args)
+
+
+def cmd_wake_switch(c, args):
+    """开、关巡检唤醒：改 watchdog.json 的 wake_coordinator，其余配置不动。唤醒要花额度，只有用户能开。"""
+    on = args.kcmd == "on"
+    if os.environ.get("COLLAB_RUN_ID"):
+        sys.exit("被拉起来的会话不能开关唤醒，这是用户的开关")
+    said = (getattr(args, "prompt", None) or "").strip()
+    if on and not said:
+        sys.exit("唤醒会自动花额度，只有用户能打开：加 --prompt \"用户让你打开的原话\"")
+    p = c / WATCHDOG_FILE
+    try:
+        cfg = json.loads(read(p) or "{}")
+    except ValueError as e:
+        sys.exit("%s 不是合法 JSON，先改好：%s" % (p, e))
+    w = cfg.get("wake_coordinator") if isinstance(cfg.get("wake_coordinator"), dict) else {}
+    if not on:
+        if not w or w.get("enabled") is False:
+            print("唤醒本来就是关着的")
+            return
+        w["enabled"] = False
+    else:
+        try:
+            plats = load_launchers(c)[0]
+        except SystemExit:
+            plats = {}
+        if args.fallback and args.fallback not in (plats.get("platforms") or {}):
+            sys.exit("launchers.json 里没有平台 %s" % args.fallback)
+        if not w.get("platform") and not w.get("command") or args.follow:
+            w["platform"] = "auto"
+        w["enabled"] = True
+        for k, v in (("fallback_platform", args.fallback), ("daily_max", args.daily_max), ("cooldown_minutes", args.cooldown), ("preset", args.preset)):
+            if v is not None:
+                w[k] = v
+        bad = wake_target(c, w)[2]
+        if bad:
+            sys.exit("没打开：" + bad)
+        w["_enabled_by"] = "%s，用户原话：「%s」" % (fmt(now()), clip(said, 200))
+    cfg["wake_coordinator"] = w
+    write_atomic(p, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    if not on:
+        print("已关掉唤醒。巡检照常发现和通知，不再拉起协调者。正在跑的那次不受影响。")
+        return
+    plat, why, _, wait = wake_target(c, w)
+    print("已打开唤醒：平台 %s%s，两次至少隔 %g 分钟，每天最多 %s 次，一次最多 %g 分钟。" % (
+        plat or "自定义命令", "（%s）" % why if why else "", wake_minutes(w, "cooldown_minutes", WAKE_COOLDOWN_MIN), w.get("daily_max", WAKE_DAILY_MAX),
+        wake_minutes(w, "timeout_minutes", WAKE_TIMEOUT_MIN)))
+    if wait:
+        print("提醒：%s，恢复前不会唤醒" % wait)
+    n = len([f for f in (c / "inbox" / "coordinator").glob("*.md") if f.name.lower() != "readme.md"]) if (c / "inbox" / "coordinator").is_dir() else 0
+    print("只有新来的事才会触发；信箱里现有 %d 封，被唤醒时一次最多处理 %g 封。" % (n, wake_minutes(w, "max_letters", WAKE_LETTERS)))
+    st = load_watchdog_state(c)
+    last = from_iso(st.get("last_run"))
+    if not last or (now() - last).total_seconds() > max(3 * float(st.get("interval_minutes") or SCAN_INTERVAL_MIN), 15) * 60:
+        print("警告：定时巡检%s，它不跑就不会唤醒。建计划任务：`collab.py watch schedule --install`" % ("已 %s没跑了" % age_text(last).replace("前", "") if last else "从没跑过"))
+    print("看状态 `collab.py wake`，试一次 `collab.py wake now --dry-run`，关掉 `collab.py wake off`。")
 
 
 def cmd_wake_status(c, args):
@@ -7795,7 +8044,7 @@ def cmd_wake_status(c, args):
     if cfg_err or err:
         print("配置错误：%s" % (cfg_err or err))
     if not w:
-        print("没有启用唤醒协调者（watchdog.json 里没有 wake_coordinator，或 enabled 是 false）。巡检只写汇总、调通知命令。")
+        print("没有启用唤醒协调者（watchdog.json 里没有 wake_coordinator，或 enabled 是 false）。巡检只写汇总、调通知命令。用户要开就 `collab.py wake on --prompt \"用户原话\"`。")
         print("协调者有自己的定时任务时，让它跑 `python .collab/scripts/collab.py wake prompt --if-pending`（见 README「唤醒协调者」）。")
     lines, warns = wake_status_lines(c, st)
     for x in lines:
@@ -9282,6 +9531,14 @@ def main():
     p = sub.add_parser("wake", help="唤醒协调者（3.6.0）：不带子命令看状态；now 立刻唤醒一次；prompt 打印唤醒指令（给协调者自己的定时任务用）")
     ksub = p.add_subparsers(dest="kcmd")
     ksub.add_parser("status", help="看唤醒配置、今天的次数、正在跑的和最近一次结果")
+    q = ksub.add_parser("on", help="用户说了才开：巡检有新事件时自动拉起现任协调者（花额度）")
+    q.add_argument("--prompt", help="用户让你打开的原话（必填）")
+    q.add_argument("--fallback", metavar="平台", help="现任协调者在本机拉不起来或额度用完时用哪个平台顶替")
+    q.add_argument("--daily-max", type=int, help="每天最多唤醒几次（默认 %d）" % WAKE_DAILY_MAX)
+    q.add_argument("--cooldown", type=float, metavar="分钟", help="两次唤醒至少隔多久（默认 %d）" % WAKE_COOLDOWN_MIN)
+    q.add_argument("--preset", metavar="组名", help="用 launchers.json 的哪组模型和强度")
+    q.add_argument("--follow", action="store_true", help="原来写死了平台的，改成跟着现任协调者走")
+    ksub.add_parser("off", help="关掉唤醒")
     q = ksub.add_parser("now", help="有未处理消息就立刻唤醒一次（不等巡检；仍不和正在跑的唤醒重叠）")
     q.add_argument("--force", action="store_true", help="不管冷却、每日上限，没有未处理消息也唤醒")
     q.add_argument("--dry-run", action="store_true", help="只打印指令和要执行的命令，不拉起")
