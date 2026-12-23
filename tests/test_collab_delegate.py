@@ -47,7 +47,8 @@ FAKE = textwrap.dedent('''
                 break
             time.sleep(0.1)
     if mode == "lead":
-        a = json.load(open(os.path.join(cdir, "lead.json"), encoding="utf-8"))
+        own = os.path.join(cdir, "lead-%s.json" % os.environ["COLLAB_TASK"])
+        a = json.load(open(own if os.path.exists(own) else os.path.join(cdir, "lead.json"), encoding="utf-8"))
         r = subprocess.run([sys.executable, script, "--collab", cdir] + a, capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL)
         print("LEAD rc=%d\\n%s%s" % (r.returncode, r.stdout, r.stderr))
         print("LOCKS", sorted(f for f in os.listdir(os.path.join(cdir, "locks")) if f.startswith("workspace-")))
@@ -267,7 +268,8 @@ class RefuseTest(Base):
         self.assertIn("没写「只做哪一块」", d(brief=False))
         self.assertIn("不存在", d("--read", "nope.md"))
         self.assertIn("不能用 codex 的名义", self.no(*self.dele(), env={"COLLAB_AGENT": "other"}))
-        self.assertIn("不能再往下派", self.no(*self.dele(), env={"COLLAB_SUBTASK": "T-001-S1"}))
+        for a in (("launch", "T-001", "x", "--platform", "work"), ("adhoc", "x", "--id", "manual-codex"), ("abort", "T-001-codex-1"), ("followup", "T-001", "x")):
+            self.assertIn("你是被派来做子任务", self.no(*a, env={"COLLAB_SUBTASK": "T-001-S1"}))
         self.assertIn("只能读", self.no(*self.dele(), env={"COLLAB_DISCUSS": "DSC-001"}))
         self.assertIn("没有平台", d(to="none"))
         self.assertIn("git 仓库", d("--worktree"))
@@ -276,15 +278,29 @@ class RefuseTest(Base):
         self.ok(*self.dele("--dry-run", by="boss"))
         self.assertEqual(collab.all_subs(self.c), [])
 
-    def test_no_second_level_and_others_cannot_touch(self):
+    def test_depth_and_others_cannot_touch(self):
+        """默认能派两层，第三层拒绝；max_depth 写 1 就只能派一层；派活链以外的人动不了。"""
         self.ok(*self.dele("--wait", "50"))
-        self.assertIn("只能派一层", self.no(*self.dele(parent="T-001-S1", by="work-t001-s1")))
-        self.assertIn("不能再往下派", self.no(*self.dele(by="work-t001-s1")))
+        self.assertIn("只有它自己能往下派", self.no(*self.dele(parent="T-001-S1", by="codex")))
+        self.launchers(delegate={"max_depth": 1})
+        self.assertIn("最多派 1 层", self.no(*self.dele(parent="T-001-S1", by="work-t001-s1")))
+        self.launchers()
+        self.ok(*self.dele("--wait", "50", parent="T-001", by="work-t001-s1"))     # 写整个任务的编号也认得出是谁派的
+        s = self.sub("T-001-S2")
+        self.assertEqual((s["up"], s["depth"], s["delegator"]), ("T-001-S1", 2, "work-t001-s1"))
+        self.assertIn("不要再往下派活", self.got()["prompt"])
+        self.assertIn("delegate T-001-S1 --as work-t001-s1", self.got(0)["prompt"])
+        self.assertIn("开发交给 Claude", self.got()["prompt"])
+        self.assertIn("最多派 2 层", self.no(*self.dele(parent="T-001-S2", by="work-t001-s2")))
+        self.assertIn("它又派了：T-001-S2", self.ok("delegate", "show", "T-001-S1"))
+        self.ok("followup", "T-001-S2", "y", env={"COLLAB_AGENT": "codex"})        # 整个任务的负责人能动第 2 层
+        self.assertIn("还没收尾", self.ok("delegate", "done", "T-001-S1", "--summary", "x"))
         self.assertIn("你是 x", self.no("followup", "T-001-S1", "y", env={"COLLAB_AGENT": "x"}))
         self.assertIn("是子任务", self.no("launch", "T-001-S1", "a", "--platform", "work"))
 
     def test_lock_and_limit(self):
         (self.root / "sub").mkdir()
+        self.launchers(delegate={"max_running": 2})
         self.ok(*self.dele(to="slow"))
         self.wait_got(1)
         rc, out = self.cli(*self.dele("--root", "sub"))
@@ -317,6 +333,20 @@ class NestedTest(Base):
         self.assertNotIn("-sub", locks)
         self.assertEqual(list((self.c / "locks").glob("workspace-*.md")), [])
         self.assertTrue(collab.find_run(self.c, self.sub()["run_id"])["parent_run"])
+
+    def test_two_levels_share_one_directory(self):
+        """负责人 → 子任务 → 再往下一层，三个可写会话在同一个目录里，逐层借锁，结束后各还各的。"""
+        (self.c / "lead-T-001-S1.json").write_text(json.dumps([str(x) for x in self.dele("--wait", "30", parent="T-001-S1", by="lead-t001-s1")]), encoding="utf-8")
+        out = self.lead("--wait", "50", to="lead")
+        self.assertIn("LEAD rc=0", out)
+        self.assertEqual((self.sub("T-001-S1")["state"], self.sub("T-001-S2")["state"]), ("待验收", "待验收"))
+        r = [r for r in collab.ledger_runs(self.c) if r.get("task") == "T-001-S1"][-1]
+        inner = Path(r["log"]).read_text(encoding="utf-8")
+        self.assertIn("LEAD rc=0", inner)
+        self.assertRegex(inner.split("LOCKS ")[-1], r"-sub\.md")
+        self.assertNotIn("-sub2", inner.split("LOCKS ")[-1])
+        self.assertEqual(list((self.c / "locks").glob("workspace-*.md")), [])
+        self.assertEqual(len(list((self.c / "inbox" / "lead-t001-s1").glob("*.md"))), 1)
 
     def test_cap(self):
         self.assertIn("权限是 readonly", self.lead(access="readonly"))
@@ -355,6 +385,44 @@ class NestedTest(Base):
         run = [r for r in collab.ledger_runs(self.c) if r.get("task") == "T-001"][-1]
         self.ok("abort", run["run_id"])
         self.assertEqual(self.sub()["state"], "已中止")
+
+
+class HandoverTest(Base):
+    def test_handover(self):
+        """做到一半换主负责人：原话、进度、子任务、资源锁、信都转过去；旧的不能再派、再收尾。"""
+        out = self.ok("adhoc", "做个功能", "--id", "manual-claude", "--prompt", "用户的原话", "--lock", "test-env")
+        mid = collab.ADHOC_ID_RE.search(out).group()
+        self.ok("adhoc", "note", mid, "做了一半", "--set", "已完成=接口写好了", "--set", "踩过的坑=别用 A 方案")
+        self.ok(*self.dele("--wait", "50", parent=mid, by="manual-claude"))
+        self.assertIn("本来就是", self.no("adhoc", "handover", mid, "--to", "manual-claude"))
+        before = (self.c / "TASKS.md").read_bytes()
+        out = self.ok("adhoc", "handover", mid, "--to", "manual-codex", "--note", "接着写测试")
+        for x in ("用户的原话", "接口写好了", "别用 A 方案", "接着写测试", mid + "-S1"):
+            self.assertIn(x, out)
+        row = collab.adhoc_row(self.c, mid)
+        self.assertEqual((row["负责人"], row["状态"]), ("manual-codex", "进行中"))
+        new = (self.c / "progress" / "manual-codex.md").read_text(encoding="utf-8")
+        self.assertIn("接自：manual-claude", new)
+        self.assertIn("别用 A 方案", new)
+        self.assertIn("已移交 → manual-codex", (self.c / "progress" / "manual-claude.md").read_text(encoding="utf-8"))
+        self.assertIn("持有者：manual-codex", (self.c / "locks" / "test-env.md").read_text(encoding="utf-8"))
+        self.assertEqual(self.sub(mid + "-S1")["delegator"], "manual-codex")
+        self.assertTrue(list((self.c / "inbox" / "manual-codex").glob("*S1*")))
+        self.assertIn("负责人是 manual-codex", self.no(*self.dele(parent=mid, by="manual-claude")))
+        self.assertIn("已经移交给", self.no("adhoc", "done", mid, env={"COLLAB_ADHOC_ID": "manual-claude"}))
+        self.ok(*self.dele("--wait", "50", parent=mid, by="manual-codex"))
+        self.assertIn("用户的原话", (self.c / "dispatch" / ("%s-manual-codex.md" % mid)).read_text(encoding="utf-8"))
+        self.ok("adhoc", "handover", mid, "--to", "manual-claude")      # 还能换回来
+        self.ok("adhoc", "done", mid, "--summary", "好了", env={"COLLAB_ADHOC_ID": "manual-claude"})
+        self.assertIn("不用移交", self.no("adhoc", "handover", mid, "--to", "manual-codex"))
+        self.assertEqual((self.c / "TASKS.md").read_bytes(), before)
+        self.assertFalse((self.c / "locks" / "test-env.md").exists())
+
+    def test_formal_task_goes_to_coordinator(self):
+        before = (self.c / "TASKS.md").read_bytes()
+        self.assertIn("由协调者改", self.ok("adhoc", "handover", "T-001", "--to", "manual-claude"))
+        self.assertEqual(len(list((self.c / "inbox" / "coordinator").glob("*handover*"))), 1)
+        self.assertEqual((self.c / "TASKS.md").read_bytes(), before)
 
 
 class ScanTest(Base):

@@ -44,6 +44,7 @@
 | 让 Codex 自己叫 Claude（或任意一家叫另一家）帮忙 | 直接在客户端里说「开发交给 Claude」。它按规则用 `collab.py delegate` 派子任务、等结果、验收后再汇报，不用换协调者 |
 | 查重、找可参考的任务 | `python .collab/scripts/collab.py related T-001` 或 `related --text "任务描述"` |
 | 给某个 Agent 留言 | 在 `inbox/<ID>/` 新建一个文件，模板见 `templates/MESSAGE.md` |
+| 做到一半换个客户端接着做 | 在新客户端里说「接手某某正在做的事」，它会跑 `collab.py adhoc handover <编号> --to manual-<客户端>`，从断点接着做 |
 | 换人接手任务 | 协调者改 `TASKS.md` 负责人；新负责人沿用任务 ID，在自己进度里写「接自 X」 |
 | 换协调者 | 按 `COORDINATOR.md`「切换协调者」五步走 |
 
@@ -236,14 +237,15 @@ python .collab/scripts/collab.py delegate wait T-003-S1        # 分几次等；
 python .collab/scripts/collab.py delegate done T-003-S1 --summary "测试过了"
 ```
 
-1. **子任务**：`T-` 和 `M-` 任务都能派，编号 `T-003-S1`，记在 `TASKS-sub.md`，不动 TASKS.md。只有负责人和协调者能派，只能派一层，默认同时最多 2 个。
+1. **子任务**：`T-` 和 `M-` 任务都能派，编号 `T-003-S1`，记在 `TASKS-sub.md`，不动 TASKS.md。只有负责人和协调者能派；被派来的可以再往下派一层。默认同时最多 4 个，数量和层数都能在 launchers.json 顶层 `delegate` 里改。
 2. **开工说明**：带上父任务目标、说明文件、用户原话、必读文件、可改范围，路径都是绝对路径。说明里没写「只做哪一块」或「怎样算做完」就不派。
 3. **权限**：默认 `work`（能改文件、能跑项目命令），只看用 `readonly`，`full` 要带用户原话。子任务的权限不能高于派活人；查不到派活人的权限时（你自己开的窗口）最高 `work`。
 4. **锁**：子任务借用派活人那次运行的工作区锁，不再报冲突；一个目录包含另一个也算冲突，`launch` 同样适用。
 5. **结果**：写信到派活人的信箱，列出改动的文件和范围外的改动。派活人已经结束的，加了 `--resume-parent` 就自动接回它的会话，否则通知你去客户端说「继续」。
 6. **续跑和追加**：`retry`、`followup`、`steer`、`abort`、`verify` 都认子任务编号，权限沿用派出时的。Claude 的会话 ID 由脚本先定好，agy 和 opencode 从第一条事件里取，中途被杀也能接回原会话。
 7. **禁止访问的路径**：launchers.json 顶层 `deny_paths`，任何档位都生效。Claude 和 agy 会硬拦，Codex 和 opencode 只靠规则约束，派出前会提示。
-8. **派活人在沙箱里**：见 COORDINATOR.md「负责人自己派的子任务」，代为拉起默认关闭。
+8. **换主负责人**：做到一半想换人，在新客户端里说「接手 Codex 正在做的那件事」就行，它会跑 `collab.py adhoc handover M-20260101-01 --to manual-claude`，原话、进度、没收尾的子任务和锁一起转过去。`T-` 正式任务由协调者改负责人。
+9. **派活人在沙箱里**：见 COORDINATOR.md「负责人自己派的子任务」，代为拉起默认关闭。
 
 从旧版本升级：换 `collab.py`、`agy-permissions.json`，加 `templates/DISPATCH-SUB.md`、`templates/BRIEF.md`；AGENTS.md、COORDINATOR.md、根目录三个文件只插入新段落；launchers.json 照 `launchers.example.json` 的 `_v3.11.0` 补 `new_session`、`events`、`deny_paths`。
 
