@@ -9,7 +9,7 @@
   1. <项目>/.collab 不存在时，用 kit/.collab/scripts/collab.py init 装一套干净的 .collab；
      已存在就跳过，只报告。
   2. 项目根目录的 AGENTS.md、CLAUDE.md、GEMINI.md：没有就新建，有就在末尾追加一句
-     「工作前读取并遵照 .collab/AGENTS.md」和手动提问登记规则（已含的不动；只缺登记规则的补上那一段）。
+     「工作前读取并遵照 .collab/AGENTS.md」、手动提问登记和派子任务的规则（已含的不动；缺哪段补哪段）。
   3. .collab/launchers.json：给了 --launchers 就复制它；否则 kit 里有 launchers.json 用它，
      再没有就从 launchers.example.json 复制一份。已存在的不动。
   4. 新装的 .collab：把 COORDINATOR.md 顶部表格填上协调者 ID、位置和任期开始时间。
@@ -29,6 +29,7 @@ for _s in (sys.stdout, sys.stderr):
 
 SNIPPET_MARK = ".collab/AGENTS.md"
 ADHOC_MARK = "collab.py adhoc"
+DELEGATE_MARK = "collab.py delegate"
 
 
 def now_str():
@@ -82,15 +83,16 @@ def main():
             report.append("新建 %s" % name)
         else:
             old = target.read_text(encoding="utf-8", errors="replace")
-            if SNIPPET_MARK in old and ADHOC_MARK in old:
+            lack = [m for m in (ADHOC_MARK, DELEGATE_MARK) if m not in old]
+            if SNIPPET_MARK in old and not lack:
                 report.append("%s 已含规则指引，未改动" % name)
             elif SNIPPET_MARK in old:
-                # 3.4.0：老项目只缺手动提问登记那一条，把片段里含 adhoc 的段落补到末尾
-                extra = "\n\n".join(p for p in text.split("\n\n") if ADHOC_MARK in p).strip()
+                # 老项目只缺手动提问登记（3.4.0）或派子任务（3.11.0）那一段，只补缺的段落
+                extra = "\n\n".join(p.strip() for p in text.split("\n\n") if any(m in p for m in lack))
                 if extra:
                     with target.open("a", encoding="utf-8") as f:
                         f.write(("\n" if old.endswith("\n") else "\n\n") + extra + "\n")
-                    report.append("在 %s 末尾补了手动提问登记规则" % name)
+                    report.append("在 %s 末尾补了规则：%s" % (name, "、".join(lack)))
                 else:
                     report.append("%s 已含规则指引，未改动" % name)
             else:

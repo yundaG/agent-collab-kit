@@ -81,6 +81,10 @@
     "_extra_instructions": "每次唤醒都附在指令里的补充要求，例如哪些事可以直接办、哪些一定先问",
     "_协调者自己有定时任务时": "（如 Claude 项目的定时任务、Claude Code / Codex 的定时任务）不用开这里：让它的定时任务在本机跑 `python .collab/scripts/collab.py wake prompt --if-pending`，退出码 3 表示没事，否则照打印出的指令做。可以只写 agent / reply_instructions / extra_instructions，enabled 保持 false"
   },
+  "delegate_requests": {
+    "enabled": false,
+    "_enabled": "3.11.0：负责人在沙箱里（如 Codex workspace-write）派子任务、拉不起别的 CLI 时，留一个请求，由巡检在沙箱外重新检查负责人、权限和范围后拉起。不接受 full、验收合约和任意命令。打开等于让沙箱里的会话间接启动沙箱外的程序，而且沙箱里的会话本来就能改项目里的 .collab 文件，所以这不是安全边界，信得过才开"
+  },
   "tasks": {
     "*": {},
     "T-001": {

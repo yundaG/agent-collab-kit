@@ -61,15 +61,20 @@ SEG = "(%s)" % "|".join([
 # collab.py 的只读子命令（verify 只跑协调者写的验收合约，合约目录不许 agy 写）
 COLLAB_ARG = r"""( [^;|&<>`$(){}\r\n]*)?"""
 COLLAB = (r"(python|python3|py)(\.exe)? [.]collab[/\\]scripts[/\\]collab[.]py "
-          r"(status|access|runs%s|related%s|deps%s|verify T-[0-9]+|version( --check( [^ ;|&<>`$]+)?)?|discuss (show|list)( DSC-[0-9]+| --all)?|"
+          r"(status|access|runs%s|related%s|deps%s|verify (T-[0-9]+|M-[0-9]+-[0-9]+)(-S[0-9]+)?|version( --check( [^ ;|&<>`$]+)?)?|discuss (show|list)( DSC-[0-9]+| --all)?|"
           r"ask (list|show)( (Q|OBJ|DSC)-[A-Za-z0-9-]+| --all)?)\s*"
           % (COLLAB_ARG, COLLAB_ARG, COLLAB_ARG))
+# 3.11.0：agy 当负责人时派子任务、等结果、验收收尾。权限由 collab.py 卡住：不能高于 agy 自己这次运行的权限；续跑、追加、插话、中止只放行子任务编号
+SUBID = r"(T-[0-9]+|M-[0-9]+-[0-9]+)-S[0-9]+"
+DELEGATE = (r"(python|python3|py)(\.exe)? [.]collab[/\\]scripts[/\\]collab[.]py "
+            r"(delegate(\s%s)?|(followup|steer|retry|abort) %s([\w-]*)(\s%s)?|adhoc (new|note|done|list|handover)(\s%s)?)\s*" % (ARG, SUBID, ARG, ARG))
 
 PERMS = {
     "permissions": {
         "allow": [
             "command(regex:(?i)\\s*%s(\\s*;\\s*%s)*\\s*)" % (SEG, SEG),
             "command(regex:%s)" % COLLAB,
+            "command(regex:%s)" % DELEGATE,
         ],
         "deny": [
             "read_file(secrets)",
@@ -80,6 +85,8 @@ PERMS = {
             "write_file(.collab/agy-permissions.json)",
             "write_file(.collab/launchers.json)",
             "write_file(.collab/scripts)",
+            "write_file(.collab/runs)",
+            "write_file(.collab/TASKS-sub.md)",
             # 敏感目录、凭证类字样，或 PowerShell 的非文件驱动器（环境变量、注册表、证书……）：一律拒，allow 再宽也不行
             r"command(regex:(?i).*(secrets|[.]gemini|[.]ssh|credential|oauth|token).*)",
             r"command(regex:(?i).*(^|[ '\x22,])(env|variable|function|alias|cert|hklm|hkcu|registry|wsman)::?.*)",

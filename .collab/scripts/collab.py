@@ -35,9 +35,14 @@
   python .collab/scripts/collab.py adhoc "<描述>" --id manual-codex [--prompt "用户原话" | --prompt-file F] [--scope 范围] [--lock 资源]
                                                           手动提问登记成临时任务 M-YYYYMMDD-NN（加锁写 TASKS-adhoc.md）
   python .collab/scripts/collab.py adhoc note|done|list|promote|setup ...   记进展、收尾、查看、协调者转正、名册加常驻 ID
+  python .collab/scripts/collab.py adhoc handover <编号> --to manual-claude [--note 交接说明]   做到一半换主负责人，进度和子任务一起转
   python .collab/scripts/collab.py discuss new "议题" --members codex@codex,claude@claude [--rounds 3] [--file 背景.md] [--run]
                                                           群聊讨论：第 1 轮背靠背各出方案，之后轮流发言，全员同意收尾，谈不拢交用户拍板
   python .collab/scripts/collab.py discuss run <讨论ID> [--background] | say <讨论ID> "插话" | stop | show | list | rule ...
+  python .collab/scripts/collab.py delegate T-003 --as codex --to claude "一句话目标" --brief 说明.md --read 文件 --scope 目录
+         [--access readonly|work|full] [--check 合约.json] [--wait | --background] [--resume-parent]
+                                                          任务负责人给自己的任务派一块给别的 Agent（子任务 T-003-S1），不用换协调者
+  python .collab/scripts/collab.py delegate wait <子任务ID> [--timeout 100] | show | list | done <子任务ID> --summary "结论"
   python .collab/scripts/collab.py presets                 各平台默认的模型和强度，以及能用 --preset 选的成组配置
   python .collab/scripts/collab.py version [--check D:/ds]  打印版本和哈希，核对其他副本是否一致
   python .collab/scripts/collab.py verify T-001 [--run <运行ID>]                    跑验收合约 checks/T-001.json
@@ -59,6 +64,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -66,7 +72,7 @@ STALE_HOURS = 4
 ACTIVE_STATES = ("进行中", "阻塞", "有异议")
 LOCK_MARGIN_MIN = 15          # 工作区锁的有效期 = 超时 + 这么多分钟
 DEFAULT_TIMEOUT = 3600
-KIT_VERSION = "3.10.0"      # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
+KIT_VERSION = "3.11.0"      # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
 # Windows：后台监督进程是 DETACHED_PROCESS（没有控制台），它再拉起的控制台程序（agy、codex、git 等）
 # 会各自弹出新的控制台窗口。所有子进程都加 CREATE_NO_WINDOW 静默运行（3.1.1）。
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
@@ -184,7 +190,7 @@ def first_state(text):
     return re.split(r"[，,。；;\s(（]", (text or "").strip(), maxsplit=1)[0]
 
 
-FIELD_RE = re.compile(r"^\s*[-*]\s*\**\s*(状态|更新时间|持有者|任务|到期|开始|要做什么|运行ID)\s*\**\s*[：:]?\s*(.*)$")
+FIELD_RE = re.compile(r"^\s*[-*]\s*\**\s*(状态|更新时间|持有者|任务|到期|开始|要做什么|运行ID|路径)\s*\**\s*[：:]?\s*(.*)$")
 
 
 def fields(block):
@@ -196,8 +202,8 @@ def fields(block):
     return out
 
 
-# 任务 ID：正式编号 T-<数字>、手动临时任务 M-YYYYMMDD-NN，或旧式临时编号 <AgentID>-YYYYMMDD-HHMM[SS]；遇到括号、空格、标点即截断
-TASK_ID_RE = re.compile(r"(T-[0-9]+|M-[0-9]{8}-[0-9]{2,3}|[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*?-[0-9]{8}-[0-9]{4}(?:[0-9]{2})?)(?![A-Za-z0-9])")
+# 任务 ID：正式编号 T-<数字>、手动临时任务 M-YYYYMMDD-NN、它们的子任务 <父任务>-S<序号>，或旧式临时编号 <AgentID>-YYYYMMDD-HHMM[SS]；遇到括号、空格、标点即截断
+TASK_ID_RE = re.compile(r"((?:T-[0-9]+|M-[0-9]{8}-[0-9]{2,3})(?:-S[0-9]+)?|[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*?-[0-9]{8}-[0-9]{4}(?:[0-9]{2})?)(?![A-Za-z0-9])")
 
 
 def progress_sections(text):
@@ -483,6 +489,18 @@ def cmd_status(c, args):
     if not tasks:
         print("（空）")
     alias = {}
+    subs = all_subs(c)
+    day_ago = now() - dt.timedelta(hours=24)
+    subs_left = [s for s in subs if s["state"] not in SUB_CLOSED or (from_iso(s.get("updated")) or day_ago) > day_ago]
+    for s in subs:
+        alias[s["id"]] = s["id"]
+        owner_of[s["id"]] = s["agent"]
+
+    def show_subs(parent=None):   # 父任务下面列它的子任务；parent=None 列剩下的
+        for s in [s for s in subs_left if parent in (None, s["parent"])]:
+            print(sub_line(s, "  " if parent else ""))
+            subs_left.remove(s)
+
     dinfo = {i["task"]: i for i in deps_info(c)}
     for r in tasks:
         tid = r.get("任务 ID", "")
@@ -503,6 +521,7 @@ def cmd_status(c, args):
             vtext += " | 前置 %s%s" % (deps_text(di["deps"]), "  [可以派]" if di["state"] == "ready" else "")
         print("- %s %s | 负责人 %s | %s | 最近更新 %s%s" % (
             tid, r.get("标题", ""), r.get("负责人", ""), r.get("状态", ""), r.get("最近更新", ""), vtext))
+        show_subs(tid)
 
     warnings = []
     for di in dinfo.values():
@@ -527,6 +546,7 @@ def cmd_status(c, args):
                             "或要继续跟踪就 `adhoc promote %s` 转正" % (r["任务 ID"], r.get("负责人"),
                                                                   (now() - t).total_seconds() / 3600, r["任务 ID"], r["任务 ID"]))
         print(adhoc_line(r) + flag)
+        show_subs(r["任务 ID"])
     recent_done = [r for r in arows if r.get("状态") in ADHOC_FINAL and (parse_time(r.get("最近更新", "")) or now())
                    > now() - dt.timedelta(hours=24)]
     if not live:
@@ -536,6 +556,13 @@ def cmd_status(c, args):
             len(recent_done), "，".join("%s %s" % (r["任务 ID"], r.get("状态")) for r in recent_done[-5:])))
     for aid in sorted({r.get("负责人", "") for r in live} - roster):
         warnings.append("常驻 ID %s 在登记手动提问，但 PROJECT.md 名册里没有：`collab.py adhoc setup` 加进名册" % aid)
+    if subs_left:
+        print("\n## 其他子任务（父任务已结束或不在表里）")
+        show_subs()
+    for s in subs:
+        if s["level"] == "full" and s["state"] not in SUB_CLOSED:
+            warnings.append("⚠ 子任务 %s（%s 派给 %s）用的是 full 完全访问，记录的用户原话：「%s」。脚本核实不了真假，对不上就 `abort %s`"
+                            % (s["id"], s["delegator"], s["agent"], s.get("user_approved"), s["id"]))
     runs = ledger_runs(c)
     watches = all_watches(c)
     watched = {w["chain"] for w in watches if w.get("state") in WATCH_ACTIVE and not watch_lost(w)}
@@ -646,6 +673,8 @@ def cmd_status(c, args):
             st = first_state(fl.get("状态", ""))
             t = parse_time(fl.get("更新时间", ""))
             real = alias.get(tid)
+            if real in {s["id"] for s in subs if s["state"] in SUB_CLOSED}:
+                continue   # 收尾了的子任务不再列
             if real and t:
                 latest_update[real] = max(latest_update.get(real, t), t)
             flag = ""
@@ -751,12 +780,18 @@ class _Keep(dict):
 
 def build_prompt(c, task, agent, root, write=True, workdir=None, suffix=""):
     """按 TASKS.md 和 templates/DISPATCH.md 生成开工指令，写入 dispatch/（write=False 时不写），返回 (文本, 文件路径)。"""
+    if is_sub(task):   # 3.11.0：续跑时整段重发子任务的开工说明
+        text, out = render_sub(c, need_sub(c, task), workdir or root), c / "dispatch" / ("%s-%s%s.md" % (task, agent, suffix))
+        if write:
+            out.parent.mkdir(exist_ok=True)
+            out.write_text(text, encoding="utf-8")
+        return text, out
     rows = {r.get("任务 ID", ""): r for r in md_table(read(c / "TASKS.md"))}
     r = rows.get(task)
     if not r:
         if ADHOC_ID_RE.fullmatch(task or "") and adhoc_row(c, task):
             sys.exit("%s 是临时任务（TASKS-adhoc.md），开工指令已由 adhoc 写在 dispatch/。要派给别人先 "
-                     "`collab.py adhoc promote %s` 转正，再按新任务号派" % (task, task))
+                     "`collab.py adhoc promote %s` 转正，再按新任务号派；负责人自己要找帮手，用 `collab.py delegate %s ...`" % (task, task, task))
         sys.exit("TASKS.md 里没有任务 %s" % task)
     text = render_dispatch(c, r, task, agent, root, workdir)
     out = c / "dispatch" / ("%s-%s%s.md" % (task, agent, suffix))
@@ -806,7 +841,7 @@ def cmd_prompt(c, args):
 
 # ---------- launchers.json ----------
 
-PLACEHOLDER_RE = re.compile(r"\{(prompt|model|effort|speed|root|task|agent|workdir|collab|session|run_id)\}")
+PLACEHOLDER_RE = re.compile(r"\{(prompt|model|effort|speed|root|task|agent|workdir|collab|session|new_session|run_id)\}")
 
 
 def load_launchers(c):
@@ -934,7 +969,7 @@ def lock_path(c, res):
     return c / "locks" / (res + ".md")
 
 
-def acquire_lock(c, res, agent, task, hours, note="", steal=False, run_id=""):
+def acquire_lock(c, res, agent, task, hours, note="", steal=False, run_id="", path=""):
     """拿锁或续期。返回 (成功, 说明)。"""
     p = lock_path(c, res)
     start = now()
@@ -947,6 +982,8 @@ def acquire_lock(c, res, agent, task, hours, note="", steal=False, run_id=""):
     content = re.sub(r"(到期：).*", lambda m: m.group(1) + fmt(start + dt.timedelta(hours=hours)), content)
     if run_id:
         content = content.rstrip("\n") + "\n- 运行ID：%s\n" % run_id
+    if path:
+        content = content.rstrip("\n") + "\n- 路径：%s\n" % path
     if p.exists():
         fl = fields(read(p))
         holder = fl.get("持有者", "")
@@ -1002,6 +1039,24 @@ def workspace_lock_name(path):
     p = str(Path(path).resolve())
     slug = re.sub(r"[^a-z0-9]+", "-", Path(p).name.lower()).strip("-")[:30] or "root"
     return "workspace-%s-%s" % (slug, hashlib.sha1(p.lower().encode("utf-8")).hexdigest()[:6])
+
+
+def workspace_locks(c):
+    """现在有效的工作区锁：[{res, path, holder, run_id, task, until}]。3.11.0 前的锁没有「路径」，从「要做什么」里取。"""
+    out = []
+    for res, fl in active_locks(c):
+        if not res.startswith("workspace-"):
+            continue
+        m = re.search(r"工作区锁：(.+)$", fl.get("要做什么", ""))
+        out.append({"res": res, "path": (fl.get("路径") or (m.group(1) if m else "")).strip(), "holder": fl.get("持有者", ""),
+                    "run_id": fl.get("运行ID", ""), "task": fl.get("任务", "?"), "until": fl.get("到期", "?")})
+    return out
+
+
+def workspace_conflicts(c, path, agent, lenders=()):
+    """3.11.0：和 path 是同一个目录、或一个包含另一个的工作区锁。自己的锁不算；派活链上那几次运行（按运行 ID 认）的锁可以借用，也不算。"""
+    return [h for h in workspace_locks(c) if h["path"] and paths_overlap(path, h["path"]) and h["holder"] != agent
+            and not (h["run_id"] and h["run_id"] in lenders)]
 
 
 # ---------- git / worktree ----------
@@ -1267,6 +1322,8 @@ def cmd_verify(c, args):
         if run:
             print("对照最近一次运行 %s" % run["run_id"])
     res = verify_task(c, args.task, run, no_baseline=args.no_baseline)
+    if is_sub(args.task) and load_sub(c, args.task):
+        sub_update(c, args.task, verdict=res["verdict"])
     sys.exit(0 if res["verdict"] == "verified" else (1 if res["verdict"] == "refuted" else 2))
 
 
@@ -1484,7 +1541,64 @@ def codex_event_lines(evt, st):
     return []
 
 
-EVENT_TRANSLATORS = {"codex-json": codex_event_lines}
+def agy_event_lines(evt, st):
+    """agy --output-format stream-json 的一行事件 → 日志行（3.11.0）。会话 ID 一开始就有，中途被杀也能续接。"""
+    kind = evt.get("event")
+    if kind == "init":
+        return ["session id: %s" % evt.get("conversation_id", "")]
+    if kind == "step_update":
+        su = evt.get("step_update") or {}
+        if su.get("step_type") == "agent_response":
+            st["_text"] = st.get("_text", "") + str(su.get("text_delta") or "")
+            if su.get("state") != "DONE":
+                return []
+            text, st["_text"] = st["_text"].strip("\n"), ""
+            st["_said"] = st.get("_said") or bool(text.strip())
+            return text.split("\n") if text.strip() else []
+        if su.get("step_type") == "tool":
+            info = su.get("tool_info") or {}
+            if su.get("state") == "ACTIVE":
+                return ["exec", clip(json.dumps(info.get("parameters") or {}, ensure_ascii=False), 400)] if info else []
+            return [l for l in str(info.get("output") or "").splitlines() if l.strip()][-20:]
+        return []
+    if kind == "result":
+        r = evt.get("result") or {}
+        out = [] if st.get("_said") else str(r.get("response") or "").strip("\n").split("\n")
+        denied = "、".join(str(x.get("action") or "") for x in r.get("denied_actions") or [])
+        if denied:
+            out.append("被拒绝的操作：%s" % denied)
+            if not str(r.get("response") or "").strip():   # agy 遇到没放行的命令会整次结束、没有回复，退出码仍是 0
+                st["failed"] = "有操作没放行（%s），agy 整次没有产出就结束了。往 agy-permissions.json 加放行规则，或换权限档位" % denied
+        if r.get("status") not in (None, "SUCCESS"):
+            st["failed"] = "agy 结果 %s：%s" % (r.get("status"), r.get("error") or "")
+        return out + (["ERROR: " + st["failed"]] if st.get("failed") else [])
+    return []
+
+
+def opencode_event_lines(evt, st):
+    """opencode run --format json 的一行事件 → 日志行（3.11.0）。会话 ID 每条事件都有，第一条就记下；额度错误带重置时间。"""
+    out = []
+    if evt.get("sessionID") and not st.get("_sid"):
+        st["_sid"] = evt["sessionID"]
+        out.append("session id: %s" % evt["sessionID"])
+    kind, part = evt.get("type"), evt.get("part") or {}
+    if kind == "text":
+        out += str(part.get("text") or "").strip("\n").split("\n")
+    elif kind == "tool_use":
+        state = part.get("state") or {}
+        out += ["exec", "%s %s" % (part.get("tool", ""), clip(json.dumps(state.get("input") or {}, ensure_ascii=False), 400))]
+        text = state.get("error") or state.get("output") or ""
+        out += ([" 失败："] if state.get("error") else []) + [l for l in str(text).splitlines() if l.strip()][-20:]
+    elif kind == "error":
+        e = evt.get("error") if isinstance(evt.get("error"), dict) else {"message": str(evt.get("error") or "")}
+        msg = str(e.get("message") or (e.get("data") or {}).get("message") or e.get("type") or "")
+        if isinstance(e.get("retryAfterMs"), (int, float)):
+            msg += " Try again in %d minutes." % (e["retryAfterMs"] // 60000 + 1)
+        out.append("ERROR: %s" % msg)
+    return out
+
+
+EVENT_TRANSLATORS = {"codex-json": codex_event_lines, "agy-json": agy_event_lines, "opencode-json": opencode_event_lines}
 
 
 def turn_usage(c, plan, reported):
@@ -1507,7 +1621,10 @@ def cache_hit(usage):
 
 
 def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, prompt_dir=None):
-    """拼好一次运行需要的全部信息；不运行、不拿锁。"""
+    """拼好一次运行需要的全部信息；不运行、不拿锁。prompt_override 可以是函数：工作目录（worktree）定了再生成指令。"""
+    sub = getattr(args, "sub", None) or load_sub(c, args.task)
+    if sub:   # 3.11.0：子任务的权限以登记的为准，续跑、换平台都不变高也不变低
+        args.access, args.readonly, args.write = sub["level"], False, False
     cfg, cfg_path = load_launchers(c)
     plats = cfg.get("platforms", {})
     pre_notes = []
@@ -1534,10 +1651,15 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, p
     workdir, branch = root, ""
     if getattr(args, "worktree", False) and not args.dry_run:
         workdir, branch = make_worktree(root, args.task, args.agent)
+    if callable(prompt_override):
+        prompt_override = prompt_override(workdir)
+        sub_first = True
+    else:
+        sub_first = False
     if prompt_override is None:
         prompt, prompt_file = build_prompt(c, args.task, args.agent, root, write=not args.dry_run, workdir=workdir)
     else:
-        dn = dispute_note(c, args.task, args.agent, since=last_launch_start(c, args.task, args.agent))
+        dn = "" if sub_first else dispute_note(c, args.task, args.agent, since=last_launch_start(c, args.task, args.agent))
         if dn:
             prompt_override = prompt_override.rstrip() + "\n\n" + dn + "\n"
         prompt, prompt_file = prompt_override, c / "dispatch" / ("%s-%s%s.md" % (args.task, args.agent, suffix))
@@ -1550,6 +1672,8 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, p
     if steer:
         carry = steer_carry(c, args.task, args.agent, run_id, dry=args.dry_run)
         prompt = "\n\n".join(x for x in (prompt.rstrip(), carry, STEER_NOTE.format(run_id=run_id, code=STEER_EXIT)) if x) + "\n"
+    if sub:
+        prompt = sub_abs_text(c, sub, prompt)
     if not args.dry_run:
         Path(prompt_file).parent.mkdir(exist_ok=True)
         Path(prompt_file).write_text(prompt, encoding="utf-8")
@@ -1586,6 +1710,9 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, p
               "readonly": "1" if readonly else "", "session": session,
               "windows": "1" if os.name == "nt" else ""}
     items = spec.get("args", [])
+    lost = bool(sub) and not args.dry_run and bool(sandbox_blocks(spec))   # 在沙箱里拉起的，对方存不下会话，别记会话 ID，免得以后去续接
+    if not session and not args.ephemeral and not lost and uses_key(items, "new_session"):   # 3.11.0：新会话的 ID 由这边先定好，中途被杀也能续接
+        values["new_session"] = str(uuid.uuid4())
     if access:
         values["_access"] = {"args": acc_args, "placed": False}
         if not any(is_access_item(it) for it in items):
@@ -1611,6 +1738,8 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, p
     exe, found = resolve_exe(spec.get("exe", []))
     argv = [exe] + expand_args(items, values)
     notes.extend(agy_settings_notes(argv))
+    argv, deny_notes = apply_deny(c, cfg, spec, args.platform, argv, run_id, sub, not args.dry_run)
+    notes.extend(deny_notes)
     used = ["%s=%s（%s）" % (k, v, "成组配置 " + preset if pre.get(key) else "launchers.json 默认") for k, key, v, a in (
         ("模型", "model", model, args.model), ("强度", "effort", effort, args.effort),
         ("速度", "speed", speed, getattr(args, "speed", None))) if v and not a]
@@ -1636,37 +1765,48 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, p
         "account_group": group if args.platform in (groups.get(group) or []) else account_group(cfg, args.platform)[0],
         "watch": getattr(args, "watch_info", None) or None,
         "watch_chain": (getattr(args, "watch_info", None) or {}).get("chain", ""),
+        "new_session": values.get("new_session", ""), "session_lost": lost,
+        **({"level": sub["level"], "delegator": sub["delegator"], "parent_task": sub["parent"],
+            "depth": sub.get("depth", 1), "lenders": sub_lenders(c, sub),
+            "parent_run": parent_run_of(c, sub_owner_task(sub), sub["delegator"]).get("run_id", "")} if sub else {}),
     }
 
 
-ACCESS_GENERIC = {"readonly": "只读", "write": "工作区可写", "full": "完全访问"}
+ACCESS_GENERIC = {"readonly": "只读", "write": "工作区可写", "work": "能改文件也能跑项目命令", "full": "完全访问"}
 
 # 3.8.0：各 CLI 自己的权限模式（以本机 --help 为准：codex exec --sandbox、claude --permission-mode、
 # agy --mode / --dangerously-skip-permissions、opencode run --agent plan / --auto）。
 # launchers.json 的平台没写 access 时按可执行文件名认出是哪个 CLI，用这里的；写了就用平台自己的。
 _CODEX_SB = lambda v: [{"unless": ["session"], "args": ["--sandbox", v]}, {"if": ["session"], "args": ["-c", "sandbox_mode=" + v]}]
 BUILTIN_ACCESS = {
-    "codex": {"aliases": {"readonly": "read-only", "write": "workspace-write", "full": "danger-full-access"}, "modes": {
+    "codex": {"aliases": {"readonly": "read-only", "write": "workspace-write", "work": "workspace-write", "full": "danger-full-access"}, "modes": {
         "read-only": {"args": _CODEX_SB("read-only"), "writes": False, "label": "只读沙箱"},
-        "workspace-write": {"args": _CODEX_SB("workspace-write"), "label": "工作区可写沙箱（默认）"},
+        "workspace-write": {"args": _CODEX_SB("workspace-write"), "label": "工作区可写沙箱（默认）",
+                            "limits": "只能写工作目录和临时目录，沙箱默认不联网（Windows 非提权沙箱不一定真断网）"},
         "danger-full-access": {"args": _CODEX_SB("danger-full-access"), "danger": True, "label": "不用沙箱，完全访问"},
         "bypass": {"args": ["--dangerously-bypass-approvals-and-sandbox"], "danger": True,
                    "label": "--dangerously-bypass-approvals-and-sandbox：不沙箱也不审批"}}},
-    "claude": {"aliases": {"readonly": "plan", "write": "acceptEdits", "full": "bypassPermissions"}, "modes": {
+    "claude": {"aliases": {"readonly": "plan", "write": "acceptEdits", "work": "work", "full": "bypassPermissions"}, "modes": {
         "plan": {"args": ["--permission-mode", "plan"], "writes": False, "label": "只看只想，不改"},
-        "acceptEdits": {"args": ["--permission-mode", "acceptEdits"], "label": "自动接受改文件（默认）"},
+        "acceptEdits": {"args": ["--permission-mode", "acceptEdits"], "label": "自动接受改文件（默认）",
+                        "limits": "只读和常见文件命令以外的命令没放行就会被拒，跑不了测试"},
+        "work": {"args": ["--permission-mode", "auto", "--permission-prompts", "none"], "label": "自动判断放行，没人审批",
+                 "limits": "没人审批，被判有风险的命令会直接被拒；要 Claude Code 2.1.259 以上，用不了 auto 时在 launchers.json 写 \"work_mode\": \"acceptEdits\" 和 \"work_allow\""},
         "auto": {"args": ["--permission-mode", "auto"], "label": "自动判断放行"},
         "dontAsk": {"args": ["--permission-mode", "dontAsk"], "label": "没预先允许的一律不做"},
         "bypassPermissions": {"args": ["--permission-mode", "bypassPermissions"], "danger": True, "label": "跳过所有权限检查"}}},
-    "antigravity": {"aliases": {"readonly": "plan", "write": "accept-edits", "full": "skip"}, "modes": {
-        "plan": {"args": ["--mode", "plan"], "writes": False, "label": "只读规划（默认）"},
-        "accept-edits": {"args": ["--mode", "accept-edits"], "label": "自动接受改文件"},
-        "auto": {"args": ["--mode", "auto"], "label": "agy 自动模式"},
+    "antigravity": {"aliases": {"readonly": "plan", "write": "accept-edits", "work": "auto", "full": "skip"}, "modes": {
+        "plan": {"args": ["--mode", "plan"], "writes": False, "label": "只读规划（默认）",
+                 "limits": "只能读文件和跑白名单里的只读命令；跑别的命令（包括测试）会让整次没有产出就结束，所以只读文件，不要跑测试"},
+        "accept-edits": {"args": ["--mode", "accept-edits"], "label": "自动接受改文件",
+                         "limits": "只能跑 agy-permissions.json 放行的命令，碰到没放行的整次就结束"},
+        "auto": {"args": ["--mode", "auto"], "label": "agy 自动模式", "limits": "命令由 agy 自己判断放不放行，被拒的跑不了"},
         "skip": {"args": ["--mode", "accept-edits", "--dangerously-skip-permissions"], "danger": True,
                  "label": "--dangerously-skip-permissions：工具调用全部自动批准"}}},
-    "opencode": {"aliases": {"readonly": "plan", "write": "build", "full": "auto"}, "modes": {
+    "opencode": {"aliases": {"readonly": "plan", "write": "build", "work": "build", "full": "auto"}, "modes": {
         "plan": {"args": ["--agent", "plan"], "writes": False, "label": "plan 代理，只读"},
-        "build": {"args": [], "label": "build 代理（默认），要审批的操作会被拒"},
+        "build": {"args": [], "label": "build 代理（默认），要审批的操作会被拒",
+                  "limits": "opencode 配置里要审批的命令会被拒，要用就先在它的权限配置里放行"},
         "auto": {"args": ["--auto"], "danger": True, "label": "--auto：没明确 deny 的都自动批准"}}},
 }
 
@@ -1751,10 +1891,16 @@ def resolve_access(spec, platform, want):
     if not modes:
         sys.exit("认不出 %s 是哪个 CLI，也没在 launchers.json 里配权限档位（access），--access 用不了；"
                  "给平台加 \"family\": \"codex|claude|antigravity|opencode\"，或照 launchers.example.json 的说明写 access" % platform)
-    name = (acfg.get("aliases") or {}).get(want, want)
+    al = acfg.get("aliases") or {}
+    name = al.get(want, want)
+    if want == "work":   # 3.11.0：平台可用 work_mode 改这一档用哪个模式；自己写的 access 没有 work 时按 write 算
+        name = spec.get("work_mode") or al.get("work") or al.get("write") or want
     if name not in modes:
         sys.exit("%s 没有权限档位 %s（有：%s）" % (platform, want, access_modes_text(spec)))
-    return name, modes[name].get("args", [])
+    args = modes[name].get("args", [])
+    if want == "work" and spec.get("work_allow") and cli_family(spec) == "claude":   # 逐项放行测试、构建命令
+        args = args + ["--allowedTools", ",".join(str(x) for x in spec["work_allow"])]
+    return name, args
 
 
 def access_text(spec, name):
@@ -1764,7 +1910,7 @@ def access_text(spec, name):
 
 def access_notes(spec, platform, name):
     m = access_cfg(spec)["modes"][name]
-    out = []
+    out = ["这一档的限制：%s" % m["limits"]] if m.get("limits") else []
     if m.get("danger"):
         out.append("注意：%s 这一档不再拦命令和写文件%s，只在你信得过这次任务时用" % (
             name, "（也可能不再按 agy-permissions.json 的 deny 规则拦）" if "agy-permissions" in json.dumps(spec.get("args", [])) else ""))
@@ -1827,10 +1973,13 @@ def start_row(c, plan, extra=None):
     row = {k: plan.get(k) for k in ("run_id", "task", "agent", "platform", "model", "effort", "writing", "write_flag", "readonly", "access",
                                  "root", "workdir", "branch", "prompt_file", "timeout", "idle_timeout", "retry_of", "session",
                                  "speed", "failover", "events", "account_group",
-                                 "background", "watch_chain", "followup", "followup_of")}
+                                 "background", "watch_chain", "followup", "followup_of",
+                                 "level", "delegator", "parent_task", "parent_run") if k in plan}
     row.update(kind="wake" if plan.get("wake") else "discuss" if plan.get("discuss") else "launch", status="running", start=iso(now()), kit_version=KIT_VERSION)
     row.update(extra or {})
     ledger_append(c, row)
+    if row["kind"] == "launch":
+        sub_started(c, row)
     return row
 
 
@@ -1840,12 +1989,25 @@ def take_workspace_lock(c, plan):
     res = workspace_lock_name(plan["workdir"])
     hours = (plan["timeout"] + LOCK_MARGIN_MIN * 60) / 3600.0
     deadline = time.time() + plan["wait_lock"] * 60
+    lenders = plan.get("lenders") or []
     while True:
-        ok, msg = acquire_lock(c, res, plan["agent"], plan["task"], hours,
-                               "launch 自动拿的工作区锁：%s" % plan["workdir"], run_id=plan["run_id"])
+        with FileLock(c / "locks" / "workspace"):   # 查冲突和拿锁之间不能让别人插进来
+            hit = workspace_conflicts(c, plan["workdir"], plan["agent"], lenders)
+            if hit:
+                h = hit[0]
+                ok, msg = False, "锁 %s 被 %s 持有（任务 %s，到期 %s%s）。请等待或写信给持有者" % (
+                    h["res"], h["holder"], h["task"], h["until"],
+                    "" if os.path.normcase(h["path"]) == os.path.normcase(str(plan["workdir"])) else "，目录 %s 和 %s 一个包含另一个" % (h["path"], plan["workdir"]))
+            else:
+                # 借用：派活人的锁原样留着，子任务另拿一把 <锁名>-sub（第 2 层是 -sub2），结束时只还自己这把
+                borrow = any(h["res"].startswith(res) and h["run_id"] and h["run_id"] in lenders for h in workspace_locks(c))
+                name = res + "-sub" + (str(plan["depth"]) if plan.get("depth", 1) > 1 else "") if borrow else res
+                ok, msg = acquire_lock(c, name, plan["agent"], plan["task"], hours, "%s：%s" % (
+                    "借用派活人的工作区锁" if borrow else "launch 自动拿的工作区锁", plan["workdir"]),
+                    steal=bool(borrow), run_id=plan["run_id"], path=str(plan["workdir"]))
         if ok:
             print(msg)
-            return res
+            return name
         if time.time() >= deadline:
             return "!" + msg
         print("等工作区锁：%s" % msg)
@@ -1888,6 +2050,7 @@ def write_notice(c, plan, row, box="coordinator"):
              "interrupted": "中断", "quota": "额度用完", "stalled": "疑似卡死", "aborted": "已中止",
              "disputed": "提出异议"}.get(outcome, outcome)
     name = "%s-collab-%s-%s-%s.md" % (now().strftime("%Y%m%d-%H%M%S"), plan["task"], plan["agent"], label)
+    sub = load_sub(c, plan["task"])
     eclass = row.get("error_class")
     nxt = {
         "quota": "%s 的额度/限流用完，托管模式下已自动换到账号 %s 续跑（新开会话，发「继续」或整段重发），不用处理；"
@@ -1924,6 +2087,8 @@ def write_notice(c, plan, row, box="coordinator"):
                    "有进度就 `collab.py retry %s` 续跑（发「继续」）；如果是长命令被误停，retry 时加 `--idle-timeout <更大的秒数>`。"
                    % (plan.get("idle_timeout") or "?", plan["agent"], plan["run_id"]),
     }.get(outcome, "看日志。")
+    if sub and outcome in ("ok", "disputed"):
+        nxt = sub_next(sub)
     if outcome in KILLED_OUTCOMES:
         kn = kill_note(c, plan.get("platform"))
         if kn:
@@ -1948,7 +2113,7 @@ def write_notice(c, plan, row, box="coordinator"):
         "- 额度重置时间：%s" % reset_text(row),
     ] if outcome == "quota" else []) + [
         "- 验收：%s" % (row.get("verdict") or "未跑"),
-    ] + ([
+    ] + (sub_notice_lines(c, sub) if sub else []) + ([
         "- token：输入 %s（缓存命中 %s）、输出 %s" % (row["usage"].get("input_tokens"), row.get("cache_hit") or "-",
                                             row["usage"].get("output_tokens")),
     ] if row.get("usage") else []) + [
@@ -1992,9 +2157,13 @@ def finish(c, plan, outcome, rc, started, log_path, lock_res, notify, state=None
             row["abort_reason"] = json.loads(read(abort_marker(c, plan["run_id"]))).get("reason", "")
         except ValueError:
             row["abort_reason"] = ""
+    if outcome == "ok" and (state or {}).get("failed"):   # 平台退出码是 0，但结果事件说没做成（agy）
+        row["outcome"] = outcome = "failed"
     sess = find_session(plan, log_text)
-    if sess:
+    if sess and not plan.get("session_lost"):
         row["session"] = sess
+    elif plan.get("new_session") and outcome == "failed" and row["duration_s"] < 15:
+        row["session"] = ""   # 刚起来就失败，会话多半没建成，别拿它去续接
     row.update(classify_error(outcome, log_text))
     if outcome != "ok":
         loop = loop_hint(log_text[-200000:], plan.get("spec", {}).get("loop_regex"))
@@ -2019,6 +2188,7 @@ def finish(c, plan, outcome, rc, started, log_path, lock_res, notify, state=None
         res = verify_task(c, plan["task"], run, quiet=not sys.stdout.isatty() and plan["background"])
         row["verdict"] = res["verdict"]
     ledger_append(c, row)
+    sub = sub_ended(c, find_run(c, plan["run_id"])) if is_sub(plan["task"]) else None
     if row.get("error_class"):
         print("错误类型：%s%s" % (ERROR_CLASS_TEXT.get(row["error_class"], row["error_class"]),
                                "（命中：%s）" % row["error_line"] if row.get("error_line") else ""))
@@ -2041,12 +2211,18 @@ def finish(c, plan, outcome, rc, started, log_path, lock_res, notify, state=None
                # 3.7.0：讨论发言也不写信，由讨论的主持进程收尾，结束时统一写给用户
     elif notify or quota or row["outcome"] == "aborted":
         row["_tail"] = log_text
-        boxes = ("coordinator", "user") if quota and not row.get("failover_to") else ("coordinator",)
+        first = sub_box(c, sub) if sub else "coordinator"   # 子任务的结果交给派活人，不进协调者信箱
+        boxes = (first, "user") if quota and not row.get("failover_to") else (first,)
         for box in boxes:
             p = write_notice(c, plan, row, box)
             if p:
-                print("已通知%s：%s" % ("协调者" if box == "coordinator" else "用户", p))
+                print("已通知%s：%s" % ({"coordinator": "协调者", "user": "用户"}.get(box, box), p))
         row.pop("_tail", None)
+    if sub and not row.get("failover_to"):
+        if plan.get("background"):
+            sub_handoff(c, sub["id"])
+        else:
+            sub_update(c, sub["id"], collected=plan["run_id"])   # 前台跑的，结果已经打印给派活人了
     return row
 
 
@@ -2200,9 +2376,13 @@ def execute(c, plan, notify, echo=True):
         rc, base, _ = git(plan["workdir"], "rev-parse", "HEAD")
         base = base if rc == 0 else ""
     snap = snapshot_protected(c, plan["run_id"], plan["workdir"], plan["task"])
+    sub = load_sub(c, plan["task"])
+    if sub:
+        write_json(runs_dir(c) / "snapshots" / (plan["run_id"] + ".tree.json"), tree_state(c, sub, plan["workdir"]))
     ver = cli_version(plan["exe"], plan["spec"])
     start_row(c, plan, {"log": str(log_path), "base_commit": base, "snapshot": snap or "", "cli_version": ver,
-                        "lock": lock_res, "pid": os.getpid(), "pid_started": proc_info(os.getpid())[1]})
+                        "lock": lock_res, "pid": os.getpid(), "pid_started": proc_info(os.getpid())[1],
+                        **({"session": plan["new_session"]} if plan.get("new_session") else {})})
     idle = plan.get("idle_timeout") or 0
     print("开始运行（超时 %s 秒%s，日志 %s）……\n" % (plan["timeout"], "，无输出 %s 秒判卡死" % idle if idle else "", log_path))
     state = {}
@@ -2211,6 +2391,7 @@ def execute(c, plan, notify, echo=True):
         plan["argv"], plan["workdir"], plan["timeout"], log_path, echo, idle,
         stdin_text=plan["prompt"] if plan.get("prompt_stdin") else None, events=plan.get("events", ""),
         env=dict(plan.get("env") or {}, COLLAB_RUN_ID=plan["run_id"], COLLAB_TASK=plan["task"], COLLAB_AGENT=plan["agent"],
+                 COLLAB_SUBTASK=plan["task"] if sub else "",   # 有值：被派来的
                  **({"COLLAB_WAKE": "1"} if plan.get("wake") else {})),
         abort_path=str(abort_marker(c, plan["run_id"])), state=state, check=check, check_every=every,
         on_start=lambda pid: ledger_append(c, {"run_id": plan["run_id"], "child_pid": pid}))
@@ -2251,6 +2432,13 @@ def spawn_background(c, plan):
     sup_log = runs_dir(c) / "logs" / (plan["run_id"] + ".supervisor.log")
     sup_log.parent.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, str(Path(__file__).resolve()), "--collab", str(c), "_supervise", str(plan_path)]
+    if is_sub(plan["task"]):   # 中间进程再起一次就退出，和派活人的进程树脱开：派活人的命令被掐掉、会话结束，子任务照跑
+        sub_update(c, plan["task"], state=S_RUNNING, run_id=plan["run_id"])   # 先改状态，紧接着的 delegate wait 才不会拿到上一次的结果
+        subprocess.run(cmd + ["--respawn"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       cwd=plan["root"], timeout=60, env={k: v for k, v in os.environ.items() if k not in (
+                           "COLLAB_SUBTASK", "COLLAB_AGENT", "COLLAB_RUN_ID", "COLLAB_TASK")}, **NO_WINDOW)   # 监督进程不顶着派活人的身份
+        print("已转入后台。结束后写信到 inbox/%s/ 并记入 runs/ 账本。" % sub_box(c, load_sub(c, plan["task"])))
+        return
     kw = {"cwd": plan["root"], "stdin": subprocess.DEVNULL, "close_fds": True}
     out = open(sup_log, "ab")
     kw["stdout"] = out
@@ -2274,6 +2462,10 @@ def spawn_background(c, plan):
 
 
 def cmd_supervise(c, args):
+    if args.respawn:
+        rid = Path(args.plan).stem
+        spawn_detached([x for x in [sys.executable] + sys.argv if x != "--respawn"], str(c.parent), runs_dir(c) / "logs" / (rid + ".supervisor.log"))
+        return
     plan = json.loads(read(args.plan))
     plan["background"] = True
     if plan.get("watch_adopt"):
@@ -2285,6 +2477,8 @@ def cmd_supervise(c, args):
 
 
 def cmd_launch(c, args):
+    if is_sub(args.task):
+        sys.exit("%s 是子任务，用 `collab.py delegate` 派；续跑用 `retry %s`，追加要求用 `followup %s \"...\"`" % ((args.task,) * 3))
     blockers = dispute_blockers(c, args.task, args.agent)
     if blockers:
         text = "\n".join("- " + b for b in blockers)
@@ -2392,6 +2586,13 @@ FOLLOWUP_PROMPT = """你的 Agent ID 是 `{agent}`。工作目录是 `{workdir}`
 3. 仍然遵照 `.collab/AGENTS.md`。追加要求本身不对、做不到或有风险的，按「对指令有异议」提出来（`python .collab/scripts/collab.py dispute open {task} --agent {agent} ...`）。追加要求不是对不可撤销操作的批准。"""
 
 
+SUB_CONTINUE_PROMPT = """你的 Agent ID 是 `{agent}`。工作目录是 `{workdir}`。
+
+这是子任务 {task} 的续跑：上一次运行 {prev}（{outcome}）没有正常结束。你原来的会话已经续上，但进度文件里没有留下记录。
+
+先看一眼工作目录里已经改了什么，从断点继续，不要重做已完成的步骤。原任务要求见 `{prompt_file}`。做完按里面的「交付」更新 `.collab/progress/{agent}.md`，最后一条回复写清改了什么、怎么验证的。"""
+
+
 CONTINUE_PROMPT = """你的 Agent ID 是 `{agent}`。工作目录是 `{workdir}`。
 
 这是任务 {task} 的续跑：上一次运行 {prev}（{outcome}）没有正常结束，但你已经在 `.collab/progress/{agent}.md` 留下了 {when} 的进度。
@@ -2463,7 +2664,7 @@ def rerun_args(prev, args, watching=None):
     same = platform == prev.get("platform")
     # 3.8.0：权限档位跟着续跑；换平台时原生档位名对不上，不带（要的话 retry --access 重新给）
     acc_again = getattr(args, "access", None) or ("" if args.readonly or not same else prev.get("access") or "")
-    if prev.get("access") and not same and not getattr(args, "access", None):
+    if prev.get("access") and not same and not getattr(args, "access", None) and not is_sub(prev["task"]):
         print("换平台续跑：权限档位 %s 是 %s 的，不带过去；要的话加 --access" % (prev["access"], prev.get("platform")))
     preset = getattr(args, "preset", None)
     old = {} if preset else prev   # 3.10.0：续跑时改选一组，就不沿用上次的模型和强度
@@ -2519,7 +2720,13 @@ def cmd_followup(c, a):
     text = _steer_text(a)
     if not text:
         sys.exit("追加要求是空的：`collab.py followup <任务ID或运行ID> \"新要求\"`，长内容用 --file")
+    if is_sub(a.target):
+        sub_guard(c, a.target, "追加要求")
     prev = followup_target(c, a.target, a.agent)
+    if is_sub(prev.get("task")):
+        s = sub_guard(c, prev["task"], "追加要求")
+        sub_no_access(a, s)
+        a.sender = a.sender or s["delegator"]
     rid, task, agent = prev["run_id"], prev["task"], prev["agent"]
     if prev.get("status") == "running":
         sys.exit("%s 的 %s 还在跑（%s），不用等它做完：`collab.py steer %s \"...\"` 插话就行。确认进程已经没了就先 `watch` 或 `abort` 收尾"
@@ -2567,7 +2774,17 @@ def cmd_followup(c, a):
     sys.exit(exit_code(follow_failover(c, execute(c, plan, notify=a.notify), plan)))
 
 
+def sub_no_access(a, s):
+    if a.access or a.readonly:
+        sys.exit("%s 续跑、追加都沿用派出时的权限（%s），不能改。要换权限就收尾后重新 delegate" % (s["id"], s["level"]))
+
+
 def cmd_retry(c, args):
+    if is_sub(args.run_id):   # 子任务编号 → 它最近一次运行
+        args.run_id = followup_target(c, args.run_id)["run_id"]
+    r = find_run(c, args.run_id)
+    if is_sub(r.get("task")):
+        sub_no_access(args, sub_guard(c, r["task"], "续跑"))
     res = retry_run(c, args)
     if res:
         sys.exit(exit_code(res[0]))
@@ -2611,6 +2828,12 @@ def retry_run(c, args):
         if fu:
             prompt += "\n\n这次续跑的是完工后的追加要求（来自 %s），只做追加的部分：\n\n%s" % (fu.get("from"), fu.get("text"))
         plan = prepare(c, ns, prompt_override=prompt, suffix="-continue", retry_of=args.run_id)
+    elif is_sub(task) and same_platform and prev.get("session") and not fu and not args.full:
+        print("进度里没有新记录，但取得到上次的会话 %s，续接它继续。续接失败就加 --full 整段重发。" % prev["session"])
+        plan = prepare(c, ns, prompt_override=SUB_CONTINUE_PROMPT.format(
+            agent=agent, workdir=prev.get("workdir") or prev.get("root"), task=task, prev=args.run_id,
+            outcome=OUTCOME_TEXT.get(prev.get("outcome"), prev.get("outcome")), prompt_file=prev.get("prompt_file", "")),
+            suffix="-continue", retry_of=args.run_id)
     elif fu:
         print("上次运行后没有找到 %s 的新进度，%s重发追加要求。" % (task, "按 --full " if args.full else ""))
         plan = prepare(c, ns, prompt_override=followup_prompt(c, prev, fu, ns), suffix="-followup", retry_of=args.run_id)
@@ -2642,7 +2865,26 @@ def retry_run(c, args):
 def cmd_abort(c, args):
     """人工中止：写中止标记，正在跑的监督进程看到后杀掉平台进程树并照常收尾（释放锁、记账、通知）。
     监督进程已经不在时，由这里直接杀进程树、释放锁、写终态。"""
+    if is_sub(args.run_id):
+        s = sub_guard(c, args.run_id, "中止")
+        if s["state"] == S_QUEUED:
+            sub_update(c, s["id"], state=S_ABORTED, note="拉起前中止：%s" % (args.reason or "没写原因"))
+            print("%s 还没拉起，已取消" % s["id"])
+            return
+        args.run_id = s["run_id"]
     r = find_run(c, args.run_id)
+    if is_sub(r.get("task")):
+        sub_guard(c, r["task"], "中止")
+    kids = [s for s in sub_kids(c, r.get("task")) if s["state"] in SUB_LIVE and s["delegator"] == r.get("agent")] if r.get("status") == "running" else []
+    if kids:
+        print("它派出的子任务还在跑：\n%s\n%s" % ("\n".join(sub_line(s, "  ") for s in kids),
+                                           "按 --keep-subs 留着。" if args.keep_subs else "一起停（要留着加 --keep-subs）。"))
+        for s in kids if not args.keep_subs else []:
+            try:
+                cmd_abort(c, argparse.Namespace(run_id=s["id"], reason="父任务的运行 %s 被中止：%s" % (args.run_id, args.reason or "没写原因"),
+                                                wait=args.wait, keep_subs=False))
+            except SystemExit as e:
+                print(e.code)
     if r.get("status") != "running":
         w = next((w for w in all_watches(c) if w.get("state") in WATCH_ACTIVE and args.run_id in (w.get("runs") or [])), None)
         if w:
@@ -2659,7 +2901,9 @@ def cmd_abort(c, args):
     while time.time() < deadline:
         cur = find_run(c, args.run_id)
         if cur.get("status") != "running":
-            print("已中止 %s：%s。平台进程已停，锁已释放，已通知协调者。" % (args.run_id, OUTCOME_TEXT.get(cur.get("outcome"), cur.get("outcome"))))
+            while is_sub(r.get("task")) and time.time() < deadline + 5 and (load_sub(c, r["task"]) or {}).get("state") in SUB_LIVE:
+                time.sleep(0.1)   # 账本先写、子任务状态后写，等它跟上
+            print("已中止 %s：%s。平台进程已停，锁已释放，已通知%s。" % (args.run_id, OUTCOME_TEXT.get(cur.get("outcome"), cur.get("outcome")), r.get("delegator") or "协调者"))
             kn = kill_note(c, r.get("platform"))
             if kn:
                 print("注意：" + kn)
@@ -2673,8 +2917,9 @@ def cmd_abort(c, args):
     row = {"run_id": args.run_id, "status": "done", "outcome": "aborted", "exit_code": None, "end": iso(now()),
            "abort_reason": args.reason or "", "error_line": ""}
     ledger_append(c, row)
-    p = write_notice(c, dict(r), dict(r, **row), "coordinator")
-    print("已记为人工中止%s" % ("，已通知协调者：%s" % p if p else ""))
+    s = sub_ended(c, dict(r, **row)) if is_sub(r.get("task")) else None
+    p = write_notice(c, dict(r), dict(r, **row), sub_box(c, s) if s else "coordinator")
+    print("已记为人工中止%s" % ("，已通知%s：%s" % (s["delegator"] if s else "协调者", p) if p else ""))
     kn = kill_note(c, r.get("platform"))
     if kn:
         print("注意：" + kn)
@@ -3564,7 +3809,7 @@ def adhoc_conflicts(c, aid, root, readonly, wanted):
         holder, task = fl.get("持有者", "?"), fl.get("任务", "?")
         desc = "锁 %s：%s 持有（任务 %s，到期 %s）%s" % (res, holder, task, fl.get("到期", "?"),
                                                   "，" + fl["要做什么"] if fl.get("要做什么") else "")
-        if res == ws and not readonly:
+        if (res == ws or res.startswith("workspace-") and fl.get("路径") and path_in(root, fl["路径"])) and not readonly:
             block.append(desc + "。这是项目目录的工作区锁：有派活会话正在改这个目录")
         elif res in wanted:   # 新任务还没拿过锁，锁在别人（或同一常驻 ID 的另一个窗口）手里
             block.append(desc)
@@ -3699,6 +3944,8 @@ def _parse_sets(items):
 
 def cmd_adhoc_note(c, args):
     row = _need_row(c, args.task)
+    if handed_over_from(row):
+        sys.exit("%s 已经移交给 %s，你不用再做，也不要改它范围内的文件；有补充写信到 inbox/%s/" % ((args.task,) + (row["负责人"],) * 2))
     aid = args.id or row.get("负责人", "")
     sets = _parse_sets(args.set)
     changes = {}
@@ -3715,6 +3962,8 @@ def cmd_adhoc_note(c, args):
 
 def cmd_adhoc_done(c, args):
     row = _need_row(c, args.task)
+    if handed_over_from(row):
+        sys.exit("%s 已经移交给 %s，由它收尾" % (args.task, row["负责人"]))
     aid = args.id or row.get("负责人", "")
     state = "放弃" if args.abandon else "已完成"
     changes = {"状态": state}
@@ -3731,6 +3980,10 @@ def cmd_adhoc_done(c, args):
         ok, msg = release_lock(c, res, aid)
         print(msg if ok else "锁 %s 没释放：%s" % (res, msg))
     print("%s 已标记「%s」" % (args.task, state))
+    left = [s for s in all_subs(c, args.task) if s["state"] not in SUB_CLOSED]
+    if left:
+        print("提醒：还有没收尾的子任务，验收后 `collab.py delegate done <编号>`，不要了加 --abandon，还在跑的先等完或 `collab.py abort <编号>`：\n%s"
+              % "\n".join(sub_line(s) for s in left))
 
 
 def adhoc_line(r):
@@ -3796,6 +4049,88 @@ def cmd_adhoc_promote(c, args):
         print("下一步：`collab.py launch %s %s --platform <平台>` 或 `prompt %s %s` 派给 %s" % (new, owner, new, owner, owner))
 
 
+def cmd_adhoc_handover(c, args):
+    """3.11.0：做到一半直接换主负责人。原话、进度、没收尾的子任务、资源锁、相关信件一起转过去，新负责人读输出就能接着做。"""
+    tid, new = args.task, args.to
+    warns = _check_id(c, new)
+    note = " ".join(args.note or []).strip()
+    if tid.startswith("T-"):   # 总表只由协调者写
+        row = parent_row(c, tid)
+        if not row:
+            sys.exit("TASKS.md 里没有 %s" % tid)
+        p = c / "inbox" / "coordinator" / ("%s-handover-%s.md" % (now().strftime("%Y%m%d-%H%M%S"), tid))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(["# 请把 %s 的负责人改成 %s" % (tid, new), "", "- 任务：%s %s" % (tid, row.get("标题", "")), "- 现在的负责人：%s" % row.get("负责人", ""),
+                                "- 时间：%s" % fmt(now()), "- 说明：%s" % (note or "无"),
+                                "- 需要对方做什么：用户确认过就改 TASKS.md 的负责人，再按「接手别人的任务」派给 %s" % new, ""]), encoding="utf-8")
+        print("%s 是正式任务，负责人写在 TASKS.md 里，由协调者改。已写信：%s" % (tid, p))
+        return
+    row = _need_row(c, tid)
+    old = row.get("负责人", "")
+    if row.get("状态") not in ADHOC_ACTIVE:
+        sys.exit("%s 已经是「%s」，不用移交；要接着做就重新登记，写明参考 %s" % (tid, row.get("状态"), tid))
+    if new == old:
+        sys.exit("%s 的负责人本来就是 %s" % (tid, new))
+    t = now()
+    text = read(c / "progress" / (old + ".md"))
+    span = _section_span(text, tid)
+    had = {}
+    for line in text[span[0]:span[1]].splitlines() if span else []:
+        m = re.match(r"^\s*[-*]\s*\**\s*([^：:*]+?)\s*\**\s*[：:]\s*(.*)$", line)
+        if m:
+            had.setdefault(m.group(1).strip(), m.group(2).strip())
+    words = user_words(c, tid, old)
+    res_old, res_new = "results/%s/%s/" % (tid, old), "results/%s/%s/" % (tid, new)
+    keep = {k: had.get(k) or "无" for k in ("已完成", "验证与待验证", "参考了", "踩过的坑", "阻塞或依赖", "建议入 MEMORY")}
+    sets = dict({"状态": "进行中", "更新时间": fmt(t), "接自": "%s，基于其 %s 记录" % (old, had.get("更新时间") or "（没有）"), "范围": row.get("范围与资源", "")}, **keep)
+    sets.update({"产物": "%s（之前的在 %s）" % (res_new, had.get("产物") or res_old), "下一步或交接": note or had.get("下一步或交接") or "看原负责人留下的进度，从断点继续"})
+    # 开工说明：带上原来的，头上加交接情况
+    disp = c / "dispatch" / ("%s-%s.md" % (tid, new))
+    body = read(c / "dispatch" / ("%s-%s.md" % (tid, old))).replace("`%s`" % old, "`%s`" % new).replace("/%s/%s/" % (tid, old), "/%s/%s/" % (tid, new)) \
+        .replace("progress/%s.md" % old, "progress/%s.md" % new)
+    subs = [s for s in sub_kids(c, tid) if s["delegator"] == old and s["state"] not in SUB_CLOSED]
+    head = ["# 交接：%s 从 %s 移交给 %s（%s）" % (tid, old, new, fmt(t)), "", "从断点接着做，不要重做已完成的部分。", ""] + \
+           ["- %s：%s" % (k, v) for k, v in keep.items() if v not in _EMPTY_CELL] + \
+           ["- 交接说明：%s" % (note or "无"), "- 之前的产物：%s" % (c / res_old).as_posix(), "- 原负责人的进度：%s" % (c / "progress" / (old + ".md")).as_posix()] + \
+           (["- 没收尾的子任务（现在归你）："] + [sub_line(s, "  ") for s in subs] if subs else [])
+    write_atomic(disp, "\n".join(head) + "\n\n---\n\n" + body)
+    (c / res_new).mkdir(parents=True, exist_ok=True)
+    adhoc_set(c, tid, {"负责人": new, "状态": "进行中", "提示词": "dispatch/%s-%s.md" % (tid, new), "产物": res_new,
+                       "备注": (row.get("备注", "") + "；%s 由 %s 移交给 %s" % (fmt(t), old, new)).strip("；")})
+    progress_update(c, new, tid, sets=sets, log="接手自 %s" % old, new_section="\n".join(
+        ["## %s %s" % (tid, row.get("标题", "")), ""] + ["- %s：%s" % (k, _cell(v)) for k, v in sets.items()] + [""]))
+    if span:
+        progress_update(c, old, tid, sets={"状态": "已移交 → %s" % new, "更新时间": fmt(t)}, log="移交给 %s" % new)
+    for res in [x for x in (row.get("锁") or "").split("、") if x]:
+        release_lock(c, res, old)
+        ok, msg = acquire_lock(c, res, new, tid, args.hours, "手动提问 %s（接自 %s）" % (tid, old))
+        print(msg)
+    for s in subs:
+        sub_update(c, s["id"], delegator=new)
+    box = c / "inbox" / old
+    for f in sorted(box.glob("*.md")) if box.is_dir() else []:   # 关于这个任务、还没处理的信抄一份给新负责人
+        if re.search(r"%s(?![0-9])" % re.escape(tid), read(f)):
+            (c / "inbox" / new).mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(str(f), str(c / "inbox" / new / f.name))
+    box.mkdir(parents=True, exist_ok=True)
+    (box / ("%s-handover-%s.md" % (t.strftime("%Y%m%d-%H%M%S"), tid))).write_text("\n".join(
+        ["# %s 已移交给 %s" % (tid, new), "", "> 由 collab.py adhoc handover 自动写入。", "", "- 时间：%s" % fmt(t), "- 说明：%s" % (note or "无"),
+         "- 需要对方做什么：停止做这个任务，不要再改它范围内的文件；还有没写进进度的结果，写信到 inbox/%s/" % new, ""]), encoding="utf-8")
+    print("\n".join(head))
+    if words:
+        print("\n用户原话：\n%s" % tail(words, 3000))
+    print("\n已移交。开工说明：%s\n现在由 %s 负责：进展 `collab.py adhoc note %s \"...\"`，做完 `collab.py adhoc done %s --summary \"...\"`。" % (disp, new, tid, tid))
+    print("%s 的窗口如果还开着，告诉用户让它停手，免得两边同时改。" % client_name(old))
+    for w in warns:
+        print("提醒：" + w)
+
+
+def handed_over_from(row):
+    """脚本认得出当前客户端（Claude、设了 COLLAB_ADHOC_ID 的）时，它要是已经把任务移交出去了，返回它的 ID。"""
+    me = adhoc_default_id()
+    return me if me and me != row.get("负责人") and "由 %s 移交给" % me in row.get("备注", "") else ""
+
+
 ROSTER_ROW = "| `%s` | %s | 用户本机客户端 | 用户在客户端里直接提问（常驻 ID，`collab.py adhoc` 登记） | 按用户当次要求 | " \
              "progress/%s.md（经 collab.py adhoc 写） | 无派活单的手动请求默认用它 |"
 
@@ -3836,7 +4171,7 @@ def cmd_adhoc_setup(c, args):
     print("已在 PROJECT.md 名册加上：%s" % "、".join(i for i, _ in ids if i not in have))
 
 
-ADHOC_VERBS = ("new", "note", "done", "list", "promote", "setup")
+ADHOC_VERBS = ("new", "note", "done", "list", "handover", "promote", "setup")
 
 
 def adhoc_parser():
@@ -3872,6 +4207,11 @@ def adhoc_parser():
     p = sub.add_parser("list", help="列出进行中的临时任务（--all 含已结束）")
     p.add_argument("--all", action="store_true")
     p.add_argument("--id")
+    p = sub.add_parser("handover", help="做到一半换主负责人（3.11.0）：原话、进度、子任务、锁一起转给新的常驻 ID；新旧两边谁跑都行")
+    p.add_argument("task")
+    p.add_argument("--to", required=True, metavar="新常驻ID", help="如 manual-claude、manual-codex、manual-opencode、manual-agy")
+    p.add_argument("--note", nargs="+", help="交接说明：做到哪、下一步、要注意什么")
+    p.add_argument("--hours", type=float, default=2, help="转过去的资源锁有效期（小时）")
     p = sub.add_parser("promote", help="协调者：把临时任务转成 TASKS.md 里的正式任务")
     p.add_argument("task")
     p.add_argument("--as", dest="as_task", help="正式任务号（默认 TASKS.md 里下一个 T- 编号）")
@@ -3889,17 +4229,1066 @@ def cmd_adhoc(c, args):
         rest.insert(0, "new")
     a = adhoc_parser().parse_args(rest)
     {"new": cmd_adhoc_new, "note": cmd_adhoc_note, "done": cmd_adhoc_done, "list": cmd_adhoc_list,
-     "promote": cmd_adhoc_promote, "setup": cmd_adhoc_setup}[a.verb](c, a)
+     "handover": cmd_adhoc_handover, "promote": cmd_adhoc_promote, "setup": cmd_adhoc_setup}[a.verb](c, a)
 
 
 def adhoc_launch_warning(c, plan):
     """launch 要在项目目录里写时，提醒有手动临时任务正在做。"""
     if not plan.get("writing") or str(plan.get("workdir")) != str(plan.get("root")):
         return
-    rows = [r for r in adhoc_rows(c) if r.get("状态") in ADHOC_ACTIVE and "只读" not in r.get("备注", "")]
+    rows = [r for r in adhoc_rows(c) if r.get("状态") in ADHOC_ACTIVE and "只读" not in r.get("备注", "")
+            and r["任务 ID"] != plan.get("parent_task")]
     if rows:
         print("注意：用户正在客户端里手动做这些事，可能改同一批文件（看范围，必要时先问用户或加 --worktree）：")
         print("\n".join(adhoc_line(r) for r in rows))
+
+
+# ---------- 子任务（delegate，3.11.0）----------
+# 任务的负责人（TASKS.md 或 TASKS-adhoc.md 里的负责人）给自己的任务派一块给别的 Agent，不用换协调者。
+# 子任务编号 <父任务>-S<序号>，细节存 runs/subs/<编号>.json，TASKS-sub.md 由脚本照它们重新生成，都在文件锁里写。
+# 执行、记账、续跑、追加、插话、验收全部复用 launch 那一套；不写 TASKS.md。
+
+SUB_FILE = "TASKS-sub.md"
+SUB_ID_RE = re.compile(r"(T-[0-9]+|M-[0-9]{8}-[0-9]{2,3})-S[0-9]+")
+SUB_PARENT_RE = re.compile(r"T-[0-9]+|M-[0-9]{8}-[0-9]{2,3}")
+SUB_COLS = ("子任务 ID", "父任务", "目标", "派活人", "执行人", "平台", "权限", "范围", "状态", "运行 ID", "产物", "派出时间", "最近更新", "备注")
+S_QUEUED, S_RUNNING, S_REVIEW, S_FAILED, S_ABORTED, S_DISPUTED = "待拉起", "进行中", "待验收", "没做完", "已中止", "有异议"
+S_DONE, S_DROPPED = "已完成", "放弃"
+SUB_LIVE = (S_QUEUED, S_RUNNING)
+SUB_CLOSED = (S_DONE, S_DROPPED)
+SUB_LEVELS = ("readonly", "work", "full")      # 从低到高
+SUB_MAX_RUNNING = 4           # 一个任务默认最多同时跑几个子任务（各层合计）；launchers.json 顶层 "delegate": {"max_running": 4} 可改
+SUB_MAX_DEPTH = 2             # 默认最多派几层（负责人派一层，被派来的再派一层）；"delegate": {"max_depth": 1} 就不许再往下派
+SUB_DEPTH_CAP = 3             # max_depth 写得再大也不超过这么多层，防失控
+SUB_WAIT_EXIT = 8             # delegate wait 到时间还在跑的退出码（0 完成、1 没做完、3 有异议、75 额度用完）
+SUB_WAIT_S = 100              # delegate wait 默认等多少秒（很多客户端两分钟就掐掉一条命令）
+SUB_GRACE_MIN = 10            # 派活人刚等过（这么多分钟内），先不打扰用户，过后还没来取结果巡检再报
+SUB_TREE_MAX = 5000           # 不是 git 仓库时，最多对比范围内这么多个文件
+SUB_DENIED_CMDS = ("launch", "discuss", "adhoc", "wake", "lock", "unlock", "init", "_supervise")   # 被派来的会话不能跑的
+SUB_OWN_CMDS = ("retry", "followup", "abort")   # 这几个只能对子任务用，能不能动由 sub_guard 按派活链判断
+SUB_HEADER = """# 子任务（负责人自己派的活）
+
+由 `collab.py delegate` 加锁写入，不要手改。任务负责人给自己的任务派一块给别的 Agent 时登记在这里，编号 `<父任务>-S<序号>`。协调者只看，不用批。
+
+状态：待拉起、进行中、待验收、没做完、已中止、有异议、已完成、放弃。权限 full 前面带「⚠」，备注里有用户原话。
+
+"""
+SUB_PROMPT = """你的 Agent ID 是 `{agent}`。工作目录是 `{workdir}`。
+{workdir_note}
+你是被 `{delegator}` 叫来帮忙的：`{delegator}` 负责任务 {parent}，把其中一块（子任务 {task_id}）交给你。你只做这一块，整个任务不归你。
+
+开始前读取并遵照 `{collab}/AGENTS.md`，再读 `{collab}/PROJECT.md` 的「共同约束」。
+
+本次子任务：{task_id} {title}
+父任务的目标（只是背景，不用你全做）：{parent_goal}
+
+## 派活人写的说明
+
+{brief}
+{words}
+## 先读这些文件
+
+{reads}
+
+## 可以改的范围
+
+{scope}
+
+## 交付
+
+- 权限：{access}
+- 产物放 `{results}/`，或说明里指定的位置。代码直接改在工作目录里。
+- 进展写到 `{collab}/progress/{agent}.md` 里 {task_id} 的段落（已建好）：改「状态」「更新时间」，填已完成、验证结果、踩过的坑；做完把状态改成「待验收」，文件末尾日志追加一行。
+- 做完后最后一条回复写清：改了哪些文件、跑了什么验证和结果、还有什么没做。`{delegator}` 靠它验收。结束后脚本会自动通知 `{delegator}`，不用给协调者写信。
+{checks_note}
+## 规矩
+
+- {helper_note}
+- 不可撤销的操作只有用户能批准，`{delegator}` 同意不算。{deny_note}
+- 说明里没写清、没法判断的，先做不受影响的部分，把问题写在进度和最后的回复里，不要猜。
+
+{objection_note}
+"""
+BRIEF_TEMPLATE_HINT = "照 `.collab/templates/BRIEF.md` 写：背景、用户原话、只做哪一块、先读哪些文件、可以改哪些文件、怎样算做完"
+BRIEF_KEYS = (("do", r"做哪一块|要做什么|这次做什么"), ("done", r"怎[样么]算(?:做完|完成)|(?:完成|验收)标准"), ("words", r"用户(?:的)?原话"),
+              ("read", r"先读哪些|必读文件"), ("scope", r"可以改哪些|可改范围"), ("back", r"背景"))
+
+
+def is_sub(task):
+    return bool(SUB_ID_RE.fullmatch(task or ""))
+
+
+def sub_owner_task(s):
+    """派活人自己在做的那个任务：第 1 层是父任务，再往下是派它的那个子任务。"""
+    return s.get("up") or s["parent"]
+
+
+def sub_kids(c, task):
+    """task（正式、临时任务或子任务）直接派出去的子任务。"""
+    return [s for s in all_subs(c) if sub_owner_task(s) == task]
+
+
+def sub_top(c, s):
+    """沿派活链往上找到第 1 层的子任务，它的派活人就是整个任务的负责人。"""
+    while s.get("up"):
+        up = load_sub(c, s["up"])
+        if not up:
+            break
+        s = up
+    return s
+
+
+def delegate_cfg(c, key, default):
+    try:
+        return int((load_launchers(c)[0].get("delegate") or {}).get(key) or default)
+    except (SystemExit, TypeError, ValueError):
+        return default
+
+
+def max_depth(c):
+    return max(1, min(delegate_cfg(c, "max_depth", SUB_MAX_DEPTH), SUB_DEPTH_CAP))
+
+
+def subs_dir(c):
+    return runs_dir(c) / "subs"
+
+
+def load_sub(c, sid):
+    if not is_sub(sid):
+        return None
+    try:
+        s = json.loads(read(subs_dir(c) / (sid + ".json")))
+        return s if isinstance(s, dict) and s.get("id") == sid else None
+    except ValueError:
+        return None
+
+
+def all_subs(c, parent=None):
+    out = []
+    for f in subs_dir(c).glob("*.json") if subs_dir(c).exists() else []:
+        s = load_sub(c, f.stem)
+        if s and (parent is None or s.get("parent") == parent):
+            out.append(s)
+    return sorted(out, key=lambda s: natural_key(s["id"]))
+
+
+def sub_lock(c):
+    return FileLock(c / SUB_FILE)
+
+
+def sub_results(c, s):
+    return c / "results" / s["id"] / s["agent"]
+
+
+def sub_write(c, s):
+    """写一条子任务并重新生成 TASKS-sub.md（调用方必须持有 sub_lock）。"""
+    s["updated"] = iso(now())
+    write_atomic(subs_dir(c) / (s["id"] + ".json"), json.dumps(s, ensure_ascii=False, indent=1) + "\n")
+    lines = [SUB_HEADER.rstrip("\n"), "", "| " + " | ".join(SUB_COLS) + " |", "|" + " --- |" * len(SUB_COLS)]
+    t = lambda v: fmt(from_iso(v)) if from_iso(v) else ""
+    for x in all_subs(c):
+        note = [x.get("note") or ""] + (["用户同意 full：「%s」" % x["user_approved"]] if x.get("user_approved") else []) + \
+               (["验收 %s" % x["verdict"]] if x.get("verdict") else [])
+        lines.append("| " + " | ".join(_cell(v) for v in (
+            x["id"], sub_owner_task(x), x["title"], x["delegator"], x["agent"], x["platform"], ("⚠ " if x["level"] == "full" else "") + x["level"],
+            "、".join(x.get("scope") or []) or "未说明", x["state"], x.get("run_id", ""), "results/%s/%s/" % (x["id"], x["agent"]),
+            t(x.get("created")), t(x.get("updated")), "；".join(n for n in note if n))) + " |")
+    write_atomic(c / SUB_FILE, "\n".join(lines) + "\n")
+
+
+def sub_update(c, sid, **changes):
+    with sub_lock(c):
+        s = load_sub(c, sid)
+        if not s:
+            return None
+        s.update(changes)
+        sub_write(c, s)
+        return s
+
+
+def need_sub(c, sid):
+    s = load_sub(c, sid)
+    if not s:
+        sys.exit("没有子任务 %s（`collab.py delegate list --all` 查看）" % sid)
+    return s
+
+
+# --- 谁能派、能派多大权限 ---
+
+def parent_row(c, task):
+    """父任务在 TASKS.md 或 TASKS-adhoc.md 里的那一行。"""
+    if ADHOC_ID_RE.fullmatch(task or ""):
+        return adhoc_row(c, task)
+    return next((r for r in md_table(read(c / "TASKS.md")) if r.get("任务 ID") == task), None)
+
+
+def row_owners(row):
+    return {x for x in re.split(r"[`\s,，、/;；(（)）]+", (row or {}).get("负责人", "")) if x}
+
+
+def run_level(c, r):
+    """一次运行实际有多大权限：readonly / work / full。"""
+    if r.get("level") in SUB_LEVELS:
+        return r["level"]
+    try:
+        spec = platform_cfg(load_launchers(c)[0], r.get("platform", "")) or {}
+    except SystemExit:
+        spec = {}
+    if r.get("access"):
+        m = (access_cfg(spec).get("modes") or {}).get(r["access"]) or {}
+        return "readonly" if not m.get("writes", True) else "full" if m.get("danger") else "work"
+    return "work" if r.get("writing") else "readonly"
+
+
+def parent_run_of(c, parent, delegator):
+    """派活人自己正在跑的那次运行。先认环境变量 COLLAB_RUN_ID，平台没把它传下去时查账本里还活着的运行；都没有（用户自己开的窗口）返回 {}。"""
+    rid = os.environ.get("COLLAB_RUN_ID", "")
+    if rid:
+        r = find_run_or_none(c, rid)
+        if r.get("agent") == delegator and alive(r):
+            return r
+    live = [r for r in ledger_runs(c) if r.get("kind") == "launch" and r.get("task") == parent
+            and r.get("agent") == delegator and alive(r)]
+    return live[-1] if live else {}
+
+
+def sub_lenders(c, s):
+    """派活链上各级派活人正在跑的运行 ID：它们的工作区锁这个子任务都可以借用。"""
+    out = []
+    while s:
+        rid = parent_run_of(c, sub_owner_task(s), s["delegator"]).get("run_id")
+        if rid:
+            out.append(rid)
+        s = load_sub(c, s["up"]) if s.get("up") else None
+    return out
+
+
+def sub_guard(c, sid, what):
+    """只有派活人（含派活链上面的）、协调者和用户能动子任务（用户的终端里没有 COLLAB_AGENT）。"""
+    s = need_sub(c, sid)
+    me = os.environ.get("COLLAB_AGENT", "")
+    chain, x = [s["delegator"]], s
+    while x and x.get("up"):
+        x = load_sub(c, x["up"])
+        chain += [x["delegator"]] if x else []
+    if me and me not in chain + [coordinator_id(c)]:
+        sys.exit("%s 是 %s 派的，只有它、协调者和用户能%s，你是 %s" % (sid, s["delegator"], what, me))
+    return s
+
+
+def brief_parts(text):
+    """说明文件里各段的内容。认标题（## 只做哪一块）和行内写法（- 做哪一块：xxx）两种。"""
+    out, cur = {}, None
+    for line in (text or "").splitlines():
+        h = re.match(r"^\s*#{1,6}\s*(.+?)\s*$", line)
+        title, rest = (h.group(1), "") if h else ("", line)
+        if not h:
+            m = re.match(r"^\s*(?:[-*]\s*)?(?:\d+[.、)]\s*)?\**\s*([^：:*]{2,16}?)\s*\**\s*[：:]\s*\**(.*)$", line)
+            if m and any(re.search(p, m.group(1)) for _, p in BRIEF_KEYS):
+                title, rest = m.group(1), m.group(2)
+        elif "：" in title or ":" in title:
+            title, _, rest = title.replace(":", "：").partition("：")
+        if title:
+            cur = next((k for k, p in BRIEF_KEYS if re.search(p, title)), None)
+        if cur and rest.strip() and not re.fullmatch(r"\s*(?:[-*]\s*)?<[^<>]*>\s*", rest):   # <占位符> 不算写了
+            out[cur] = (out.get(cur, "") + "\n" + rest).strip()
+    return {k: v for k, v in out.items() if v not in _EMPTY_CELL}
+
+
+def deny_paths(c, cfg):
+    """launchers.json 顶层 deny_paths：任何权限档都不许读写的路径（相对项目根目录，可用 ~ 和 %VAR%），返回绝对路径。"""
+    out = []
+    for p in cfg.get("deny_paths") or []:
+        q = Path(os.path.expanduser(os.path.expandvars(str(p))))
+        out.append(os.path.abspath(str(q if q.is_absolute() else c.parent / q)))
+    return out
+
+
+def path_in(p, base):
+    a, b = os.path.normcase(os.path.abspath(str(p))), os.path.normcase(os.path.abspath(str(base)))
+    return a == b or a.startswith(b.rstrip("\\/") + os.sep)
+
+
+def paths_overlap(a, b):
+    return path_in(a, b) or path_in(b, a)
+
+
+def sub_path(c, s, p):
+    """--read / --scope 里的路径 → 绝对路径：相对的先按工作根目录找，找不到按项目根目录。"""
+    p = os.path.expanduser(str(p))
+    if os.path.isabs(p):
+        return os.path.abspath(p)
+    a = os.path.abspath(os.path.join(s["root"], p))
+    b = os.path.abspath(os.path.join(str(c.parent), p))
+    return a if os.path.exists(a) or not os.path.exists(b) else b
+
+
+def sub_validate(c, s, request=False):
+    """派之前的全部检查，返回 (拒绝的理由, 提醒)。沙箱外代为拉起（request）时用同一套重查一遍。"""
+    bad, warn = [], []
+    cfg, _ = load_launchers(c)
+    parent, me = s["parent"], s["delegator"]
+    up = load_sub(c, s["up"]) if s.get("up") else None
+    if s.get("up"):
+        if not up or up["parent"] != parent:
+            return ["没有子任务 %s" % s["up"]], warn
+        s["depth"] = up.get("depth", 1) + 1
+        if s["depth"] > max_depth(c):
+            return ["%s 已经是第 %d 层，最多派 %d 层，不能再往下派。需要帮手就告诉派活的 %s（层数在 launchers.json 顶层 \"delegate\": {\"max_depth\": n} 改）"
+                    % (up["id"], s["depth"] - 1, max_depth(c), up["delegator"])], warn
+    if not SUB_PARENT_RE.fullmatch(parent):
+        return ["父任务写 T-003 或 M-20260101-01 这样的编号，不认识 %s" % parent], warn
+    row = parent_row(c, parent)
+    if not row:
+        return ["%s 里没有任务 %s%s" % (ADHOC_FILE if parent.startswith("M-") else "TASKS.md", parent,
+                                   "。用户直接提的请求先 `collab.py adhoc` 登记" if parent.startswith("M-") else "")], warn
+    coord = coordinator_id(c)
+    if up:
+        if me != up["agent"]:
+            bad.append("%s 的执行人是 %s，不是 %s。只有它自己能往下派" % (up["id"], up["agent"], me))
+        if up["state"] in SUB_CLOSED:
+            bad.append("%s 已经%s，不能再往下派" % (up["id"], up["state"]))
+    elif any(x["agent"] == me for x in all_subs(c)):
+        bad.append("%s 是被派来做子任务的，往下派要写自己的子任务编号" % me)
+    elif me not in row_owners(row) and me != coord:
+        bad.append("%s 的负责人是 %s，不是 %s。只有负责人和协调者能给它派子任务" % (parent, row.get("负责人") or "（空）", me))
+    env = os.environ.get("COLLAB_AGENT", "")
+    if env and env != me and not request:
+        bad.append("你是 %s（COLLAB_AGENT），不能用 %s 的名义派活" % (env, me))
+    st = first_state(row.get("状态", ""))
+    if (parent.startswith("M-") and st not in ADHOC_ACTIVE) or st in ("已交付", "已验收", "已完成", "已移交", "暂停"):
+        bad.append("%s 现在是「%s」，不能再派子任务" % (parent, st or "?"))
+    if s["platform"] not in (cfg.get("platforms") or {}) and s["platform"] not in (cfg.get("accounts") or {}):
+        bad.append("launchers.json 里没有平台 %s（有：%s）" % (s["platform"], "、".join(cfg.get("platforms") or {})))
+    # 权限：不能高于派活人；不知道派活人的权限时最高只给 work
+    if s["level"] not in SUB_LEVELS:
+        bad.append("--access 只能是 %s" % " / ".join(SUB_LEVELS))
+    else:
+        pr = parent_run_of(c, sub_owner_task(s), me)
+        cap = run_level(c, pr) if pr else up["level"] if up else "work"
+        if s["level"] == "full" and not s.get("user_approved"):
+            bad.append("full 是完全访问，只有用户在对话里明确同意才能用：加 --user-approved \"用户原话\"")
+        if SUB_LEVELS.index(s["level"]) > SUB_LEVELS.index(cap):
+            bad.append("%s，不能派 %s" % ("你这次运行的权限是 %s（%s）" % (cap, pr["run_id"]) if pr else
+                                       "查不到你自己的权限（不是 collab.py 拉起的会话），最高只能给 work", s["level"]))
+    parts = brief_parts(s.get("brief", ""))
+    miss = [n for k, n in (("do", "只做哪一块"), ("done", "怎样算做完")) if not parts.get(k)]
+    if miss:
+        bad.append("说明里没写「%s」。%s" % ("」「".join(miss), BRIEF_TEMPLATE_HINT))
+    if not (s.get("words") or parts.get("words")):
+        warn.append("说明里没有用户原话，对方看不到你和用户的对话")
+    denied = deny_paths(c, cfg)
+    for p in s.get("read") or []:
+        q = sub_path(c, s, p)
+        if any(path_in(q, d) for d in denied):
+            bad.append("--read %s 在禁止访问的路径里，任何权限档都不能读" % p)
+        elif not os.path.exists(q):
+            bad.append("--read 的文件不存在：%s" % q)
+    for p in s.get("scope") or []:
+        if any(path_in(sub_path(c, s, p), d) for d in denied):
+            bad.append("--scope %s 在禁止访问的路径里" % p)
+    if s["level"] != "readonly" and not s.get("scope") and not parts.get("scope"):
+        warn.append("没写可以改哪些文件（--scope），会告诉对方只动做这一块必需的文件")
+    if not os.path.isdir(s["root"]):
+        bad.append("--root 不存在：%s" % s["root"])
+    elif s.get("worktree") and not git_top(s["root"]):
+        bad.append("--worktree 要在 git 仓库里用，%s 不是。用 --root 指到子仓库，或去掉 --worktree 加 --wait-lock <分钟> 排队" % s["root"])
+    if request:   # 沙箱外代为拉起：只接受固定字段，别的一律不认
+        if s["level"] == "full":
+            bad.append("代为拉起不接受 full")
+        if s.get("check"):
+            bad.append("代为拉起不接受验收合约（合约里的命令会在沙箱外执行）")
+        if not path_in(s["root"], c.parent):
+            bad.append("代为拉起的工作目录必须在项目里")
+        for k in ("platform", "model", "effort", "preset"):
+            if s.get(k) and not re.fullmatch(r"[A-Za-z0-9][\w./:#@-]{0,119}", str(s[k])):
+                bad.append("%s 的写法不对：%s" % (k, str(s[k])[:60]))
+    return bad, warn
+
+
+def sub_running(c, parent):
+    return [s for s in all_subs(c, parent) if s["state"] in SUB_LIVE]
+
+
+def sub_agent_id(platform, sid):
+    """执行人 ID 按平台和编号生成，如 claude-t003-s1、codex-m2026010101-s2。"""
+    p, _, n = sid.rpartition("-S")
+    return "%s-%s-s%s" % (re.sub(r"[^a-z0-9]+", "-", platform.lower()).strip("-") or "agent", p.replace("-", "").lower(), n)
+
+
+# --- 开工说明 ---
+
+def user_words(c, parent, delegator):
+    """手动请求登记时存的用户原话（dispatch/<M 编号>-<ID>.md 的最后一节）。"""
+    m = re.search(r"^## 用户原话[^\n]*\n+(?:`{3}|~{4}) text\n(.*?)\n(?:`{3}|~{4})\s*$", read(c / "dispatch" / ("%s-%s.md" % (parent, delegator))),
+                  re.M | re.S)
+    return m.group(1).strip() if m else ""
+
+
+def render_sub(c, s, workdir):
+    parts = brief_parts(s["brief"])
+    root = c.parent
+    try:
+        cfg, _ = load_launchers(c)
+    except SystemExit:
+        cfg = {}
+    spec = platform_cfg(cfg, s["platform"]) or {}
+    row = parent_row(c, s["parent"]) or {}
+    denied = [Path(p).as_posix() for p in deny_paths(c, cfg)]
+    place = lambda p: Path(sub_path(c, s, p)).as_posix()
+    scope = s.get("scope") or []
+    if s["level"] == "readonly":
+        scope_text = "只读：不要改任何项目文件，结论写在最后的回复里。"
+    elif scope:
+        base = Path(s["root"])
+        in_wd = lambda p: (Path(workdir) / os.path.relpath(sub_path(c, s, p), str(base))).as_posix() if path_in(sub_path(c, s, p), base) else place(p)
+        scope_text = "\n".join("- `%s`" % in_wd(p) for p in scope) + "\n\n范围外的文件不要动；确实要动，先在回复里说明，等 `%s` 改范围。" % s["delegator"]
+    else:
+        scope_text = "派活人没单列，看上面的说明；没写的话只动做这一块必需的文件。"
+    up = load_sub(c, s["up"]) if s.get("up") else None
+    if s.get("depth", 1) < max_depth(c):
+        helper = ("能自己做就自己做。确实需要帮手时可以再往下派一层：`python .collab/scripts/collab.py delegate %s --as %s --to <平台> \"目标\" --brief <说明.md>`，"
+                  "说明照 `.collab/templates/BRIEF.md` 写。派了就要等它结束（`delegate wait`）、验收、`delegate done`，再交付你这一块；它的活也算你的。"
+                  "不要跑 `launch`，不要直接调用别家的命令行。" % (s["id"], s["agent"]))
+    else:
+        helper = "不要再往下派活（不跑 `launch`、`delegate`，也不直接调用别家的命令行）。需要帮手就在回复里告诉 `%s`。" % s["delegator"]
+    words = s.get("words") if not parts.get("words") else ""
+    fence = "~~~~" if "```" in (words or "") else "```"
+    checks = (c / "checks" / (s["id"] + ".json")).as_posix()
+    tpl = read(c / "templates" / "DISPATCH-SUB.md") or SUB_PROMPT
+    name = resolve_access(spec, s["platform"], s["level"])[0] if access_cfg(spec).get("modes") else ""
+    text = tpl.format_map(_Keep(
+        agent=s["agent"], workdir=Path(workdir).as_posix(), delegator=s["delegator"], parent=sub_owner_task(s), task_id=s["id"], title=s["title"],
+        collab=c.as_posix(), results=sub_results(c, s).as_posix(),
+        workdir_note="（独立 git worktree，代码只改这里；记账写主目录 `%s`）" % c.as_posix() if str(workdir) != str(s["root"]) else "",
+        parent_goal=up["goal"] if up else row.get("目标与交付物") or row.get("标题") or "（没写）", helper_note=helper, brief=re.sub(r"(?m)^(#{1,5})(?=\s)", r"##\1", s["brief"].strip()),
+        words="\n## 用户原话\n\n%s text\n%s\n%s\n" % (fence, words, fence) if words else "",
+        reads="\n".join("- `%s`" % place(p) for p in s.get("read") or []) or "没单列，看上面的说明；相关代码自己找。",
+        scope=scope_text, access="%s%s" % (s["level"], "，" + mode_limits(spec, name) if name and mode_limits(spec, name) else ""),
+        checks_note="- 有验收合约 `%s`，结束后由脚本执行；不要改它和其中受保护的文件。\n" % checks if s.get("check") else "",
+        deny_note="这些路径任何情况下都不能读写：%s。" % "、".join("`%s`" % p for p in denied) if denied else "",
+        objection_note=OBJECTION_NOTE.format(task=s["id"], agent=s["agent"])))
+    dn = dispute_note(c, s["id"], s["agent"], since=last_launch_start(c, s["id"], s["agent"]))
+    return re.sub(r"\n{3,}", "\n\n", text + ("\n" + dn + "\n" if dn else ""))
+
+
+def sub_abs_text(c, s, text):
+    """通用提示（插话、续跑、追加）里的 `.collab/…` 换成绝对路径，给协调者的信换成给派活人：子任务可能在子仓库里跑，相对路径找不到。"""
+    base = c.as_posix()
+    script = base + "/scripts/collab.py"
+    text = re.sub(r"(?<![\w/\\.:-])\.collab/inbox/coordinator/", lambda m: "%s/inbox/%s/" % (base, sub_box(c, s)), text)
+    text = re.sub(r"(?<![\w/\\.:-])\.collab/scripts/collab\.py", lambda m: '"%s"' % script if " " in script else script, text)
+    return re.sub(r"(?<![\w/\\.:-])\.collab/", lambda m: base + "/", text)
+
+
+def mode_limits(spec, name):
+    """这一档大概做不了什么（派出前打印，也写进开工说明）。"""
+    return ((access_cfg(spec).get("modes") or {}).get(name) or {}).get("limits", "")
+
+
+# --- 禁止访问的路径转成各平台的拒绝规则 ---
+
+def apply_deny(c, cfg, spec, platform, argv, run_id, sub, write):
+    """返回 (新的 argv, 提示)。Claude 用 --disallowedTools，agy 用按运行生成的 --settings；其他平台拦不住，明说。"""
+    denied, notes, fam = deny_paths(c, cfg), [], cli_family(spec)
+    allow = [str(x) for x in spec.get("work_allow") or []] if fam == "antigravity" and sub and sub["level"] != "readonly" else []
+    if fam == "claude" and denied:
+        rules = []
+        for p in denied:
+            q = Path(p).as_posix()
+            q = "//%s%s" % (q[0].lower(), q[2:]) if re.match(r"^[A-Za-z]:/", q) else "/" + q
+            rules += ["%s(%s%s)" % (t, q, x) for t in ("Read", "Edit") for x in ("", "/**")]
+        argv = argv + ["--disallowedTools", ",".join(rules)]
+        notes.append("禁止访问 %s：已转成 Claude 的拒绝规则（读写文件和能识别的 cat / Get-Content 会被拦；脚本里绕着读拦不住）" % "、".join(denied))
+    elif fam == "antigravity" and (denied or sub):
+        at = next((i + 1 for i, a in enumerate(argv[:-1]) if a == "--settings" and argv[i + 1].endswith(AGY_PERMS)), 0)
+        try:
+            d = json.loads(read(argv[at])) if at else None
+        except ValueError:
+            d = None
+        if d is None:
+            if denied:
+                notes.append("警告：%s 没有可用的 --settings 白名单，禁止访问 %s 只靠规则约束，平台不会拦" % (platform, "、".join(denied)))
+            return argv, notes
+        perms = d.setdefault("permissions", {})
+        if sub:   # 子任务可能在子仓库里跑，collab.py 用绝对路径调用；只放行这一份脚本
+            script = r"[/\\]".join(re.escape(x) for x in (c / "scripts" / "collab.py").as_posix().split("/"))
+            perms.setdefault("allow", []).append(
+                r"command(regex:(python|python3|py)(\.exe)? [\x22]?(?i:%s)[\x22]? (status|(steer (check|ack|show)|verify|dispute (open|reply|show)|delegate|(followup|retry|abort) (T-[0-9]+|M-[0-9]+-[0-9]+)-S[0-9]+[\w-]*)( ([^;|&<>`$(){}'\x22\r\n]|\x22[^\x22$`\r\n]*\x22|'[^'\r\n]*')*)?)\s*)" % script)
+        perms.setdefault("allow", []).extend(allow)
+        for p in denied:
+            q = Path(p).as_posix()
+            name = r"[/\\]+".join(re.escape(x) for x in q.split("/")[-1:])
+            perms.setdefault("deny", []).extend(["read_file(%s)" % q, "write_file(%s)" % q,
+                                                 r"command(regex:(?i)(.*[\s/\\'\x22=:,(])?%s([\s/\\'\x22;|,)].*)?)" % name])
+        out = runs_dir(c) / "settings" / (run_id + ".json")
+        if write:
+            write_json(out, d)
+        argv = argv[:at] + [str(out)] + argv[at + 1:]
+        if denied:
+            notes.append("禁止访问 %s：已写进这次运行的 agy 拒绝规则" % "、".join(denied))
+    elif denied:
+        notes.append("注意：%s 拦不住禁止访问的路径（%s），只靠规则约束，不要当成已经拦住" % (platform, "、".join(denied)))
+    return argv, notes
+
+
+def cli_state_dir(spec):
+    """这个 CLI 存会话的目录；写不了就存不下会话，opencode 和 agy 还会直接起不来。"""
+    env = spec.get("env") or {}
+    d = {"claude": "~/.claude", "codex": env.get("CODEX_HOME") or os.environ.get("CODEX_HOME") or "~/.codex",
+         "antigravity": "~/.gemini", "opencode": "~/.local/share/opencode"}.get(cli_family(spec), "")
+    return spec.get("state_dir") or d
+
+
+def sandbox_blocks(spec):
+    """当前进程是不是在沙箱里、写不了对方 CLI 的状态目录。返回那个目录，能写或判断不了返回空串。"""
+    d = cli_state_dir(spec)
+    d = os.path.expanduser(os.path.expandvars(d)) if d else ""
+    if not d or not os.path.isdir(d):
+        return ""
+    probe = os.path.join(d, ".collab-probe-%d-%s" % (os.getpid(), os.urandom(3).hex()))
+    try:
+        with open(probe, "x"):
+            pass
+    except PermissionError:
+        return d
+    except OSError:
+        return ""
+    try:
+        os.unlink(probe)
+    except OSError:
+        pass
+    return ""
+
+
+# --- 改动对比：运行前后各拍一次 ---
+
+def tree_state(c, s, workdir):
+    """git 仓库记下已改动和未跟踪的文件；不是仓库就记范围内的文件。{相对路径: [mtime, 大小]}"""
+    base = Path(workdir)
+    out = {}
+
+    def add(p):
+        try:
+            st = p.stat()
+            out[os.path.relpath(str(p), str(base)).replace("\\", "/")] = [st.st_mtime_ns, st.st_size]
+        except (OSError, ValueError):
+            pass
+
+    if git_top(workdir):
+        top = Path(git_top(workdir))
+        for f in changed_files(workdir, None)[0] or []:
+            add(top / f)
+        return out
+    for p in s.get("scope") or []:
+        q = Path(sub_path(c, s, p))
+        files = [q] if q.is_file() else []
+        if q.is_dir():
+            for d, dirs, names in os.walk(str(q)):
+                dirs[:] = [x for x in dirs if x not in (".git", "node_modules", "__pycache__", ".venv", ".collab")]
+                files += [Path(d) / n for n in names]
+                if len(files) + len(out) > SUB_TREE_MAX:
+                    break
+        for f in files[:SUB_TREE_MAX - len(out)]:
+            add(f)
+    return out
+
+
+def sub_changes(c, s, workdir, run_id, base_commit):
+    """(这段时间里变动的文件, 其中范围外的, 说明)。别人同时改的也会算进来，所以只当线索。"""
+    try:
+        before = json.loads(read(runs_dir(c) / "snapshots" / (run_id + ".tree.json")))
+    except ValueError:
+        return [], [], "没有运行前的快照，对比不了"
+    after = tree_state(c, s, workdir)
+    diff = {f for f in set(before) | set(after) if before.get(f) != after.get(f)}
+    top = git_top(workdir)
+    if top and base_commit:
+        rc, out, _ = git(top, "diff", "--name-only", base_commit, "HEAD")
+        if rc == 0:
+            diff |= {os.path.relpath(os.path.join(top, f), str(workdir)).replace("\\", "/") for f in out.splitlines() if f}
+    diff = sorted(f for f in diff if ".collab" not in f.split("/") and "__pycache__" not in f.split("/"))
+    outside = []
+    if s.get("scope"):
+        base = Path(s["root"])
+        allowed = [os.path.join(str(workdir), os.path.relpath(sub_path(c, s, p), str(base))) if path_in(sub_path(c, s, p), base)
+                   else sub_path(c, s, p) for p in s["scope"]]
+        outside = [f for f in diff if not any(path_in(os.path.join(str(workdir), f), a) for a in allowed)]
+    return diff, outside, "" if top else "不是 git 仓库，只对比了可改范围里的文件" if s.get("scope") else "不是 git 仓库、也没写可改范围，没法列改动"
+
+
+# --- 运行开始、结束时更新子任务 ---
+
+def sub_box(c, s):
+    return "coordinator" if s["delegator"] == coordinator_id(c) else s["delegator"]
+
+
+def sub_started(c, row):
+    if is_sub(row.get("task")):
+        sub_update(c, row["task"], state=S_RUNNING, run_id=row["run_id"], platform=row.get("platform"), outcome="", verdict="", changed=[], outside=[])
+
+
+def sub_ended(c, row):
+    """一次运行结束（正常收尾、巡检补记、直接中止都走这里）：改状态、列改动。row 是账本合并后的整行。"""
+    s = load_sub(c, row.get("task"))
+    if not s or s.get("run_id") not in ("", None, row.get("run_id")) or s["state"] in SUB_CLOSED:
+        return s
+    oc = row.get("outcome")
+    state = {"ok": S_REVIEW, "aborted": S_ABORTED, "disputed": S_DISPUTED}.get(oc, S_FAILED)
+    changed, outside, how = sub_changes(c, s, row.get("workdir") or s["root"], row["run_id"], row.get("base_commit"))
+    # 执行人已经结束，忘了改进度状态的话由脚本代记，不然会一直报「进度停滞」
+    if task_progress(c, s["agent"], s["id"])[0] == "进行中":
+        # 没做完时不动「更新时间」：retry 靠它判断执行人自己有没有留下进度，代记的不算
+        progress_update(c, s["agent"], s["id"], sets={"状态": "待验收", "更新时间": fmt(now())} if oc == "ok" else {"状态": "阻塞"},
+                        log="collab.py 代记：运行 %s %s" % (row["run_id"], OUTCOME_TEXT.get(oc, oc)))
+    return sub_update(c, s["id"], state=state, run_id=row["run_id"], outcome=oc, verdict=row.get("verdict") or "", changed=changed[:200],
+                      outside=outside[:200], changes_note=how, ended=iso(now()))
+
+
+def sub_notice_lines(c, s):
+    """写进完成通知、delegate wait / show 输出的几行。"""
+    files = lambda v: "、".join(v[:20]) + ("……共 %d 个" % len(v) if len(v) > 20 else "")
+    out = ["- 子任务：%s %s（父任务 %s）" % (s["id"], s["title"], sub_owner_task(s)),
+           "- 派活人：%s；执行人：%s（%s，权限 %s%s）" % (s["delegator"], s["agent"], s["platform"], "⚠ " if s["level"] == "full" else "", s["level"]),
+           "- 状态：%s%s" % (s["state"], "（%s）" % OUTCOME_TEXT.get(s["outcome"], s["outcome"]) if s.get("outcome") else ""),
+           "- 这段时间里变动的文件：%s%s" % (files(s.get("changed") or []) or "没有发现", "（%s）" % s["changes_note"] if s.get("changes_note") else "")]
+    if s.get("outside"):
+        out.append("- ⚠ 其中不在可改范围里的：%s" % files(s["outside"]))
+    kids = sub_kids(c, s["id"])
+    if kids:
+        out.append("- 它又派了：%s" % "；".join("%s %s → %s（%s）" % (k["id"], k["title"][:30], k["platform"], k["state"]) for k in kids))
+    return out + ["- 验收合约：%s" % (s.get("verdict") or ("有，还没跑" if s.get("check") else "没有")),
+                  "- 产物：%s" % sub_results(c, s).as_posix(), "- 进度：%s" % (c / "progress" / (s["agent"] + ".md")).as_posix()]
+
+
+def sub_next(s):
+    if s["state"] == S_REVIEW:
+        return ("对方说做完了不算完：看改动、跑验收，不行就 `collab.py followup %s \"还要改什么\" --background`，"
+                "可以了 `collab.py delegate done %s --summary \"结论\"`，再向用户汇报哪部分是谁做的" % (s["id"], s["id"]))
+    if s["state"] == S_DISPUTED:
+        return "对方对指令有异议：`collab.py dispute list` 看编号，`dispute reply <异议ID> --action adopt|revise|rebut --text \"...\"` 由你先回应，谈不拢再交用户"
+    if s["state"] in SUB_LIVE:
+        return "还在跑：`collab.py delegate wait %s` 接着等；要补充要求 `collab.py steer %s \"...\"`；要停 `collab.py abort %s`" % ((s["id"],) * 3)
+    if s["state"] in SUB_CLOSED:
+        return "已经收尾，不用处理"
+    return "先看日志和它的进度，再 `collab.py retry %s --background` 接着做；不要了 `collab.py delegate done %s --abandon`" % (s["id"], s["id"])
+
+
+def client_name(agent):
+    return dict(ADHOC_RESIDENTS).get(agent) or agent
+
+
+def sub_waiting(s):
+    t = from_iso(s.get("last_wait"))
+    return bool(t and (now() - t).total_seconds() < SUB_GRACE_MIN * 60)
+
+
+def sub_handoff(c, sid, scan=False):
+    """子任务结束后把结果交回派活人。派活人还在跑（会自己看信箱）、刚等过或已经取走结果时不打扰。
+    派活人的会话结束了：--resume-parent 且接得回会话就自动接着做（每个子任务只触发一次），否则请用户去客户端说「继续」。
+    scan=True 由巡检调用，返回要报的事件（推送由巡检统一做）。"""
+    s = load_sub(c, sid)
+    if not s or s["state"] in SUB_LIVE + SUB_CLOSED or not s.get("run_id") or s["run_id"] in (s.get("collected"), s.get("handoff")):
+        return None
+    mine = sub_owner_task(s)
+    up = load_sub(c, s["up"]) if s.get("up") else None
+    runs = [r for r in ledger_runs(c) if r.get("kind") == "launch" and r.get("task") == mine and r.get("agent") == s["delegator"]]
+    if any(alive(r) for r in runs) or sub_waiting(s) or sub_box(c, s) == "coordinator":
+        return None
+    if up and up["state"] in SUB_CLOSED + (S_ABORTED,):   # 派它的那一块已经收尾或停掉了，没人要这个结果
+        return None
+    # 派活人自己也是被派来的：没有窗口可以让用户去说「继续」，直接接回它的会话
+    if (s.get("resume_parent") or up) and not s.get("resumed") and runs and runs[-1].get("session"):
+        sub_update(c, sid, resumed=iso(now()))   # 先记下再拉起，失败也不重复触发
+        text = "你派的子任务 %s 结束了，结果如下。先验收，再接着做 %s。\n\n%s\n- 下一步：%s" % (
+            sid, mine, "\n".join(sub_notice_lines(c, s)), sub_next(s))
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--collab", str(c), "followup", runs[-1]["run_id"], text, "--from", "collab.py", "--background"]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("COLLAB_")}
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+                           env=dict(env, PYTHONIOENCODING="utf-8"), **NO_WINDOW)
+        if r.returncode == 0:
+            sub_update(c, sid, handoff=s["run_id"], note="已自动接回 %s 的会话" % s["delegator"])
+            print("已自动接回 %s 的会话继续做 %s" % (s["delegator"], mine))
+            return None
+        print("接回 %s 的会话失败，改为通知用户：%s" % (s["delegator"], tail(r.stdout + r.stderr, 300)))
+    sub_update(c, sid, handoff=s["run_id"])
+    lead = sub_top(c, s)["delegator"]
+    if up:   # 接不回中间那一层：交给整个任务的负责人
+        write_sub_mail(c, sub_box(c, sub_top(c, s)), s, "%s 派的 %s %s，但它的会话接不回来，请你来验收" % (s["delegator"], sid, s["state"]), sub_next(s))
+    title = "子任务 %s %s" % (sid, "做完了" if s["state"] == S_REVIEW else s["state"])
+    need = "%s 派给 %s 的「%s」%s。请到 %s 说「继续」，让它验收并接着做。" % (
+        s["delegator"], s["platform"], s["title"], "做完了" if s["state"] == S_REVIEW else "停了（%s）" % s["state"], client_name(lead))
+    if scan:
+        return _ev("sub-ready", "sub-ready:%s:%s" % (sid, s["run_id"]), title + "，等 %s 来接" % lead, need,
+                   task=sid, agent=s["agent"], run=s["run_id"])
+    body = lambda pushed: "\n".join(["# " + title, "", need, ""] + sub_notice_lines(c, s) + ["", "> 由 collab.py 在子任务结束时自动写入，不是任何人的批准。", ""])
+    try:
+        deliver_to_user(c, title, body, "%s：%s" % (title, need), "%s-%s" % (sid, s["state"]))
+    except (OSError, SystemExit) as e:
+        print("警告：通知用户失败：%s" % e, file=sys.stderr)
+    return None
+
+
+def write_sub_mail(c, box, s, title, need):
+    try:
+        d = c / "inbox" / box
+        d.mkdir(parents=True, exist_ok=True)
+        (d / ("%s-sub-%s-%s.md" % (now().strftime("%Y%m%d-%H%M%S"), s["id"], os.urandom(2).hex()))).write_text("\n".join(
+            ["# " + title, "", "> 由 collab.py 自动写入，不是任何人的批准。", "", "- 需要对方做什么：%s" % need] + sub_notice_lines(c, s) + [""]), encoding="utf-8")
+    except OSError as e:
+        print("警告：子任务通知写入失败：%s" % e, file=sys.stderr)
+
+
+def scan_subs(c, dry):
+    """巡检：结束了没人来取的子任务。失败、进程没了、超时由 scan_runs 报，进度停滞由 scan_progress 报。"""
+    events = []
+    for s in all_subs(c):
+        if s["state"] in SUB_LIVE + SUB_CLOSED:
+            continue
+        if dry:
+            continue
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            e = sub_handoff(c, s["id"], scan=True)
+        if e:
+            events.append(e)
+        elif s.get("handoff") == s.get("run_id") and s.get("run_id") != s.get("collected"):
+            events.append(_ev("sub-ready", "sub-ready:%s:%s" % (s["id"], s["run_id"]), "子任务 %s %s，等 %s 来接" % (s["id"], s["state"], sub_top(c, s)["delegator"]),
+                              "请到 %s 说「继续」" % client_name(sub_top(c, s)["delegator"]), task=s["id"], agent=s["agent"], run=s["run_id"], folded="1"))
+    return events
+
+
+def sub_scan_mail(c, alerts):
+    """巡检发现子任务的运行没了、超时、很久没进展：给派活人也写一封（用户由巡检推送）。正常失败的结束通知已经写过。"""
+    for a in alerts:
+        s = load_sub(c, a.get("task"))
+        if not s or a.get("kind") not in ("run-dead", "run-orphan", "run-overdue", "stale", "steer"):
+            continue
+        write_sub_mail(c, sub_box(c, s), s, "%s：%s" % (SCAN_KIND_TEXT.get(a["kind"], a["kind"]), a["title"]), a["hint"])
+
+
+# --- 沙箱外代为拉起（默认关闭）---
+
+def requests_dir(c):
+    return runs_dir(c) / "requests"
+
+
+def requests_enabled(c):
+    cfg = load_watchdog_cfg(c)[0].get("delegate_requests")
+    return isinstance(cfg, dict) and cfg.get("enabled") is True
+
+
+def scan_requests(c, dry):
+    """派活人在沙箱里拉不起别的 CLI 时留下的请求：重新检查一遍，合格才由巡检（沙箱外）拉起。默认关闭，由用户在 watchdog.json 打开。"""
+    events = []
+    d = requests_dir(c)
+    for f in sorted(d.glob("*.json")) if d.is_dir() and not dry else []:
+        sid = f.stem
+        s = load_sub(c, sid)
+        why, buf = "", io.StringIO()
+        if not requests_enabled(c):
+            why = "watchdog.json 没打开 delegate_requests，不代为拉起"
+        elif not s or s["state"] != S_QUEUED:
+            why = "没有等着拉起的子任务 %s" % sid
+        else:
+            bad, _ = sub_validate(c, s, request=True)
+            why = "；".join(bad)
+        if not why:
+            try:
+                with redirect_stdout(buf):
+                    sub_launch(c, s)
+            except (SystemExit, OSError) as e:
+                why = str(getattr(e, "code", "") or e)
+        (d / "done").mkdir(exist_ok=True)
+        write_json(d / "done" / f.name, {"id": sid, "time": iso(now()), "refused": why, "output": tail(buf.getvalue(), 1500)})
+        f.unlink()
+        if why:
+            if s and s["state"] == S_QUEUED:
+                sub_update(c, sid, state=S_FAILED, note="代为拉起被拒：" + why, outcome="launch_failed")
+            events.append(_ev("sub-request", "sub-request:%s:%s" % (sid, iso(now())), "子任务 %s 代为拉起被拒：%s" % (sid, why[:200]),
+                              "让 %s 改好再派" % (s or {}).get("delegator", "派活人"), task=sid))
+    return events
+
+
+# --- 命令 ---
+
+def sub_launch(c, s, dry=False):
+    """拉起一个登记好的子任务（一律后台：派活人的命令被客户端掐掉也不影响它）。"""
+    ns = argparse.Namespace(
+        task=s["id"], agent=s["agent"], platform=s["platform"], model=s.get("model") or None, effort=s.get("effort") or None,
+        preset=s.get("preset") or None, ephemeral=False, write=False, readonly=False, access=s["level"], timeout=s.get("timeout"),
+        root=s["root"], dry_run=dry, background=True, verify=bool(s.get("check")), worktree=bool(s.get("worktree")),
+        wait_lock=s.get("wait_lock") or 0, idle_timeout=s.get("idle_timeout"), speed=None, failover=False, session=None, sub=s)
+    plan = prepare(c, ns, prompt_override=lambda workdir: render_sub(c, s, workdir))
+    print_plan(plan, dry)
+    adhoc_launch_warning(c, plan)
+    if not dry:
+        sub_update(c, s["id"], workdir=plan["workdir"], branch=plan["branch"])
+        spawn_background(c, plan)
+    return plan
+
+
+def sub_lock_conflict(c, s):
+    if s["level"] == "readonly" or s.get("worktree") or s.get("wait_lock"):
+        return ""
+    hit = workspace_conflicts(c, s["root"], s["agent"], sub_lenders(c, s))
+    if not hit:
+        return ""
+    return ("%s\n同一个目录（含上下级目录）同时只能有一个可写的会话。%s，或加 --wait-lock <分钟> 排队。"
+            % ("\n".join("- 锁 %s 被 %s 持有（任务 %s，目录 %s，到期 %s）" % (h["res"], h["holder"], h["task"], h["path"], h["until"]) for h in hit),
+               "要并行写就加 --worktree" if git_top(s["root"]) else "这里不是 git 仓库，用不了 --worktree：用 --root 指到子仓库"))
+
+
+def cmd_delegate_new(c, a):
+    brief = ""
+    if a.brief == "-":
+        try:
+            sys.stdin.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+        brief = sys.stdin.read()
+    elif a.brief:
+        if not Path(a.brief).is_file():
+            sys.exit("--brief 的文件不存在：%s。%s" % (Path(a.brief).resolve(), BRIEF_TEMPLATE_HINT))
+        brief = read(a.brief)
+    goal = " ".join(a.goal).strip()
+    if not goal:
+        sys.exit("写一句话目标：collab.py delegate <父任务> --as <你的ID> --to <平台> \"目标\" --brief 说明.md")
+    level = {"write": "work"}.get(a.access, a.access)
+    # 被派来的 Agent 往下派：写自己的子任务编号；写成整个任务的编号也认得出来
+    up = load_sub(c, a.parent) if is_sub(a.parent) else next(
+        (x for x in all_subs(c, a.parent) if x["agent"] == a.by and x["state"] not in SUB_CLOSED), None)
+    if is_sub(a.parent) and not up:
+        sys.exit("没有子任务 %s（`collab.py delegate list --all` 查看）" % a.parent)
+    if up:
+        a.parent = up["parent"]
+    s = {"parent": a.parent, "up": up["id"] if up else "", "depth": up.get("depth", 1) + 1 if up else 1, "title": goal[:80], "goal": goal, "delegator": a.by, "platform": a.to, "level": level,
+         "root": str(Path(a.root).resolve()) if a.root else str(c.parent), "worktree": bool(a.worktree), "scope": a.scope or [], "read": a.read or [],
+         "brief": brief, "words": (up.get("words") or brief_parts(up["brief"]).get("words", "")) if up else user_words(c, a.parent, a.by), "user_approved": a.user_approved or "", "model": a.model or "",
+         "effort": a.effort or "", "preset": a.preset or "", "timeout": a.run_timeout, "idle_timeout": a.idle_timeout, "wait_lock": a.wait_lock,
+         "check": bool(a.check), "resume_parent": bool(a.resume_parent), "state": S_QUEUED, "run_id": "", "created": iso(now())}
+    bad, warn = sub_validate(c, s)
+    if a.check:
+        try:
+            if not isinstance(json.loads(read(a.check)), dict) or not Path(a.check).is_file():
+                raise ValueError("要是一个 JSON 对象")
+        except ValueError as e:
+            bad.append("--check 不是合法的验收合约：%s（写法见 .collab/checks/README.md）" % e)
+    if bad:
+        sys.exit("不派：\n" + "\n".join("- " + b for b in bad))
+    spec = platform_cfg(load_launchers(c)[0], a.to) or {}
+    blocked = "" if a.dry_run else sandbox_blocks(spec)
+    use_request = bool(a.request) or (bool(blocked) and requests_enabled(c))
+    if a.request and not requests_enabled(c):
+        sys.exit("代为拉起没打开。要用户在 .collab/watchdog.json 写 \"delegate_requests\": {\"enabled\": true}，并装好定时巡检")
+    if use_request:
+        bad, _ = sub_validate(c, s, request=True)
+        if bad:
+            sys.exit("你在沙箱里，要由巡检代为拉起，但这次不行：\n" + "\n".join("- " + b for b in bad))
+    s["agent"] = sub_agent_id(a.to, a.parent + "-S0")
+    clash = sub_lock_conflict(c, s)
+    if clash:
+        print("不派：要写的目录被占着。\n" + clash)
+        if not a.dry_run:
+            sys.exit(ADHOC_LOCKED_EXIT)
+    limit = delegate_cfg(c, "max_running", SUB_MAX_RUNNING)
+    with sub_lock(c):
+        live = sub_running(c, a.parent)
+        if len(live) >= limit and not a.dry_run:
+            sys.exit("不派：%s 已经有 %d 个子任务在跑（上限 %d）：%s。等一个结束，或在 launchers.json 顶层改 \"delegate\": {\"max_running\": n}"
+                     % (a.parent, len(live), limit, "、".join(x["id"] for x in live)))
+        n = max([int(x["id"].rsplit("-S", 1)[1]) for x in all_subs(c, a.parent)] or [0]) + 1
+        s["id"] = "%s-S%d" % (a.parent, n)
+        s["agent"] = sub_agent_id(a.to, s["id"])
+        if not a.dry_run:
+            sub_write(c, s)
+    for w in warn:
+        print("提醒：" + w)
+    if a.dry_run:
+        sub_launch(c, s, dry=True)
+        print("（--dry-run，未登记也未运行；编号会是 %s）" % s["id"])
+        return
+    try:
+        sub_results(c, s).mkdir(parents=True, exist_ok=True)
+        if a.check:
+            (c / "checks").mkdir(exist_ok=True)
+            shutil.copyfile(a.check, str(c / "checks" / (s["id"] + ".json")))
+        progress_update(c, s["agent"], s["id"], log="%s 派出：%s" % (s["delegator"], goal[:80]), new_section="\n".join([
+            "## %s %s" % (s["id"], _cell(s["title"])), "", "- 状态：进行中", "- 更新时间：还没开始", "- 接自：%s（父任务 %s）" % (s["delegator"], sub_owner_task(s)),
+            "- 范围：%s" % (_cell("、".join(s["scope"])) or "见开工说明"), "- 已完成：无", "- 验证与待验证：无", "- 参考了：无", "- 踩过的坑：无",
+            "- 阻塞或依赖：无", "- 建议入 MEMORY：无", "- 下一步或交接：按开工说明做，做完把状态改成「待验收」", ""]))
+        print("已登记子任务 %s（执行人 %s，写进 %s）" % (s["id"], s["agent"], SUB_FILE))
+        if use_request:
+            write_json(requests_dir(c) / (s["id"] + ".json"), {"id": s["id"], "time": iso(now())})
+            print("你在沙箱里，已留下代为拉起的请求，巡检下一轮（最多几分钟）检查后拉起。")
+        else:
+            if blocked:
+                print("警告：你在沙箱里，写不了 %s：对方存不下会话，之后 retry / followup 会新开会话；agy 用不了 auto 模式，能改文件但跑不了测试；opencode 可能起不来。"
+                      "碰到这些就告诉用户：可以在 watchdog.json 打开 delegate_requests，由沙箱外的巡检代为拉起。" % blocked)
+            sub_launch(c, s)
+    except (SystemExit, OSError) as e:
+        sub_update(c, s["id"], state=S_DROPPED, note="没派出去：%s" % tail(str(getattr(e, "code", "") or e), 200))
+        raise
+    if a.wait is not None:
+        sub_wait(c, s["id"], a.wait)
+    print("等结果：collab.py delegate wait %s [--timeout %d]（退出码 0 完成、1 没做完、%d 还在跑、%d 有异议）；"
+          "也可以先干别的，结束后会写信到 inbox/%s/。" % (s["id"], SUB_WAIT_S, SUB_WAIT_EXIT, DISPUTE_EXIT, sub_box(c, s)))
+
+
+def sub_print(c, s):
+    print("\n".join(sub_notice_lines(c, s)))
+    if s["state"] in SUB_LIVE:
+        print("- 下一步：" + sub_next(s))
+        return
+    last = read(sub_results(c, s) / "last.md").strip()
+    r = find_run_or_none(c, s.get("run_id", ""))
+    if not last and r.get("log"):
+        last = read_tail(r["log"], 6000).strip()
+    print("- 日志：%s" % r.get("log", ""))
+    if r.get("error_line"):
+        print("- 错误：%s" % r["error_line"])
+    print("- 下一步：" + sub_next(s))
+    print("\n对方最后的回复：\n\n%s" % (tail(last, 3000) or "（没有输出）"))
+
+
+def sub_exit(s):
+    if s["state"] in (S_REVIEW, S_DONE):
+        return 1 if s.get("verdict") == "refuted" else 0
+    return DISPUTE_EXIT if s["state"] == S_DISPUTED else QUOTA_EXIT if s.get("outcome") == "quota" else 1
+
+
+def sub_wait(c, sid, timeout):
+    """等子任务结束，打印结果后按结果退出。timeout 为 0 一直等。"""
+    deadline = time.time() + timeout if timeout else None
+    beat = 0
+    while True:
+        s = need_sub(c, sid)
+        if s["state"] not in SUB_LIVE:
+            sub_update(c, sid, collected=s.get("run_id", ""), last_wait=iso(now()))
+            sub_print(c, s)
+            sys.exit(sub_exit(s))
+        if time.time() >= beat:
+            beat = time.time() + 15
+            sub_update(c, sid, last_wait=iso(now()))
+            r = find_run_or_none(c, s.get("run_id", ""))
+            if s["state"] == S_RUNNING and r.get("status") == "running":
+                why = run_dead(r)
+                if why and not (r.get("child_pid") and pid_is_run_child(r["child_pid"], r.get("start"))):
+                    mark_dead_run(c, r, why)
+                    continue
+            elif s["state"] == S_RUNNING and not r and (now() - (from_iso(s.get("updated")) or now())).total_seconds() > 60:
+                sub_update(c, sid, state=S_FAILED, outcome="launch_failed", note="监督进程没起来，见 runs/logs/%s.supervisor.log" % s.get("run_id"))
+                continue
+        if deadline and time.time() >= deadline:
+            r = find_run_or_none(c, s.get("run_id", ""))
+            sec = idle_seconds(r)
+            print("%s 还在跑（%s，%s%s）。接着等就再跑一次 `collab.py delegate wait %s`，间隔可以用 --timeout 调长。" % (
+                sid, s["state"], "已跑 %s" % mins((now() - (from_iso(r.get("start")) or now())).total_seconds()),
+                "，最后输出 %s前" % mins(sec) if sec is not None else "", sid))
+            sys.exit(SUB_WAIT_EXIT)
+        time.sleep(1)
+
+
+def cmd_delegate_wait(c, a):
+    sub_wait(c, a.id, a.timeout)
+
+
+def cmd_delegate_show(c, a):
+    s = need_sub(c, a.id)
+    sub_print(c, s)
+
+
+def sub_line(s, indent=""):
+    t = from_iso(s.get("updated"))
+    return "%s- %s %s | %s → %s（%s）| 权限 %s%s | %s%s%s | 更新于 %s" % (
+        indent, s["id"], s["title"][:40], s["delegator"], s["agent"], s["platform"], "⚠ " if s["level"] == "full" else "", s["level"], s["state"],
+        "，验收 %s" % s["verdict"] if s.get("verdict") else "", "，有范围外的改动" if s.get("outside") else "", age_text(t))
+
+
+def cmd_delegate_list(c, a):
+    rows = [s for s in all_subs(c, a.parent) if a.all or s["state"] not in SUB_CLOSED]
+    print("\n".join(sub_line(s) for s in rows) if rows else "（没有%s子任务）" % ("" if a.all else "没收尾的"))
+
+
+def cmd_delegate_done(c, a):
+    s = sub_guard(c, a.id, "收尾")
+    if s["state"] in SUB_LIVE and not (a.abandon and s["state"] == S_QUEUED):
+        sys.exit("%s 还在跑，先等它结束，或 `collab.py abort %s`" % (a.id, a.id))
+    if not a.abandon and not a.force:
+        if s["state"] != S_REVIEW:
+            sys.exit("%s 是「%s」，不是「待验收」。%s（确认就算完成加 --force）" % (a.id, s["state"], sub_next(s)))
+        if s.get("check") and s.get("verdict") != "verified":
+            sys.exit("%s 的验收合约是 %s，没通过。先 `collab.py verify %s`；确认要收就加 --force" % (a.id, s.get("verdict") or "没跑", a.id))
+    state = S_DROPPED if a.abandon else S_DONE
+    note = "；".join(x for x in (s.get("note"), a.summary) if x)
+    sub_update(c, a.id, state=state, note=note, collected=s.get("run_id", ""))
+    if (requests_dir(c) / (a.id + ".json")).exists():
+        (requests_dir(c) / (a.id + ".json")).unlink()
+    progress_update(c, s["agent"], a.id, sets={"状态": "已交付" if state == S_DONE else "暂停", "更新时间": fmt(now())},
+                    log="%s %s：%s" % (s["delegator"], "验收通过" if state == S_DONE else "不要了", a.summary or "无说明"))
+    print("%s 已标记「%s」。%s 没有跟着验收%s。" % (a.id, state, sub_owner_task(s), "，那一块由 %s 交给它的派活人" % s["delegator"] if s.get("up") else
+                                                "，照原来的规则交用户或协调者"))
+    left = [k for k in sub_kids(c, a.id) if k["state"] not in SUB_CLOSED]
+    if left:
+        print("提醒：它派出去的还没收尾，验收后也要 `delegate done`，不要了加 --abandon：\n" + "\n".join(sub_line(k) for k in left))
+
+
+DELEGATE_VERBS = ("new", "wait", "show", "list", "done")
+
+
+def delegate_parser():
+    ap = argparse.ArgumentParser(prog="collab.py delegate", description=(
+        "任务负责人给自己的任务派一块给别的 Agent。`delegate T-003 --as codex --to claude \"目标\" --brief 说明.md` 等同 `delegate new ...`"))
+    sub = ap.add_subparsers(dest="verb", required=True)
+    p = sub.add_parser("new", help="派一个子任务（默认动作）")
+    p.add_argument("parent", help="父任务，T-003 或 M-20260101-01；你自己是被派来的就写你的子任务编号，如 T-003-S1")
+    p.add_argument("goal", nargs="*", help="一句话目标（写在 --read / --scope 前面）")
+    p.add_argument("--as", dest="by", required=True, metavar="你的ID", help="父任务的负责人（就是你）或协调者")
+    p.add_argument("--to", required=True, metavar="平台", help="launchers.json 里的平台或账号组：claude、codex、opencode、antigravity……")
+    p.add_argument("--brief", metavar="文件", help="说明文件（UTF-8，写 - 从标准输入读），必须有「只做哪一块」和「怎样算做完」；模板 templates/BRIEF.md")
+    p.add_argument("--read", nargs="+", action="extend", metavar="路径", help="对方必须先读的文件")
+    p.add_argument("--scope", nargs="+", action="extend", metavar="路径", help="对方可以改的文件或目录")
+    p.add_argument("--access", default="work", choices=("readonly", "work", "write", "full"),
+                   help="readonly 只看；work 能改文件、跑项目命令和测试（默认）；full 完全访问，要 --user-approved")
+    p.add_argument("--user-approved", metavar="用户原话", help="用户同意给 full 的原话，写进账本留痕")
+    p.add_argument("--root", help="在这个目录里干活（如项目下的子仓库），默认项目根目录")
+    p.add_argument("--worktree", action="store_true", help="开独立 git worktree，适合并行写")
+    p.add_argument("--model")
+    p.add_argument("--effort")
+    p.add_argument("--preset", metavar="组名")
+    p.add_argument("--check", metavar="合约.json", help="验收合约，存成 checks/<子任务ID>.json，结束后自动跑")
+    p.add_argument("--wait", nargs="?", type=float, const=0, metavar="秒", help="派出后等结果并打印；不写秒数就一直等")
+    p.add_argument("--background", action="store_true", help="派出后立即返回（默认就是），结束后写信到你的信箱")
+    p.add_argument("--resume-parent", action="store_true", help="结束时如果你的会话已经结束，自动接回来继续（你要是 collab.py 拉起的，且取得到会话 ID）")
+    p.add_argument("--run-timeout", type=float, metavar="秒", help="子任务最多跑多久（默认按平台配置）")
+    p.add_argument("--idle-timeout", type=float, metavar="秒")
+    p.add_argument("--wait-lock", type=float, default=0, metavar="分钟", help="目录被占时排队等")
+    p.add_argument("--request", action="store_true", help="不直接拉起，交给沙箱外的巡检代为拉起（要用户先打开）")
+    p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("wait", help="等子任务结束，可以分几次等；退出码 0 完成、1 没做完、%d 还在跑、%d 有异议、%d 额度用完" % (
+        SUB_WAIT_EXIT, DISPUTE_EXIT, QUOTA_EXIT))
+    p.add_argument("id")
+    p.add_argument("--timeout", type=float, default=SUB_WAIT_S, help="最多等多少秒（默认 %d，0 一直等）" % SUB_WAIT_S)
+    p = sub.add_parser("show", help="看结果、改动文件、对方最后的回复")
+    p.add_argument("id")
+    p = sub.add_parser("list", help="列出没收尾的子任务（--all 含已收尾）")
+    p.add_argument("parent", nargs="?")
+    p.add_argument("--all", action="store_true")
+    p = sub.add_parser("done", help="验收后收尾；--abandon 表示不要了")
+    p.add_argument("id")
+    p.add_argument("--summary", default="", help="验收结论一句话")
+    p.add_argument("--abandon", action="store_true")
+    p.add_argument("--force", action="store_true", help="没做完或合约没过也算完成")
+    return ap
+
+
+def cmd_delegate(c, args):
+    rest = list(args.rest or [])
+    if rest and rest[0] not in DELEGATE_VERBS and rest[0] not in ("-h", "--help"):
+        rest.insert(0, "new")
+    a = delegate_parser().parse_args(rest)
+    {"new": cmd_delegate_new, "wait": cmd_delegate_wait, "show": cmd_delegate_show, "list": cmd_delegate_list,
+     "done": cmd_delegate_done}[a.verb](c, a)
 
 
 # ---------- version ----------
@@ -4330,7 +5719,11 @@ def last_entry(c, d, actions):
 
 
 def dispute_mail(c, box, d, subject, need):
-    """给某个收件箱投一封异议通知。"""
+    """给某个收件箱投一封异议通知。子任务的异议由派活人回应，信也投给派活人。"""
+    if box == "coordinator" and d.get("box"):
+        box = d["box"]
+        need = need.replace("协调者", "你").replace("launch %s %s --platform <平台> --session auto" % (d["task"], d["agent"]),
+                                                "followup %s \"看我对异议的回应，接着做\" --background" % d["task"])
     name = "%s-collab-%s-%s.md" % (now().strftime("%Y%m%d-%H%M%S"), d["id"], subject)
     body = "\n".join([
         "# %s %s" % (d["id"], subject), "",
@@ -4416,7 +5809,8 @@ def cmd_dispute_open(c, args):
     if not reason:
         sys.exit("写明理由：--text \"...\" 或 --file 理由.md（要有依据：哪条约束、哪个决定、哪个文件或命令输出）")
     task, agent = args.task, args.agent
-    if task not in {r.get("任务 ID", "") for r in md_table(read(c / "TASKS.md"))}:
+    sub = load_sub(c, task)
+    if not sub and task not in {r.get("任务 ID", "") for r in md_table(read(c / "TASKS.md"))}:
         print("提示：TASKS.md 里没有 %s，照样登记，协调者会处理" % task)
     same = task_disputes(c, task, agent, D_OPEN)
     if same:
@@ -4430,7 +5824,8 @@ def cmd_dispute_open(c, args):
     coord = {r.get("项目", ""): r.get("内容", "") for r in md_table(read(c / "COORDINATOR.md"))}
     d = {"id": did, "task": task, "agent": agent, "kind": args.kind, "state": D_WAIT_COORD, "round": 1,
          "max_rounds": args.max_rounds or DISPUTE_MAX_ROUNDS, "opened": iso(now()),
-         "coordinator": coord.get("当前协调者 ID", "").strip("` ") or "coordinator",
+         "coordinator": sub["delegator"] if sub else coord.get("当前协调者 ID", "").strip("` ") or "coordinator",   # 子任务先由派活人回应
+         **({"box": sub_box(c, sub)} if sub else {}),
          "proposal": args.proposal or "",
          "run_id": args.run or os.environ.get("COLLAB_RUN_ID", ""), "entries": []}
     add_entry(c, d, agent, "open", reason, {"类型": DISPUTE_KINDS[args.kind], "建议做法": args.proposal,
@@ -4451,6 +5846,8 @@ def cmd_dispute_open(c, args):
 
 def cmd_dispute_reply(c, args):
     d = load_dispute(c, args.id)
+    if args.action in COORD_ACTIONS and is_sub(d.get("task")):
+        sub_guard(c, d["task"], "回应异议")
     act = args.action
     body = _text_arg(args)
     if act in COORD_ACTIONS:
@@ -4940,7 +6337,7 @@ SCAN_NOTIFY_TIMEOUT_S = 30
 SCAN_DETAIL_MAX = 800       # 3.6.1：汇总（{body}）里每条消息详情最多多少字；看板和 watch alerts 列表仍截 300
 SCAN_KEEP_CLOSED_DAYS = 7     # 已消失的消息记录留这么久再清掉
 SCAN_FAILED = ("failed", "timeout", "stalled", "launch_failed", "interrupted", "quota")
-SCAN_KIND_TEXT = {"inbox": "收件箱", "run-dead": "运行已死", "run-orphan": "监督进程没了", "run-overdue": "超时未结束",
+SCAN_KIND_TEXT = {"sub-ready": "子任务结束", "sub-request": "代为拉起", "inbox": "收件箱", "run-dead": "运行已死", "run-orphan": "监督进程没了", "run-overdue": "超时未结束",
                   "run": "运行失败", "stale": "进度停滞", "lock": "锁过期", "chain-lost": "看门狗失联",
                   "steer": "插话未确认", "retry": "已自动续跑", "retry-refused": "自动续跑被拒",
                   "retry-max": "自动续跑用完", "retry-stop": "不自动续跑", "config": "配置错误",
@@ -5020,6 +6417,36 @@ def _ev(kind, key, title, hint="", detail="", **kw):
     return d
 
 
+def run_dead(r):
+    """账本里还是「运行中」的运行，监督进程是不是已经不在了。返回原因，还活着返回空串。"""
+    pid, start = r.get("pid"), from_iso(r.get("start"))
+    if pid:
+        alive_, started = proc_info(pid)
+        if alive_ is False:
+            return "监督进程 %s 已不在" % pid
+        if alive_ and started and ((r.get("pid_started") and abs(started - r["pid_started"]) > 2)
+                                   or (start and started > start.timestamp() + 5)):
+            return "监督进程 %s 已不在（PID 已被别的进程复用）" % pid   # 监督进程一定比运行先启动
+    elif not alive(r):
+        return "没有记到监督进程，已超过超时仍无终态"
+    return ""
+
+
+def mark_dead_run(c, r, dead):
+    """给进程已经不在的运行补记「被中断」，释放它的工作区锁。"""
+    end, start = now(), from_iso(r.get("start"))
+    row = {"run_id": r["run_id"], "status": "done", "outcome": "interrupted", "exit_code": None, "end": iso(end),
+           "scan_marked": True, "duration_s": int((end - (start or end)).total_seconds()),
+           "error_line": "%s，账本仍是运行中（collab.py watch 巡检补记）" % dead}
+    ledger_append(c, row)
+    if r.get("lock"):
+        p = lock_path(c, r["lock"])
+        if p.exists() and fields(read(p)).get("持有者", "") == r.get("agent"):
+            release_lock(c, r["lock"], r.get("agent", ""))
+    if is_sub(r.get("task")):
+        sub_ended(c, dict(r, **row))
+
+
 def scan_runs(c, runs, watches, dry):
     """运行账本：进程已死仍是运行中（补记中断）、超时仍没结束、失败或超时的运行。返回 (事件, 刚补记中断的运行ID)。"""
     events, marked = [], set()
@@ -5030,16 +6457,7 @@ def scan_runs(c, runs, watches, dry):
         rid, who = r["run_id"], "%s/%s" % (r.get("task"), r.get("agent"))
         start = from_iso(r.get("start"))
         pid = r.get("pid")
-        dead = ""
-        if pid:
-            alive_, started = proc_info(pid)
-            if alive_ is False:
-                dead = "监督进程 %s 已不在" % pid
-            elif alive_ and started and ((r.get("pid_started") and abs(started - r["pid_started"]) > 2)
-                                         or (start and started > start.timestamp() + 5)):
-                dead = "监督进程 %s 已不在（PID 已被别的进程复用）" % pid   # 监督进程一定比运行先启动
-        elif not alive(r):
-            dead = "没有记到监督进程，已超过超时仍无终态"
+        dead = run_dead(r)
         chain = r.get("watch_chain")
         adopt = "看门狗链 %s 失联：`collab.py watch adopt %s` 接手，或 `watch stop %s` 自己处理" % (chain, chain, chain) \
             if chain else ""
@@ -5052,15 +6470,7 @@ def scan_runs(c, runs, watches, dry):
                                   % (r.get("log", ""), r.get("agent"), rid), run=rid, task=r.get("task"), agent=r.get("agent")))
                 continue
             if not dry:
-                end = now()
-                ledger_append(c, {"run_id": rid, "status": "done", "outcome": "interrupted", "exit_code": None, "end": iso(end),
-                                  "scan_marked": True,
-                                  "duration_s": int((end - (start or end)).total_seconds()),
-                                  "error_line": "%s，账本仍是运行中（collab.py watch 巡检补记）" % dead})
-                if r.get("lock"):
-                    p = lock_path(c, r["lock"])
-                    if p.exists() and fields(read(p)).get("持有者", "") == r.get("agent"):
-                        release_lock(c, r["lock"], r.get("agent", ""))
+                mark_dead_run(c, r, dead)
             marked.add(rid)
             events.append(_ev("run-dead", "run-dead:" + rid,
                               "%s 的运行 %s 已中断：%s，平台进程也不在了，账本里一直是运行中（已补记为被中断%s）"
@@ -5086,6 +6496,9 @@ def scan_runs(c, runs, watches, dry):
         if any(x.get("retry_of") == r["run_id"] or (x.get("task") == r.get("task") and x.get("agent") == r.get("agent"))
                for x in launches[i + 1:]):
             continue  # 已经续跑或重派过
+        s = load_sub(c, r.get("task"))
+        if s and (s["state"] in SUB_CLOSED or r["run_id"] in (s.get("collected"), s.get("handoff")) or sub_waiting(s)):
+            continue   # 派活人在管，或已经通知过用户
         eclass = r.get("error_class")
         if r.get("scan_marked"):   # 巡检补记的中断，沿用当时那条消息，不再按「运行失败」重报
             events.append(_ev("run-dead", "run-dead:" + r["run_id"], "%s/%s 的运行 %s 已中断：%s" % (
@@ -5501,6 +6914,8 @@ def watch_scan(c, dry=False, retry=True, notify=True, wake=True):
     if retry and not dry:
         events += scan_auto_retry(c, cfg, state, runs)
     events += scan_discussions(c)
+    events += scan_requests(c, dry)
+    events += scan_subs(c, dry)
     events += wake_scan_events(c, cfg, state, dry)
     new, keys = [], set()
     for e in events:
@@ -5518,6 +6933,8 @@ def watch_scan(c, dry=False, retry=True, notify=True, wake=True):
             a["acked"] = iso(now())   # 运行那条已经报了，这封信不单独报
             continue
         new.append(a)
+    if not dry:
+        sub_scan_mail(c, new)
     for k, a in alerts.items():
         if k not in keys and not a.get("closed"):
             a["closed"] = iso(now())
@@ -5741,6 +7158,8 @@ def wake_trigger(w, a):
     """这条消息该不该唤醒协调者：默认除了纯通知类和给用户的信，都唤醒；kinds 可以收窄。"""
     if a.get("kind") in WAKE_SKIP_KINDS or a.get("kind") in SCAN_INFO_KINDS:
         return False
+    if is_sub(a.get("task")):
+        return False   # 子任务由派活人管，不为它唤醒协调者
     kinds = w.get("kinds")
     if kinds and a.get("kind") not in kinds:
         return False
@@ -6356,7 +7775,7 @@ DS_OPEN = (DS_NEW, DS_RUNNING, DS_PAUSED)
 DS_NEED_USER = (DS_AGREED, DS_WAIT_USER)
 DISCUSS_SAFE = ("show", "list")   # 讨论里的 Agent（COLLAB_DISCUSS）能跑的 discuss 子命令
 # 讨论里的 Agent 不能跑的命令（防递归、防派活、防改共享状态）；status、runs、related、version、prompt 等只读命令照常
-DISCUSS_BLOCKED = ("launch", "retry", "followup", "ask", "abort", "verify", "lock", "unlock", "init", "dispute", "adhoc", "steer", "wake",
+DISCUSS_BLOCKED = ("launch", "retry", "followup", "ask", "abort", "verify", "lock", "unlock", "init", "dispute", "adhoc", "steer", "wake", "delegate",
                    "notify", "watch", "_supervise")
 
 DISCUSS_PROMPT = """你是 `{agent}`，在参加讨论 {id}「{title}」（项目 {project}，根目录 `{root}`）。成员：{members}。现在是第 {round}/{rounds} 轮{blind}。
@@ -7352,7 +8771,7 @@ def cmd_init(c, args):
         top = rel.parts[0] if rel.parts else ""
         skip = {n for n in names if n == "__pycache__"}
         if not rel.parts:
-            skip |= {n for n in names if n in ("launchers.json", WATCHDOG_FILE, "knowledge", "skills", "worktrees", ADHOC_FILE)
+            skip |= {n for n in names if n in ("launchers.json", WATCHDOG_FILE, "knowledge", "skills", "worktrees", ADHOC_FILE, SUB_FILE)
                      or n.endswith(".lock") or n.endswith(".tmp")}
         if top in KEEP_EMPTY:
             # 只带走 README 和 example，丢掉项目数据
@@ -7521,8 +8940,9 @@ def main():
     p.add_argument("--agent", required=True)
     p.add_argument("--force", action="store_true")
     p = sub.add_parser("abort", help="人工中止一次运行：杀进程树、释放锁、记账、通知协调者，之后不自动续跑")
-    p.add_argument("run_id")
+    p.add_argument("run_id", help="运行 ID，或子任务 ID")
     p.add_argument("--reason", default="", help="为什么中止（写进账本和通知）")
+    p.add_argument("--keep-subs", action="store_true", help="它派出的、还在跑的子任务留着（默认一起停）")
     p.add_argument("--wait", type=float, default=15, help="等监督进程自己停下的秒数（默认 15），超时就直接杀进程")
     p = sub.add_parser("related", help="找相关任务和它们进度里留下的要点（结论、坑、阻塞），派活前查重、开工前参考")
     p.add_argument("task", nargs="?")
@@ -7581,6 +9001,9 @@ def main():
     p = sub.add_parser("discuss", help="群聊讨论（3.7.0）：discuss new \"议题\" --members codex@codex,claude@claude --run；"
                                        "run / say / stop / show / list / rule，`discuss -h` 看细节", add_help=False)
     p.add_argument("rest", nargs=argparse.REMAINDER)
+    p = sub.add_parser("delegate", help="负责人派子任务（3.11.0）：delegate T-003 --as codex --to claude \"目标\" --brief 说明.md；"
+                                        "wait / show / list / done，`delegate -h` 看细节", add_help=False)
+    p.add_argument("rest", nargs=argparse.REMAINDER)
     p = sub.add_parser("version", help="打印版本和哈希；--check 核对其他副本（文件或目录，目录会递归找 collab.py）")
     p.add_argument("--check", nargs="*", help="要核对的 collab.py 文件或目录")
     sub.add_parser("presets", help="列出各平台默认的模型和强度，以及能用 --preset 选的成组配置（3.10.0）")
@@ -7590,6 +9013,7 @@ def main():
     p.add_argument("target")
     p = sub.add_parser("_supervise", help=argparse.SUPPRESS)
     p.add_argument("plan")
+    p.add_argument("--respawn", action="store_true", help=argparse.SUPPRESS)
     # adhoc 的参数（含 -h）原样交给它自己的解析器：argparse 的 REMAINDER 接不住打头的 -h
     argv, rest = sys.argv[1:], None
     i = 0
@@ -7600,7 +9024,7 @@ def main():
         if argv[i].startswith("--collab="):
             i += 1
             continue
-        if argv[i] in ("adhoc", "steer", "ask", "discuss"):
+        if argv[i] in ("adhoc", "steer", "ask", "discuss", "delegate"):
             argv, rest = argv[:i + 1], argv[i + 1:]
         break
     args = ap.parse_args(argv)
@@ -7609,10 +9033,16 @@ def main():
     c = find_collab(args.collab)
     if os.environ.get("COLLAB_DISCUSS") and args.cmd in DISCUSS_BLOCKED:
         sys.exit("你在讨论 %s 里发言（COLLAB_DISCUSS）：只能读、只能发言，不能跑 %s" % (os.environ["COLLAB_DISCUSS"], args.cmd))
+    if os.environ.get("COLLAB_SUBTASK"):
+        me, key = os.environ["COLLAB_SUBTASK"], getattr(args, "target", None) or getattr(args, "run_id", None) or ""
+        if args.cmd in SUB_DENIED_CMDS:
+            sys.exit("你是被派来做子任务 %s 的，不能跑 %s。需要帮手用 `collab.py delegate %s --as <你的ID> ...`，派不了就在回复里告诉派活的人" % (me, args.cmd, me))
+        if args.cmd in SUB_OWN_CMDS and not is_sub(key) and not is_sub(find_run_or_none(c, key).get("task")):
+            sys.exit("你是被派来做子任务 %s 的，%s 只能用在你自己派出去的子任务上" % (me, args.cmd))
     {"status": cmd_status, "prompt": cmd_prompt, "launch": cmd_launch, "runs": cmd_runs, "retry": cmd_retry, "followup": cmd_followup,
      "verify": cmd_verify, "lock": cmd_lock, "unlock": cmd_unlock, "init": cmd_init, "abort": cmd_abort,
      "version": cmd_version, "access": cmd_access, "presets": cmd_presets, "related": cmd_related, "deps": cmd_deps, "dispute": cmd_dispute, "watch": cmd_watch, "adhoc": cmd_adhoc,
-     "steer": cmd_steer, "wake": cmd_wake, "notify": cmd_notify, "ask": cmd_ask, "discuss": cmd_discuss,
+     "steer": cmd_steer, "wake": cmd_wake, "notify": cmd_notify, "ask": cmd_ask, "discuss": cmd_discuss, "delegate": cmd_delegate,
      "_supervise": cmd_supervise}[args.cmd](c, args)
 
 

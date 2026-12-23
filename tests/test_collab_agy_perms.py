@@ -77,6 +77,10 @@ class AgyPermsTest(unittest.TestCase):
             "python .collab/scripts/collab.py deps --ready",
             "python .collab/scripts/collab.py ask list",
             "python .collab/scripts/collab.py ask show OBJ-T-001-1",
+            "python .collab/scripts/collab.py delegate T-003 --as agy --to claude \"写接口（a|b）\" --brief .collab/results/T-003/agy/b.md --scope src",
+            "python .collab/scripts/collab.py delegate wait T-003-S1 --timeout 100",
+            "python .collab/scripts/collab.py followup M-20260101-01-S1 '再改' --background",
+            "python .collab/scripts/collab.py verify T-003-S1",
         ]:
             self.assertEqual(verdict(line), "allow", line)
 

@@ -41,8 +41,10 @@
 | 做完了又有新要求 | `collab.py followup T-001 "新要求" --background`，接着那个 Agent 原来的会话做 |
 | 回答要你拍板的事 | 收到「需要你决定 Q-001」的消息，回「Q-001 A」就行；`collab.py ask list` 看还有哪些在等你 |
 | 在客户端里直接让 Agent 干活（没派活单） | 客户端按根目录 AGENTS.md / CLAUDE.md / GEMINI.md 的规则自己先跑 `collab.py adhoc "<描述>" --id manual-<客户端>` 登记成临时任务 `M-YYYYMMDD-NN`，你不用指定 ID；`status` 看板单列显示，协调者可 `adhoc promote` 转正 |
+| 让 Codex 自己叫 Claude（或任意一家叫另一家）帮忙 | 直接在客户端里说「开发交给 Claude」。它按规则用 `collab.py delegate` 派子任务、等结果、验收后再汇报，不用换协调者 |
 | 查重、找可参考的任务 | `python .collab/scripts/collab.py related T-001` 或 `related --text "任务描述"` |
 | 给某个 Agent 留言 | 在 `inbox/<ID>/` 新建一个文件，模板见 `templates/MESSAGE.md` |
+| 做到一半换个客户端接着做 | 在新客户端里说「接手某某正在做的事」，它会跑 `collab.py adhoc handover <编号> --to manual-<客户端>`，从断点接着做 |
 | 换人接手任务 | 协调者改 `TASKS.md` 负责人；新负责人沿用任务 ID，在自己进度里写「接自 X」 |
 | 换协调者 | 按 `COORDINATOR.md`「切换协调者」五步走 |
 
@@ -225,6 +227,28 @@ collab.py discuss rule DSC-001 --text "用户原话"   # 用户确认或拍板�
 
 升级：替换 `collab.py`，把 `asks/README.md` 拷过去；TASKS.md 想用「前置」一栏就在表头和每行加一列。3.8 留下的待仲裁异议和待确认讨论，`ask list` 照样能列、能答。agy 的白名单多放行了 `collab.py deps` 和 `ask list|show`。
 
+### v3.11：负责人自己派子任务
+
+以前只有协调者能正式派活。负责人想找帮手只能直接调对方的命令行：没有账本、没有通知，对方读不到项目，也常常没权限跑测试。现在任务的负责人（包括你直接在客户端里找的那个 Agent）可以自己派：
+
+```
+python .collab/scripts/collab.py delegate T-003 --as codex --to claude "写导出接口" --brief 说明.md --read docs/api.md --scope src/export
+python .collab/scripts/collab.py delegate wait T-003-S1        # 分几次等；退出码 0 做完、1 没做完、8 还在跑、3 有异议
+python .collab/scripts/collab.py delegate done T-003-S1 --summary "测试过了"
+```
+
+1. **子任务**：`T-` 和 `M-` 任务都能派，编号 `T-003-S1`，记在 `TASKS-sub.md`，不动 TASKS.md。只有负责人和协调者能派；被派来的可以再往下派一层。默认同时最多 4 个，数量和层数都能在 launchers.json 顶层 `delegate` 里改。
+2. **开工说明**：带上父任务目标、说明文件、用户原话、必读文件、可改范围，路径都是绝对路径。说明里没写「只做哪一块」或「怎样算做完」就不派。
+3. **权限**：默认 `work`（能改文件、能跑项目命令），只看用 `readonly`，`full` 要带用户原话。子任务的权限不能高于派活人；查不到派活人的权限时（你自己开的窗口）最高 `work`。
+4. **锁**：子任务借用派活人那次运行的工作区锁，不再报冲突；一个目录包含另一个也算冲突，`launch` 同样适用。
+5. **结果**：写信到派活人的信箱，列出改动的文件和范围外的改动。派活人已经结束的，加了 `--resume-parent` 就自动接回它的会话，否则通知你去客户端说「继续」。
+6. **续跑和追加**：`retry`、`followup`、`steer`、`abort`、`verify` 都认子任务编号，权限沿用派出时的。Claude 的会话 ID 由脚本先定好，agy 和 opencode 从第一条事件里取，中途被杀也能接回原会话。
+7. **禁止访问的路径**：launchers.json 顶层 `deny_paths`，任何档位都生效。Claude 和 agy 会硬拦，Codex 和 opencode 只靠规则约束，派出前会提示。
+8. **换主负责人**：做到一半想换人，在新客户端里说「接手 Codex 正在做的那件事」就行，它会跑 `collab.py adhoc handover M-20260101-01 --to manual-claude`，原话、进度、没收尾的子任务和锁一起转过去。`T-` 正式任务由协调者改负责人。
+9. **派活人在沙箱里**：见 COORDINATOR.md「负责人自己派的子任务」，代为拉起默认关闭。
+
+从旧版本升级：换 `collab.py`、`agy-permissions.json`，加 `templates/DISPATCH-SUB.md`、`templates/BRIEF.md`；AGENTS.md、COORDINATOR.md、根目录三个文件只插入新段落；launchers.json 照 `launchers.example.json` 的 `_v3.11.0` 补 `new_session`、`events`、`deny_paths`。
+
 ## 平台启动方式参考
 
 以各自版本的 `--help` 为准，装好后先实测一次。把 `.collab/launchers.example.json` 复制为 `.collab/launchers.json`，改好 exe 路径，然后：
@@ -304,12 +328,12 @@ python skills/collab-coordinator/scripts/bootstrap.py <项目目录>
 ```
 .collab/
   README.md  AGENTS.md  COORDINATOR.md  PROJECT.md  TASKS.md  DECISIONS.md  MEMORY.md
-  TASKS-adhoc.md（手动提问的临时任务，collab.py adhoc 第一次登记时生成）
+  TASKS-adhoc.md（手动提问的临时任务，collab.py adhoc 第一次登记时生成）   TASKS-sub.md（负责人派的子任务，collab.py delegate 生成）
   progress/   inbox/coordinator/  inbox/user/   locks/   comms/   dispatch/   results/
   checks/（验收合约，README + example）   runs/（运行账本和日志，脚本写；watchdog/ 是定时巡检的状态）
   asks/（请你拍板的问题和答复，collab.py ask 写）
   steer/（插话信箱，collab.py steer 写）   discuss/（群聊讨论，collab.py discuss 写）   watchdog.example.json（定时巡检、通知渠道、唤醒协调者的配置模板）
-  templates/  PROGRESS.md  LOCK.md  MESSAGE.md  DISPATCH.md
+  templates/  PROGRESS.md  LOCK.md  MESSAGE.md  DISPATCH.md  DISPATCH-SUB.md  BRIEF.md（派子任务的说明模板）
   launchers.example.json（launch 用的平台命令模板）   agy-permissions.json（agy 的只读命令白名单和读写禁区，3.8.1）
   scripts/    collab.py（Python 3.7+，仅标准库）  blank/（init 用的空白总表）
 root-snippets/  AGENTS.md  CLAUDE.md  GEMINI.md
