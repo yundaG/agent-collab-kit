@@ -9,6 +9,9 @@
 | `snapshots/<运行ID>.json` | launch 时受保护文件的哈希，verify 用 |
 | `plans/<运行ID>.json` | 后台运行的完整命令（含开工指令），给监督进程用 |
 | `claims/<运行ID>.retry` | 谁续跑了这次运行，防两个 retry 同时拉起 |
+| `subs/<子任务ID>.json` | 子任务的完整记录（说明、权限、状态、改动文件），`TASKS-sub.md` 由它生成 |
+| `requests/<子任务ID>.json` | 等巡检在沙箱外代为拉起的请求；处理完移到 `requests/done/` |
+| `settings/<运行ID>.json` | 按运行生成的 agy 权限文件（白名单加上 `deny_paths`） |
 | `watchdog/state.json` | 定时巡检（`collab.py watch`）的状态：最近一次运行时间和用时、报过的消息（同一事件只报一次）、进度段落指纹、自动续跑次数、外部通知命令的结果 |
 | `watch/<链ID>.json` | 看门狗（`launch --watch`）的状态和心跳：在管哪次运行、续了几次、在等什么；`watch/<链ID>.stop` 是停止请求 |
 

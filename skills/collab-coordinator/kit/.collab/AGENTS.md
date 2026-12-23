@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | 用户 | 项目负责人 | 定目标、拍板、验收。不可撤销的操作只由用户批准 |
 | 协调者 | 见 [COORDINATOR.md](COORDINATOR.md)，可切换 | 拆任务、派活、对账、记录决定、维护总表 |
+| 任务负责人 | `TASKS.md` 或 `TASKS-adhoc.md` 里的负责人 | 对自己的任务负责，可以给它派子任务并验收子任务 |
 | 执行 Agent | 名册见 [PROJECT.md](PROJECT.md) | 按任务干活，只写自己的文件 |
 
 ## Agent ID
@@ -50,6 +51,29 @@
 - **完工后追加**：开工指令写着「完工后的追加要求」时，只做追加的部分和受它影响的地方：先把进度里本任务的状态改回「进行中」，做完再改「待验收」并给协调者留言。
 - 接手别人的任务：沿用同一任务 ID，在**自己的**进度文件里新建段落，第一行写「接自 <原ID>，基于其 <时间> 记录」。不要在别人的文件里写，也不要用别人的 ID 当自己的身份。
 
+## 调用其他 agent
+
+你是某个任务的负责人时，可以自己叫其他 agent 做其中一块，不用换协调者，也不用先请示。用户说“让某某来做”时也走这里。
+
+- 一律用 `collab.py delegate`，不要直接运行 `claude -p`、`codex exec`、`opencode run`、`agy -p`。直接调用没有账本、通知和续跑，对方也常常缺权限、读不到项目文件。
+- 只有一种例外：问一个不需要看项目的问题，一次回答就够。这种可以直接问，在进度里记一句。
+- 派之前写清五件事：背景和用户原话、只做哪一块、先读哪些文件、可以改哪些文件、怎样算做完。对方看不到你和用户的对话，没写的它就不知道。
+- 权限给够但不多给：开发给 `work`，只看不改给 `readonly`。`full` 只有用户在对话里明确同意才能用。你自己没有的权限，不能派给别人。
+- 对方干活时，你不改它范围内的文件。
+- 对方说“做完了”不算完。你要看改动、跑验收，再向用户汇报，并说明哪部分是谁做的。你对整个任务负责。
+- 被派来的 agent 不再往下派。需要帮手就告诉派活的人。
+- 不可撤销的操作只有用户能批准，派活的人同意不算。项目规定不能读的目录，任何权限档都不能读。
+
+怎么派：
+
+1. 照 [说明模板](templates/BRIEF.md) 写一个说明文件，放在 `results/<任务ID>/<你的ID>/` 里。
+2. 派出去（用户直接提的请求先 `adhoc` 登记，拿到 `M-` 编号；目标写在 `--read`、`--scope` 前面）：
+   `python .collab/scripts/collab.py delegate <任务ID> --as <你的ID> --to claude|codex|opencode|antigravity "一句话目标" --brief <说明.md> --read <文件> --scope <可改的文件或目录>`
+   只看不改加 `--access readonly`；在子仓库里做加 `--root <子仓库>`；有验收合约加 `--check <合约.json>`。脚本给出子任务编号，如 `T-003-S1`。
+3. 等结果：`collab.py delegate wait <子任务ID>`，默认等 100 秒，没做完就再跑一次。退出码 0 做完、1 没做完、8 还在跑、3 对方有异议、75 额度用完。也可以先做别的，结束后有信到 `inbox/<你的ID>/`。
+4. 验收：看改动和对方最后的回复，自己跑一遍测试。不行就 `collab.py followup <子任务ID> "还要改什么" --background`，中断了用 `collab.py retry <子任务ID> --background`，跑的时候补充要求用 `collab.py steer <子任务ID> "..."`，要停用 `collab.py abort <子任务ID>`。
+5. 收尾：`collab.py delegate done <子任务ID> --summary "验收结论"`，不要了加 `--abandon`。父任务照原来的规则交付。
+
 ## 对指令有异议
 
 你不是只能照做。觉得指令本身不对，可以而且应该提出来，不要默默照做，也不要自作主张改做别的：
@@ -85,13 +109,14 @@
 | --- | --- | --- |
 | `COORDINATOR.md`、`PROJECT.md`、`TASKS.md`、`DECISIONS.md`、`MEMORY.md` | 当前协调者 | 写信到 `inbox/coordinator/` |
 | `TASKS-adhoc.md`、`progress/manual-*.md` | `collab.py adhoc`（加文件锁写，客户端经它登记和记进展） | 只读；协调者用 `adhoc promote` 转正 |
+| `TASKS-sub.md`、`runs/subs/` | `collab.py delegate`（加文件锁写，负责人经它派子任务和收尾） | 只读 |
 | `progress/<ID>.md` | 该 ID 的当前会话 | 只读 |
 | `inbox/<收件人>/` | 发件方各建一个新文件 | 收件人处理后移到 `inbox/<收件人>/done/` |
 | `locks/<资源>.md` | 当前持有者创建，释放时删除 | 只读；过期后按锁规则接管 |
 | `comms/<渠道>.md` | 该渠道的指定发送人，只追加 | 只读 |
-| `dispatch/` | 协调者 | 用户复制给客户端会话 |
+| `dispatch/` | 协调者；子任务的开工说明由 `collab.py delegate` 写 | 用户复制给客户端会话 |
 | `results/<任务ID>/<ID>/` | 对应 Agent | 只读 |
-| `checks/<任务ID>.json` | 协调者 | 只读；有意见写信给协调者 |
+| `checks/<任务ID>.json` | 协调者；子任务的由派活人用 `delegate --check` 放进去 | 只读；有意见写信给写合约的人 |
 | `runs/`、`results/<任务ID>/verify/` | `collab.py`（launch、retry、verify 自动写） | 只读 |
 | `steer/<运行ID>.md`、`.json` | `collab.py steer`（用户、协调者追加插话，Agent 用 `steer ack` 标已读） | Agent 只读，经脚本确认 |
 | `watchdog.json` | 用户（巡检、通知渠道、唤醒协调者的配置，可选） | 只读 |

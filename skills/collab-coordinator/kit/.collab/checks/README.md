@@ -14,6 +14,8 @@
 
 验收之后进度又更新了，看板会提醒重跑。最终是否接受仍由用户拍板，脚本结果是拍板时的证据。
 
+子任务的合约由派活人写，派出时用 `delegate --check <文件>` 放进来，存成 `checks/<子任务ID>.json`，结束后自动跑。执行人同样不能改。
+
 ## 写法
 
 参考 [example.T-000.json](example.T-000.json)。每条检查默认是必需的，写 `"required": false` 变成可选。路径都相对项目根目录（用了 worktree 时相对 worktree）。
