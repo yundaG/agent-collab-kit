@@ -20,12 +20,12 @@ spec.loader.exec_module(collab)
 
 ARGS = ["-c", "print('ok')", {"if": ["model"], "args": ["-m", "{model}"]}, {"if": ["effort"], "args": ["-e", "{effort}"]}]
 CFG = {
-    "presets": {"_说明": "x", "strong": {"codex": {"model": "big", "effort": "max"}, "agy": {"model": "carbon-high"}}},
+    "presets": {"_说明": "x", "demo": {"codex": {"model": "big", "effort": "max"}, "agy": {"model": "agy-big"}}},
     "accounts": {"team": ["codex-b", "codex"]},
     "platforms": {
         "codex": {"exe": [sys.executable], "args": ARGS, "default_effort": "xhigh"},
         "codex-b": {"extends": "codex"},
-        "agy": {"exe": [sys.executable], "args": ARGS, "default_model": "neon-xhigh"},
+        "agy": {"exe": [sys.executable], "args": ARGS, "default_model": "agy-default"},
         "oc": {"exe": [sys.executable], "args": ARGS, "effort_requires_model": True, "default_model": "own", "default_effort": "max"},
         "other": {"exe": [sys.executable], "args": ARGS},
     },
@@ -63,36 +63,36 @@ class Presets(unittest.TestCase):
 
     def test_order(self):
         self.assertEqual(self.plan("codex")[:2], ("", "xhigh"))
-        self.assertEqual(self.plan("agy")[:2], ("neon-xhigh", ""))
-        self.assertEqual(self.plan("codex", preset="strong")[:2], ("big", "max"))
-        self.assertEqual(self.plan("agy", preset="strong")[:2], ("carbon-high", ""))
-        self.assertEqual(self.plan("codex", preset="strong", effort="low")[:2], ("big", "low"))
-        self.assertEqual(self.plan("codex", preset="strong", model="m")[:2], ("m", "max"))
-        self.assertIn("强度=max（成组配置 strong）", self.plan("codex", preset="strong")[2]["used"])
+        self.assertEqual(self.plan("agy")[:2], ("agy-default", ""))
+        self.assertEqual(self.plan("codex", preset="demo")[:2], ("big", "max"))
+        self.assertEqual(self.plan("agy", preset="demo")[:2], ("agy-big", ""))
+        self.assertEqual(self.plan("codex", preset="demo", effort="low")[:2], ("big", "low"))
+        self.assertEqual(self.plan("codex", preset="demo", model="m")[:2], ("m", "max"))
+        self.assertIn("强度=max（成组配置 demo）", self.plan("codex", preset="demo")[2]["used"])
 
     def test_accounts_and_missing(self):
-        self.assertEqual(self.plan("codex-b", preset="strong")[:2], ("big", "max"))
-        self.assertEqual(self.plan("team", preset="strong")[:2], ("big", "max"))
+        self.assertEqual(self.plan("codex-b", preset="demo")[:2], ("big", "max"))
+        self.assertEqual(self.plan("team", preset="demo")[:2], ("big", "max"))
         cfg = collab.load_launchers(self.c)[0]
-        self.assertEqual(collab.preset_values(cfg, "strong", "team"), {"model": "big", "effort": "max"})
-        m, e, p = self.plan("other", preset="strong")
+        self.assertEqual(collab.preset_values(cfg, "demo", "team"), {"model": "big", "effort": "max"})
+        m, e, p = self.plan("other", preset="demo")
         self.assertEqual((m, e), ("", ""))
         self.assertTrue(any("没有平台 other" in n for n in p["notes"]))
         with self.assertRaises(SystemExit) as x:
             self.plan("codex", preset="nope")
-        self.assertIn("有：strong", str(x.exception))
+        self.assertIn("有：demo", str(x.exception))
 
     def test_effort_follows_model(self):
         self.assertEqual(self.plan("oc")[:2], ("own", "max"))
         self.assertEqual(self.plan("oc", effort="low")[:2], ("own", "low"))
         self.assertEqual(self.plan("oc", model="m")[:2], ("m", ""))
         self.assertEqual(self.plan("oc", model="m", effort="high")[:2], ("m", "high"))
-        self.assertEqual(self.plan("oc", preset="strong")[:2], ("own", "max"))
+        self.assertEqual(self.plan("oc", preset="demo")[:2], ("own", "max"))
 
     def test_bad_key(self):
-        self.write(dict(CFG, presets={"strong": {"codex": {"modle": "big"}}}))
+        self.write(dict(CFG, presets={"demo": {"codex": {"modle": "big"}}}))
         with self.assertRaises(SystemExit) as x:
-            self.plan("codex", preset="strong")
+            self.plan("codex", preset="demo")
         self.assertIn("modle", str(x.exception))
 
     def test_retry(self):
@@ -101,16 +101,16 @@ class Presets(unittest.TestCase):
                     background=False, verify=False, wait_lock=0, session=None, dry_run=True, failover=False)
         ns = collab.rerun_args(prev, argparse.Namespace(**base))
         self.assertEqual((ns.model, ns.effort), ("old", "low"))
-        ns = collab.rerun_args(prev, argparse.Namespace(preset="strong", **base))
+        ns = collab.rerun_args(prev, argparse.Namespace(preset="demo", **base))
         p = collab.prepare(self.c, ns, prompt_override="hi", steer=False)
         self.assertEqual((p["model"], p["effort"]), ("big", "max"))
 
     def test_discuss_new(self):
-        out = self.run_cli("discuss", "new", "议题", "--members", "x@codex,y@agy,z@other", "--preset", "strong", "--effort", "x=high")
+        out = self.run_cli("discuss", "new", "议题", "--members", "x@codex,y@agy,z@other", "--preset", "demo", "--effort", "x=high")
         self.assertIn("没有平台 other", out)
         d = json.loads((self.c / "discuss" / "DSC-001" / "state.json").read_text(encoding="utf-8"))
         got = {m["agent"]: (m.get("model"), m.get("effort")) for m in d["members"]}
-        self.assertEqual(got, {"x": ("big", "high"), "y": ("carbon-high", None), "z": (None, None)})
+        self.assertEqual(got, {"x": ("big", "high"), "y": ("agy-big", None), "z": (None, None)})
         self.assertEqual(d["summarizer"]["model"], "big")
         self.assertIn("presets 里没有 nope", self.run_cli(
             "discuss", "new", "议题", "--members", "x@codex,y@agy", "--preset", "nope", ok=False))
@@ -118,8 +118,8 @@ class Presets(unittest.TestCase):
 
     def test_list(self):
         out = self.run_cli("presets")
-        self.assertIn("- agy：neon-xhigh", out)
-        self.assertIn("## --preset strong", out)
+        self.assertIn("- agy：agy-default", out)
+        self.assertIn("## --preset demo", out)
         self.assertIn("- codex：big、强度 max", out)
 
 
