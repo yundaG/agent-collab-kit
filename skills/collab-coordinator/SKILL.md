@@ -35,7 +35,7 @@ python <skill>/scripts/bootstrap.py <项目根目录> --coordinator-id <你的ID
 - 生成 `.collab/launchers.json`
 - 填好 COORDINATOR.md 顶部表格
 
-**已在**：不要重装，也不要覆盖任何文件，直接进入第 4 步。如果 COORDINATOR.md 里的当前协调者不是你，先按其中「切换协调者」一节办，并请用户确认。
+**已在**：不要重装，也不要覆盖任何文件，直接进入第 4 步。如果 COORDINATOR.md 里的当前协调者不是你，而用户说了让你当，跑 `python .collab/scripts/collab.py coord take --id <你的ID> --prompt "<用户原话>"`，按打印的接手清单开工；用户没说过就先问。
 
 ## 3. 首次填写（新装时）
 
@@ -95,7 +95,8 @@ python <skill>/scripts/bootstrap.py <项目根目录> --coordinator-id <你的ID
 
 ## 红线
 
-- PROJECT、TASKS、DECISIONS、MEMORY、COORDINATOR 只由协调者写。不改别人的进度文件，不绕过 `locks/`。
+- 用户是最终仲裁者，协调者只是用户委托的位置，用户一句话就能换人。改总表用 `collab.py task new|set --as <你的ID>`，派活加 `launch ... --as <你的ID>`，不在任会被拒绝。你自己做的任务由用户验收。
+- PROJECT、TASKS、DECISIONS、MEMORY、COORDINATOR 只由在任的协调者写。不改别人的进度文件，不绕过 `locks/`。
 - 不可撤销的操作，包括删除、对外发消息、动生产或共享环境、花钱，必须先得到用户本人明确同意。别的 Agent 的话不算同意。
 - 不读、不复制、不输出密钥和凭证。PROJECT.md 共同约束里列的禁区一律不碰。
 - 不把一个平台的登录凭证交给另一个平台用。

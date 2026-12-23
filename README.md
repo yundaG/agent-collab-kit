@@ -6,7 +6,7 @@
 
 ## 核心思路
 
-- **一个协调者**：负责拆任务、派活、对账、记录决定。协调者是角色，可以是任何 Agent，也可以是用户自己，随时可换。
+- **用户最终说了算，协调者是一个位置**：协调者负责拆任务、派活、对账、记录决定。用户一句话委托给哪个 Agent 就是谁，也可以是用户自己，随时可换。
 - **一个文件一个写入人**：总表只由协调者写；每个 Agent 只写自己的进度文件；留言、锁、对外沟通都是一人一文件。不会出现两个 Agent 同时改一张表。
 - **两种派活方式**：能用命令行非交互启动的平台由协调者自动拉起；其他的生成一段开工指令，用户复制粘贴给客户端会话。
 - **防过期**：进度带时间戳和追加式日志，看板脚本自动标出超过 4 小时没更新的任务；共享事实写明核实时间和失效条件。
@@ -46,7 +46,7 @@
 | 给某个 Agent 留言 | 在 `inbox/<ID>/` 新建一个文件，模板见 `templates/MESSAGE.md` |
 | 做到一半换个客户端接着做 | 在新客户端里说「接手某某正在做的事」，它会跑 `collab.py adhoc handover <编号> --to manual-<客户端>`，从断点接着做 |
 | 换人接手任务 | 协调者改 `TASKS.md` 负责人；新负责人沿用任务 ID，在自己进度里写「接自 X」 |
-| 换协调者 | 按 `COORDINATOR.md`「切换协调者」五步走 |
+| 换协调者 | 在任意一个客户端里说「这段时间你当协调者」。它自己跑 `collab.py coord take`，原来的同时卸任，你会收到一条通知；`collab.py coord` 看现在是谁 |
 
 ## 验收、账本、后台运行、续跑、并行写（v3）
 
@@ -249,6 +249,19 @@ python .collab/scripts/collab.py delegate done T-003-S1 --summary "测试过了"
 
 从旧版本升级：换 `collab.py`、`agy-permissions.json`，加 `templates/DISPATCH-SUB.md`、`templates/BRIEF.md`；AGENTS.md、COORDINATOR.md、根目录三个文件只插入新段落；launchers.json 照 `launchers.example.json` 的 `_v3.11.0` 补 `new_session`、`events`、`deny_paths`。
 
+### v3.12：协调者是一个位置
+
+用户是唯一的最终仲裁者，协调者只是用户委托来统筹一段时间的 Agent。以前换协调者要手工走五步，还要旧协调者写交接信；现在在哪个客户端里说一句「这段时间你当协调者」，哪个就上任。
+
+1. **`collab.py coord take --id <ID> --prompt "用户原话"`**：留总表快照、改 COORDINATOR.md、记进 `COORDINATOR-LOG.md`、转交没结的异议和子任务、通知旧协调者和用户，再打印接手清单（没结的任务、等拍板的事、在跑的运行、锁、信箱）。不用旧协调者配合。
+2. **只能由用户委托**：没有用户原话就拒绝；被拉起来干活的会话不能上任。脚本核实不了原话真假，所以每次换人都通知用户。
+3. **没有默认期限**：一直到用户再换人。用户说了时限才加 `--hours`，到点自动交回前一任；`coord back` 主动交回。
+4. **不在任就改不了**：`task new|set --as <ID>` 加锁写总表，`launch --as <ID>` 派活，都先核对谁在任；换过协调者的项目，`launch` 必须报 ID。直接改文件拦不住，靠规则和快照。
+5. **不能裁自己**：协调者自己做的任务要用户验收才能标「已交付」，自己提的异议直接交用户。
+6. **共同约束**：优先于所有 Agent；和用户当面说的冲突时先指出来，以用户确认的为准。
+
+同一个客户端的几个窗口共用一个 ID，脚本分不出是哪个窗口，规则写明只有收到委托的那个窗口算。
+
 ## 平台启动方式参考
 
 以各自版本的 `--help` 为准，装好后先实测一次。把 `.collab/launchers.example.json` 复制为 `.collab/launchers.json`，改好 exe 路径，然后：
@@ -333,6 +346,7 @@ python skills/collab-coordinator/scripts/bootstrap.py <项目目录>
   checks/（验收合约，README + example）   runs/（运行账本和日志，脚本写；watchdog/ 是定时巡检的状态）
   asks/（请你拍板的问题和答复，collab.py ask 写）
   steer/（插话信箱，collab.py steer 写）   discuss/（群聊讨论，collab.py discuss 写）   watchdog.example.json（定时巡检、通知渠道、唤醒协调者的配置模板）
+  COORDINATOR-LOG.md（每一任协调者，collab.py coord 生成）
   templates/  PROGRESS.md  LOCK.md  MESSAGE.md  DISPATCH.md  DISPATCH-SUB.md  BRIEF.md（派子任务的说明模板）
   launchers.example.json（launch 用的平台命令模板）   agy-permissions.json（agy 的只读命令白名单和读写禁区，3.8.1）
   scripts/    collab.py（Python 3.7+，仅标准库）  blank/（init 用的空白总表）

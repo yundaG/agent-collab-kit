@@ -43,6 +43,9 @@
          [--access readonly|work|full] [--check 合约.json] [--wait | --background] [--resume-parent]
                                                           任务负责人给自己的任务派一块给别的 Agent（子任务 T-003-S1），不用换协调者
   python .collab/scripts/collab.py delegate wait <子任务ID> [--timeout 100] | show | list | done <子任务ID> --summary "结论"
+  python .collab/scripts/collab.py coord [status] | take --id manual-claude --prompt "用户原话" [--hours 4] | back | check --id X
+                                                          协调者是一个位置，用户一句话委托给谁就是谁；上任时打印接手清单
+  python .collab/scripts/collab.py task new "标题" --as <协调者ID> --owner X | task set T-003 --as <协调者ID> --state 已交付   加锁写总表
   python .collab/scripts/collab.py presets                 各平台默认的模型和强度，以及能用 --preset 选的成组配置
   python .collab/scripts/collab.py version [--check D:/ds]  打印版本和哈希，核对其他副本是否一致
   python .collab/scripts/collab.py verify T-001 [--run <运行ID>]                    跑验收合约 checks/T-001.json
@@ -72,7 +75,7 @@ STALE_HOURS = 4
 ACTIVE_STATES = ("进行中", "阻塞", "有异议")
 LOCK_MARGIN_MIN = 15          # 工作区锁的有效期 = 超时 + 这么多分钟
 DEFAULT_TIMEOUT = 3600
-KIT_VERSION = "3.11.0"      # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
+KIT_VERSION = "3.12.0"      # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
 # Windows：后台监督进程是 DETACHED_PROCESS（没有控制台），它再拉起的控制台程序（agy、codex、git 等）
 # 会各自弹出新的控制台窗口。所有子进程都加 CREATE_NO_WINDOW 静默运行（3.1.1）。
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
@@ -479,8 +482,10 @@ def latest_verdict(c, task):
 
 def cmd_status(c, args):
     print("# 协作看板  %s\n" % fmt(now()))
-    coord = {r.get("项目", ""): r.get("内容", "") for r in md_table(read(c / "COORDINATOR.md"))}
-    print("当前协调者：%s（%s）\n" % (coord.get("当前协调者 ID", "?"), coord.get("平台与位置", "?")))
+    late = coord_expire(c)
+    if late:
+        print(late)
+    print("当前协调者：%s\n" % coord_seat_text(c))
 
     tasks = md_table(read(c / "TASKS.md"))
     owner_of = {}
@@ -2479,6 +2484,7 @@ def cmd_supervise(c, args):
 def cmd_launch(c, args):
     if is_sub(args.task):
         sys.exit("%s 是子任务，用 `collab.py delegate` 派；续跑用 `retry %s`，追加要求用 `followup %s \"...\"`" % ((args.task,) * 3))
+    launch_seat_check(c, args)
     blockers = dispute_blockers(c, args.task, args.agent)
     if blockers:
         text = "\n".join("- " + b for b in blockers)
@@ -4054,7 +4060,7 @@ def cmd_adhoc_handover(c, args):
     tid, new = args.task, args.to
     warns = _check_id(c, new)
     note = " ".join(args.note or []).strip()
-    if tid.startswith("T-"):   # 总表只由协调者写
+    if tid.startswith("T-"):   # 总表只由在任的协调者写
         row = parent_row(c, tid)
         if not row:
             sys.exit("TASKS.md 里没有 %s" % tid)
@@ -4063,7 +4069,7 @@ def cmd_adhoc_handover(c, args):
         p.write_text("\n".join(["# 请把 %s 的负责人改成 %s" % (tid, new), "", "- 任务：%s %s" % (tid, row.get("标题", "")), "- 现在的负责人：%s" % row.get("负责人", ""),
                                 "- 时间：%s" % fmt(now()), "- 说明：%s" % (note or "无"),
                                 "- 需要对方做什么：用户确认过就改 TASKS.md 的负责人，再按「接手别人的任务」派给 %s" % new, ""]), encoding="utf-8")
-        print("%s 是正式任务，负责人写在 TASKS.md 里，由协调者改。已写信：%s" % (tid, p))
+        print("%s 是正式任务，负责人写在 TASKS.md 里，由协调者改（你就是协调者的话：`collab.py task set %s --as <你的ID> --owner %s`）。已写信：%s" % (tid, tid, new, p))
         return
     row = _need_row(c, tid)
     old = row.get("负责人", "")
@@ -4264,7 +4270,7 @@ SUB_WAIT_EXIT = 8             # delegate wait 到时间还在跑的退出码（0
 SUB_WAIT_S = 100              # delegate wait 默认等多少秒（很多客户端两分钟就掐掉一条命令）
 SUB_GRACE_MIN = 10            # 派活人刚等过（这么多分钟内），先不打扰用户，过后还没来取结果巡检再报
 SUB_TREE_MAX = 5000           # 不是 git 仓库时，最多对比范围内这么多个文件
-SUB_DENIED_CMDS = ("launch", "discuss", "adhoc", "wake", "lock", "unlock", "init", "_supervise")   # 被派来的会话不能跑的
+SUB_DENIED_CMDS = ("launch", "discuss", "adhoc", "wake", "lock", "unlock", "init", "_supervise", "task")   # 被派来的会话不能跑的
 SUB_OWN_CMDS = ("retry", "followup", "abort")   # 这几个只能对子任务用，能不能动由 sub_guard 按派活链判断
 SUB_HEADER = """# 子任务（负责人自己派的活）
 
@@ -5291,6 +5297,381 @@ def cmd_delegate(c, args):
      "done": cmd_delegate_done}[a.verb](c, a)
 
 
+# ---------- 协调者这个位置（coord / task，3.12.0）----------
+# 用户是最终仲裁者；协调者是一个位置，用户一句话委托给谁，谁就在任，直到用户再换人（给了 --hours 就到点交回）。
+# 谁在任以 COORDINATOR.md 顶部表格为准；每一任记在 runs/coord/terms.json，COORDINATOR-LOG.md 由它生成。换人前给总表留一份快照。
+
+COORD_LOG = "COORDINATOR-LOG.md"
+COORD_CORE = ("COORDINATOR.md", "PROJECT.md", "TASKS.md", "DECISIONS.md", "MEMORY.md")
+COORD_ROWS = ("平台与位置", "怎么找它")          # 跟着人走的两行：换回来时恢复成他原来的写法
+TASK_STATES = ("待派", "进行中", "阻塞", "有异议", "待验收", "已交付", "已移交", "暂停", "疑似停滞")
+TASK_FINAL = ("已交付", "已移交")
+COORD_LOG_HEADER = """# 协调者任期记录
+
+由 `collab.py coord` 写入，不要手改。协调者只由用户委托，「用户原话」是上任的依据；脚本核实不了真假，对不上就告诉用户。
+
+"""
+COORD_POWERS = """你能做的：建和改正式任务（`collab.py task new|set ... --as {id}`）、拉起任意 Agent（`launch ... --as {id}`）、验收、处理异议、把用户的决定记进 DECISIONS.md、处理 inbox/coordinator/。
+仍然只有用户能定的：不可撤销的操作（删除、合并、动生产、花钱、对外首次联系）、改目标和共同约束、`full` 权限、异议的最终裁决、你自己做的任务和你自己提的异议。
+只有收到用户这句委托的这个窗口算协调者，同一客户端的其他窗口不算。改总表或派活前拿不准自己还在不在任，先 `collab.py coord check --id {id}`。"""
+
+
+def coord_dir(c):
+    return runs_dir(c) / "coord"
+
+
+def coord_terms(c):
+    try:
+        v = json.loads(read(coord_dir(c) / "terms.json") or "[]")
+        return v if isinstance(v, list) else []
+    except ValueError:
+        return []
+
+
+def coord_save_terms(c, terms):
+    write_json(coord_dir(c) / "terms.json", terms)
+    lines = [COORD_LOG_HEADER.rstrip("\n"), "", "| 第几任 | 协调者 | 开始 | 结束 | 用户原话 | 说明 |", "|" + " --- |" * 6]
+    t = lambda v: fmt(from_iso(v)) if from_iso(v) else ""
+    for x in terms:
+        lines.append("| " + " | ".join(_cell(v) for v in (
+            x["n"], x["id"], t(x.get("start")) or "（记录开始前）", t(x.get("end")) or ("在任" + ("，到 %s 交回" % t(x["until"]) if x.get("until") else "")),
+            x.get("prompt", ""), x.get("note", ""))) + " |")
+    write_atomic(c / COORD_LOG, "\n".join(lines) + "\n")
+
+
+def coord_table(c):
+    return {r.get("项目", ""): r.get("内容", "") for r in md_table(read(c / "COORDINATOR.md"))}
+
+
+def coord_table_set(c, values):
+    """改 COORDINATOR.md 顶部表格里的几行，其余内容不动。缺的行接在表格末尾。"""
+    p = c / "COORDINATOR.md"
+    lines, last, left = read(p).splitlines(), None, dict(values)
+    for i, l in enumerate(lines):
+        if not l.strip().startswith("|"):
+            if last is not None:
+                break
+            continue
+        last = i
+        k = l.strip().strip("|").split("|")[0].strip()
+        if k in left:
+            lines[i] = "| %s | %s |" % (k, _cell(left.pop(k)))
+    if last is None:
+        sys.exit("COORDINATOR.md 顶部没有表格，先从套件的模板恢复")
+    lines[last + 1:last + 1] = ["| %s | %s |" % (k, _cell(v)) for k, v in left.items()]
+    write_atomic(p, "\n".join(lines) + "\n")
+
+
+def need_seat(c, me, what):
+    """不在任就拒绝。me 是调用者自报的 ID；被拉起的会话还要和 COLLAB_AGENT 对上。"""
+    env = os.environ.get("COLLAB_AGENT", "")
+    if env and env != me:
+        sys.exit("你是 %s（COLLAB_AGENT），不能用 %s 的名义%s" % (env, me, what))
+    cur = coordinator_id(c)
+    if not cur:
+        sys.exit("现在没有协调者。用户说了让你当，就先 `collab.py coord take --id %s --prompt \"用户原话\"`" % me)
+    if me != cur:
+        sys.exit("现在的协调者是 %s，不是 %s，不能%s。有事写信到 inbox/coordinator/；用户刚说了换你来，就先 `collab.py coord take --id %s --prompt \"用户原话\"`"
+                 % (cur, me, what, me))
+
+
+def coord_switch(c, new, prompt, note="", hours=None, where="", auto=False):
+    """换人：留快照、改表、记任期、移交没结的异议和子任务、通知旧协调者和用户。返回 (旧 ID, 快照目录)。"""
+    t = now()
+    with FileLock(c / "COORDINATOR.md"):
+        old, table, terms = coordinator_id(c), coord_table(c), coord_terms(c)
+        if not terms and old:   # 第一次用这个命令：把原来那位补记成第一任，之后才交得回去
+            terms.append({"n": 1, "id": old, "start": iso(parse_time(table.get("任期开始", ""))) if parse_time(table.get("任期开始", "")) else "",
+                          "prompt": "", "note": "启用 coord 之前就在任"})
+        snap = coord_dir(c) / ("%s-%s" % (t.strftime("%Y%m%d-%H%M%S"), re.sub(r"[^\w.-]", "_", old or "none")))
+        snap.mkdir(parents=True, exist_ok=True)
+        for f in COORD_CORE:
+            if (c / f).exists():
+                shutil.copyfile(str(c / f), str(snap / f))
+        if terms and terms[-1]["id"] == old:
+            terms[-1].update(end=iso(t), rows={k: table.get(k, "") for k in COORD_ROWS})
+        mine = next((x["rows"] for x in reversed(terms) if x["id"] == new and x.get("rows")), {})
+        client = where or mine.get("平台与位置") or client_name(new)
+        until = iso(t + dt.timedelta(hours=hours)) if hours else ""
+        coord_table_set(c, {
+            "当前协调者 ID": "`%s`" % new, "平台与位置": client,
+            "任期开始": fmt(t) + ("（到 %s 自动交回）" % fmt(from_iso(until)) if until else ""),
+            "指定人": "用户" + ("（到时间自动交回）" if auto else "，原话：「%s」" % clip(prompt, 200)),
+            "怎么找它": mine.get("怎么找它") or "给 `inbox/coordinator/` 写信；用户在 %s 里直接找" % client})
+        terms.append({"n": (terms[-1]["n"] if terms else 0) + 1, "id": new, "start": iso(t), "until": until, "prompt": prompt,
+                      "note": note or ("到时间自动交回" if auto else ""), "snapshot": snap.name})
+        coord_save_terms(c, terms)
+    for d in all_disputes(c):   # 没结的异议以后由新协调者回应
+        if d.get("state") in D_OPEN and not is_sub(d.get("task")) and d.get("coordinator") in (old, "coordinator"):
+            d["coordinator"] = new
+            save_dispute(c, d)
+    for s in all_subs(c):       # 旧协调者替别人的任务派的子任务归新协调者；它自己任务里的不动
+        if s["delegator"] == old and s["state"] not in SUB_CLOSED and not s.get("up") and old not in row_owners(parent_row(c, s["parent"])):
+            sub_update(c, s["id"], delegator=new)
+    if old:
+        box = c / "inbox" / old
+        box.mkdir(parents=True, exist_ok=True)
+        (box / ("%s-coord-%s.md" % (t.strftime("%Y%m%d-%H%M%S"), new))).write_text("\n".join([
+            "# 协调者换成 %s 了" % new, "", "> 由 collab.py coord 自动写入。", "", "- 时间：%s" % fmt(t),
+            "- 依据：%s" % ("到时间自动交回" if auto else "用户原话「%s」" % clip(prompt, 300)),
+            "- 需要对方做什么：你不再是协调者，不要再改总表、派正式任务。手上没写进总表的事，写信到 inbox/coordinator/。你自己负责的任务照常做。", ""]), encoding="utf-8")
+    return old, snap
+
+
+def coord_expire(c):
+    """给了时限的任期到点就交回前一任。返回说明，没到点返回空串。"""
+    terms = coord_terms(c)
+    cur = terms[-1] if terms else {}
+    until = from_iso(cur.get("until"))
+    if not until or now() < until or cur.get("id") != coordinator_id(c):
+        return ""
+    prev = next((x["id"] for x in reversed(terms) if x["id"] != cur["id"]), "")
+    if not prev:
+        return ""
+    coord_switch(c, prev, "", auto=True)
+    return "协调者 %s 的任期到了，已交回 %s" % (cur["id"], prev)
+
+
+def coord_brief(c):
+    """接手时要知道的事：没结的任务、等用户拍板的、异议、在跑的、锁、信箱。"""
+    out = []
+    rows = [r for r in md_table(read(c / "TASKS.md")) if r.get("任务 ID") and first_state(r.get("状态", "")) not in TASK_FINAL]
+    add = lambda title, lines: out.extend(["", "## " + title] + (lines or ["（无）"]))
+    add("没结的正式任务", ["- %s %s | %s | %s | 更新于 %s" % (r["任务 ID"], r.get("标题", ""), r.get("负责人", ""), clip(r.get("状态", ""), 60), r.get("最近更新", "")) for r in rows])
+    add("客户端里正在手动做的", [adhoc_line(r) for r in adhoc_rows(c) if r.get("状态") in ADHOC_ACTIVE])
+    add("等用户拍板", ["- " + ask_brief(x) for x in open_asks(c)])
+    add("等你回应的异议", ["- %s | %s | %s" % (d["id"], d["task"], d["agent"]) for d in all_disputes(c) if d.get("state") == D_WAIT_COORD and not is_sub(d.get("task"))])
+    add("在跑的运行", ["- %s | %s | %s" % (r["run_id"], r.get("platform", ""), age_text(from_iso(r.get("start")))) for r in ledger_runs(c) if r.get("kind") == "launch" and alive(r)])
+    add("占着的锁", ["- %s | %s | %s | 到期 %s" % (n, fl.get("持有者", "?"), fl.get("任务", "?"), fl.get("到期", "?")) for n, fl in active_locks(c)])
+    mail = sorted((f for f in (c / "inbox" / "coordinator").glob("*.md") if f.name.lower() != "readme.md"), key=lambda f: f.stat().st_mtime) \
+        if (c / "inbox" / "coordinator").is_dir() else []
+    add("inbox/coordinator/ 没处理的信", (["共 %d 封，最近的：" % len(mail)] + ["- " + f.name for f in mail[-8:]]) if mail else [])
+    return "\n".join(out).strip()
+
+
+def cmd_coord_take(c, a):
+    prompt = (read(a.prompt_file) if a.prompt_file else a.prompt or "").strip()
+    if os.environ.get("COLLAB_RUN_ID"):
+        sys.exit("你是被拉起来干活的会话（%s），不能当协调者。协调者只由用户在客户端里当面委托" % os.environ["COLLAB_RUN_ID"])
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", a.id):
+        sys.exit("ID 只用小写字母、数字、点、短横线、下划线：%s" % a.id)
+    if any(s["agent"] == a.id for s in all_subs(c)):
+        sys.exit("%s 是被派来做子任务的 ID，不能当协调者" % a.id)
+    if not prompt:
+        sys.exit("协调者只由用户委托：加 --prompt \"用户让你当协调者的原话\"。用户没说过就不要跑这条")
+    if a.hours is not None and a.hours <= 0:
+        sys.exit("--hours 要大于 0；用户没说时限就不要加")
+    late = coord_expire(c)
+    if late:
+        print(late)
+    cur = coordinator_id(c)
+    if cur == a.id and a.hours and coord_terms(c):   # 还是同一个人，只改时限
+        with FileLock(c / "COORDINATOR.md"):
+            terms = coord_terms(c)
+            until = now() + dt.timedelta(hours=a.hours)
+            terms[-1]["until"] = iso(until)
+            coord_table_set(c, {"任期开始": "%s（到 %s 自动交回）" % (fmt(from_iso(terms[-1].get("start")) or now()), fmt(until))})
+            coord_save_terms(c, terms)
+        print("你（%s）还是协调者，到 %s 自动交回。当前情况：\n" % (a.id, fmt(until)))
+    elif cur == a.id:
+        print("你（%s）已经是协调者，不用再换。当前情况：\n" % a.id)
+    else:
+        old, snap = coord_switch(c, a.id, prompt, " ".join(a.note or []), a.hours, a.where or "")
+        print("协调者：%s → %s%s\n- 换之前的总表快照：%s\n- 任期记录：%s" % (
+            old or "（空）", a.id, "，%g 小时后自动交回" % a.hours if a.hours else "，直到用户再换人", snap.as_posix(), (c / COORD_LOG).as_posix()))
+        who = client_name(a.id)
+        title = "协调者换成 %s 了" % who
+        body = lambda pushed: "\n".join(["# " + title, "", "- 原来：%s" % (old or "（空）"), "- 现在：%s%s" % (a.id, "，%g 小时后自动交回" % a.hours if a.hours else ""),
+                                         "- 依据，你的原话：「%s」" % clip(prompt, 500), "",
+                                         "如果你没说过这句话，在任意客户端里说一句让谁当协调者就能换掉。", "", "> 由 collab.py coord 自动写入。", ""])
+        try:
+            deliver_to_user(c, title, body, "%s。依据你的原话：「%s」。没说过就在任意客户端里换掉" % (title, clip(prompt, 120)), "coord-%s" % a.id)
+        except (OSError, SystemExit) as e:
+            print("警告：通知用户失败，你要当面告诉用户已经换人：%s" % e)
+        if a.id not in roster_ids(c):
+            print("提醒：PROJECT.md 名册里还没有 %s，你来补上" % a.id)
+        w = load_watchdog_cfg(c)[0].get("wake_coordinator") or {}
+        if w.get("enabled"):
+            print("提醒：巡检唤醒协调者用的还是 watchdog.json 里的平台 %s%s，要换成你这边的，请用户改" % (w.get("platform") or "（自定义命令）", "、ID %s" % w["agent"] if w.get("agent") else ""))
+        print("%s 的窗口如果还开着，告诉用户它不再是协调者了。\n" % client_name(old)) if old and old != a.id else None
+    print(COORD_POWERS.format(id=a.id))
+    print("\n# 接手清单\n\n" + coord_brief(c))
+    print("\n下一步：先跟用户说一声你已接手、有几件事在等他，再从上面第一件开始。")
+
+
+def cmd_coord_back(c, a):
+    cur, terms = coordinator_id(c), coord_terms(c)
+    if os.environ.get("COLLAB_RUN_ID"):
+        sys.exit("被拉起来干活的会话不能换协调者")
+    if not (a.prompt or a.id == cur):
+        sys.exit("要么是现任协调者自己交回（--id %s），要么写用户原话（--prompt）" % (cur or "<你的ID>"))
+    prev = next((x["id"] for x in reversed(terms) if x["id"] != cur), "")
+    if not prev:
+        sys.exit("没有前一任可以交回。让用户指定一个：`collab.py coord take --id <ID> --prompt \"用户原话\"`")
+    _, snap = coord_switch(c, prev, a.prompt or "%s 自己交回" % cur, " ".join(a.note or []))
+    print("协调者已交回：%s → %s\n- 快照：%s" % (cur, prev, snap.as_posix()))
+    title = "协调者交回 %s 了" % client_name(prev)
+    try:
+        deliver_to_user(c, title, lambda pushed: "# %s\n\n- 原来：%s\n- 现在：%s\n- 说明：%s\n\n> 由 collab.py coord 自动写入。\n" % (
+            title, cur, prev, " ".join(a.note or []) or "无"), title, "coord-%s" % prev)
+    except (OSError, SystemExit) as e:
+        print("警告：通知用户失败：%s" % e)
+
+
+def cmd_coord_status(c, a):
+    late = coord_expire(c)
+    if late:
+        print(late)
+    terms = coord_terms(c)
+    print("现在的协调者：%s" % (coord_seat_text(c)))
+    for x in terms[-6:]:
+        print("- 第 %s 任 %s | %s → %s%s" % (x["n"], x["id"], fmt(from_iso(x["start"])) if x.get("start") else "?", fmt(from_iso(x["end"])) if x.get("end") else "在任",
+                                          " | 「%s」" % clip(x["prompt"], 60) if x.get("prompt") else ""))
+    if a.brief:
+        print("\n" + coord_brief(c))
+
+
+def coord_seat_text(c):
+    cur, terms = coordinator_id(c), coord_terms(c)
+    x = terms[-1] if terms and terms[-1]["id"] == cur else {}
+    until = from_iso(x.get("until"))
+    return "%s（%s）%s" % (cur or "（没指定）", coord_table(c).get("平台与位置", "?"), "，到 %s 自动交回" % fmt(until) if until else "")
+
+
+def cmd_coord_check(c, a):
+    late = coord_expire(c)
+    if late:
+        print(late)
+    need_seat(c, a.id, "改总表或派正式任务")
+    print("%s 在任" % a.id)
+
+
+def coord_parser():
+    ap = argparse.ArgumentParser(prog="collab.py coord", description="协调者是一个位置，只由用户委托。不带子命令看谁在任")
+    sub = ap.add_subparsers(dest="verb", required=True)
+    p = sub.add_parser("status", help="谁在任、最近几任（--brief 另列没结的事）")
+    p.add_argument("--brief", action="store_true")
+    p = sub.add_parser("take", help="用户说了让你当协调者：上任，并打印接手清单")
+    p.add_argument("--id", required=True, help="你的 ID，如 manual-claude")
+    p.add_argument("--prompt", help="用户让你当协调者的原话（必填）")
+    p.add_argument("--prompt-file", help="原话在这个 UTF-8 文件里")
+    p.add_argument("--hours", type=float, help="用户说了时限才加，到点自动交回前一任；不加就一直到用户再换人")
+    p.add_argument("--where", help="平台与位置怎么写（默认按 ID 认客户端）")
+    p.add_argument("--note", nargs="+", help="说明")
+    p = sub.add_parser("back", help="交回前一任")
+    p.add_argument("--id", help="现任协调者自己交回时写自己的 ID")
+    p.add_argument("--prompt", help="用户原话")
+    p.add_argument("--note", nargs="+", help="交接说明")
+    p = sub.add_parser("check", help="核对自己是不是还在任（退出码 0 在任，1 不在）")
+    p.add_argument("--id", required=True)
+    return ap
+
+
+def cmd_coord(c, args):
+    a = coord_parser().parse_args(list(args.rest or []) or ["status"])
+    {"status": cmd_coord_status, "take": cmd_coord_take, "back": cmd_coord_back, "check": cmd_coord_check}[a.verb](c, a)
+
+
+# --- 正式任务：在任的协调者经脚本加锁写 TASKS.md ---
+
+def cmd_task_new(c, a):
+    need_seat(c, a.by, "建正式任务")
+    with FileLock(c / "TASKS.md"):
+        rows = md_table(read(c / "TASKS.md"))
+        tid = next_task_id(c)
+        vals = {"任务 ID": tid, "标题": " ".join(a.title), "负责人": a.owner or "待定", "状态": a.state, "前置": a.after or "无", "目标与交付物": a.goal or " ".join(a.title),
+                "范围与资源": a.scope or "未说明", "对外渠道发送人": a.comms or "无", "最近更新": fmt(now()), "备注": a.note or ""}
+        if a.after and rows and DEP_COL not in rows[0]:   # 老表没有「前置」一栏
+            vals["备注"] = (vals["备注"] + "；前置：" + a.after).strip("；")
+        append_task_row(c, vals)
+    print("已建 %s（负责人 %s，状态 %s）" % (tid, vals["负责人"], a.state))
+    print("派活：`collab.py launch %s <AgentID> --platform <平台> --as %s --background`" % (tid, a.by))
+
+
+def cmd_task_set(c, a):
+    need_seat(c, a.by, "改总表")
+    changes = {k: v for k, v in (("标题", a.title), ("负责人", a.owner), ("状态", a.state), (DEP_COL, a.after), ("目标与交付物", a.goal),
+                                 ("范围与资源", a.scope), ("对外渠道发送人", a.comms)) if v}
+    if not changes and not a.note:
+        sys.exit("没说要改什么（--owner / --state / --title / --goal / --scope / --after / --comms / --note）")
+    p = c / "TASKS.md"
+    with FileLock(p):
+        lines = read(p).splitlines()
+        head = next((i for i, l in enumerate(lines) if l.strip().startswith("|")), None)
+        cols = [x.strip() for x in lines[head].strip().strip("|").split("|")] if head is not None else []
+        at = next((i for i, l in enumerate(lines) if l.strip().startswith("|") and l.strip().strip("|").split("|")[0].strip() == a.id), None)
+        if at is None:
+            sys.exit("TASKS.md 里没有 %s" % a.id)
+        cells = [x.strip() for x in lines[at].strip()[1:].rstrip("|").split("|")]
+        if len(cells) != len(cols):
+            sys.exit("%s 这一行有 %d 格，表头是 %d 格（正文里可能有没转义的 |），脚本不敢改，请手工改这一行" % (a.id, len(cells), len(cols)))
+        row = dict(zip(cols, cells))
+        old = row_owners(row)
+        if a.state == "已交付" and a.by in (row_owners({"负责人": a.owner}) if a.owner else old) and not a.user_approved:
+            sys.exit("%s 是你自己做的，不能自己判通过。请用户验收，再加 --user-approved \"用户原话\"" % a.id)
+        if a.user_approved:
+            a.note = "；".join(x for x in (a.note, "用户验收：「%s」" % a.user_approved) if x)
+        miss = [k for k in changes if k not in cols]
+        if miss:
+            a.note = "；".join([x for x in (a.note,) if x] + ["%s：%s" % (k, changes[k]) for k in miss])
+        row.update({k: _cell(v) for k, v in changes.items() if k in cols})
+        if a.note and "备注" in cols:
+            row["备注"] = (row["备注"] + "；" + _cell(a.note)).strip("；") if row["备注"] not in _EMPTY_CELL else _cell(a.note)
+        if "最近更新" in cols:
+            row["最近更新"] = fmt(now())
+        lines[at] = "| " + " | ".join(row[k] for k in cols) + " |"
+        write_atomic(p, "\n".join(lines) + "\n")
+    for who in sorted(old - row_owners(row)) if a.owner else []:
+        if not re.fullmatch(r"[A-Za-z0-9][\w.-]*", who):
+            continue
+        box = c / "inbox" / who
+        box.mkdir(parents=True, exist_ok=True)
+        (box / ("%s-owner-%s.md" % (now().strftime("%Y%m%d-%H%M%S"), a.id))).write_text("\n".join([
+            "# %s 的负责人改成 %s 了" % (a.id, a.owner), "", "> 由 collab.py task 自动写入，协调者 %s 改的。" % a.by, "", "- 时间：%s" % fmt(now()), "- 说明：%s" % (a.note or "无"),
+            "- 需要对方做什么：把你进度里 %s 的状态改成「已移交 → %s」，写清接手第一步，然后停止这个任务。" % (a.id, a.owner), ""]), encoding="utf-8")
+    print("已改 %s：%s" % (a.id, "，".join(["%s=%s" % kv for kv in changes.items()] + (["备注加了一句"] if a.note else []))))
+
+
+def task_parser():
+    ap = argparse.ArgumentParser(prog="collab.py task", description="在任的协调者建、改正式任务（加锁写 TASKS.md）")
+    sub = ap.add_subparsers(dest="verb", required=True)
+    for verb, h in (("new", "建任务，编号自动往下排"), ("set", "改任务，只改给了的那几项")):
+        p = sub.add_parser(verb, help=h)
+        if verb == "new":
+            p.add_argument("title", nargs="+", help="标题")
+        else:
+            p.add_argument("id", help="任务 ID，如 T-003")
+            p.add_argument("--title")
+            p.add_argument("--user-approved", metavar="用户原话", help="你自己做的任务改成「已交付」时必填")
+        p.add_argument("--as", dest="by", required=True, metavar="你的ID", help="要是现任协调者")
+        p.add_argument("--owner", help="负责人 ID")
+        p.add_argument("--state", choices=TASK_STATES, default="待派" if verb == "new" else None)
+        p.add_argument("--goal", help="目标与交付物")
+        p.add_argument("--scope", help="范围与资源")
+        p.add_argument("--after", metavar="T-001、T-002", help="前置任务")
+        p.add_argument("--comms", help="对外渠道发送人")
+        p.add_argument("--note", help="备注" + ("" if verb == "new" else "（接在原来的后面）"))
+    return ap
+
+
+def cmd_task(c, args):
+    late = coord_expire(c)
+    if late:
+        print(late)
+    a = task_parser().parse_args(list(args.rest or []))
+    {"new": cmd_task_new, "set": cmd_task_set}[a.verb](c, a)
+
+
+def launch_seat_check(c, args):
+    """派正式任务要在任的协调者。换过协调者的项目必须报 ID（--as），免得被换下的那个窗口还在派。"""
+    env = os.environ.get("COLLAB_AGENT", "")
+    me = args.by or (env if not os.environ.get("COLLAB_WAKE") else "")
+    if me:
+        need_seat(c, me, "派正式任务（自己的任务要找帮手用 `collab.py delegate`）")
+    elif len(coord_terms(c)) > 1 and not os.environ.get("COLLAB_WAKE") and not args.dry_run:
+        sys.exit("这个项目换过协调者，现在是 %s。派正式任务要报自己的 ID：加 --as <你的ID>。不是协调者就用 `collab.py delegate` 给自己的任务找帮手" % coord_seat_text(c))
+
+
 # ---------- version ----------
 
 def file_sha(p):
@@ -5830,7 +6211,10 @@ def cmd_dispute_open(c, args):
          "run_id": args.run or os.environ.get("COLLAB_RUN_ID", ""), "entries": []}
     add_entry(c, d, agent, "open", reason, {"类型": DISPUTE_KINDS[args.kind], "建议做法": args.proposal,
                                             "相关运行": d["run_id"]})
-    if args.escalate:
+    if not sub and agent == d["coordinator"]:
+        save_dispute(c, d)
+        escalate(c, d, agent, "提出人就是现任协调者，不能自己裁自己的异议")
+    elif args.escalate:
         save_dispute(c, d)
         escalate(c, d, agent, "工作者认为涉及%s，直接请用户裁决" % DISPUTE_KINDS[args.kind])
     else:
@@ -5851,6 +6235,8 @@ def cmd_dispute_reply(c, args):
     act = args.action
     body = _text_arg(args)
     if act in COORD_ACTIONS:
+        if not is_sub(d.get("task")) and d["agent"] == (args.by or coordinator_id(c)):
+            sys.exit("%s 是你自己提的，不能自己裁。`collab.py dispute escalate %s` 交用户" % (d["id"], d["id"]))
         if d["state"] != D_WAIT_COORD:
             sys.exit("%s 现在是「%s」，不是等协调者回应的时候" % (d["id"], d["state"]))
         if not body:
@@ -6337,7 +6723,7 @@ SCAN_NOTIFY_TIMEOUT_S = 30
 SCAN_DETAIL_MAX = 800       # 3.6.1：汇总（{body}）里每条消息详情最多多少字；看板和 watch alerts 列表仍截 300
 SCAN_KEEP_CLOSED_DAYS = 7     # 已消失的消息记录留这么久再清掉
 SCAN_FAILED = ("failed", "timeout", "stalled", "launch_failed", "interrupted", "quota")
-SCAN_KIND_TEXT = {"sub-ready": "子任务结束", "sub-request": "代为拉起", "inbox": "收件箱", "run-dead": "运行已死", "run-orphan": "监督进程没了", "run-overdue": "超时未结束",
+SCAN_KIND_TEXT = {"coord": "协调者换人", "sub-ready": "子任务结束", "sub-request": "代为拉起", "inbox": "收件箱", "run-dead": "运行已死", "run-orphan": "监督进程没了", "run-overdue": "超时未结束",
                   "run": "运行失败", "stale": "进度停滞", "lock": "锁过期", "chain-lost": "看门狗失联",
                   "steer": "插话未确认", "retry": "已自动续跑", "retry-refused": "自动续跑被拒",
                   "retry-max": "自动续跑用完", "retry-stop": "不自动续跑", "config": "配置错误",
@@ -6914,6 +7300,9 @@ def watch_scan(c, dry=False, retry=True, notify=True, wake=True):
     if retry and not dry:
         events += scan_auto_retry(c, cfg, state, runs)
     events += scan_discussions(c)
+    late = "" if dry else coord_expire(c)
+    if late:
+        events.append(_ev("coord", "coord:" + iso(now()), late, "要换人就在任意客户端里说一声"))
     events += scan_requests(c, dry)
     events += scan_subs(c, dry)
     events += wake_scan_events(c, cfg, state, dry)
@@ -7775,7 +8164,7 @@ DS_OPEN = (DS_NEW, DS_RUNNING, DS_PAUSED)
 DS_NEED_USER = (DS_AGREED, DS_WAIT_USER)
 DISCUSS_SAFE = ("show", "list")   # 讨论里的 Agent（COLLAB_DISCUSS）能跑的 discuss 子命令
 # 讨论里的 Agent 不能跑的命令（防递归、防派活、防改共享状态）；status、runs、related、version、prompt 等只读命令照常
-DISCUSS_BLOCKED = ("launch", "retry", "followup", "ask", "abort", "verify", "lock", "unlock", "init", "dispute", "adhoc", "steer", "wake", "delegate",
+DISCUSS_BLOCKED = ("launch", "retry", "followup", "ask", "abort", "verify", "lock", "unlock", "init", "dispute", "adhoc", "steer", "wake", "delegate", "coord", "task",
                    "notify", "watch", "_supervise")
 
 DISCUSS_PROMPT = """你是 `{agent}`，在参加讨论 {id}「{title}」（项目 {project}，根目录 `{root}`）。成员：{members}。现在是第 {round}/{rounds} 轮{blind}。
@@ -8771,7 +9160,7 @@ def cmd_init(c, args):
         top = rel.parts[0] if rel.parts else ""
         skip = {n for n in names if n == "__pycache__"}
         if not rel.parts:
-            skip |= {n for n in names if n in ("launchers.json", WATCHDOG_FILE, "knowledge", "skills", "worktrees", ADHOC_FILE, SUB_FILE)
+            skip |= {n for n in names if n in ("launchers.json", WATCHDOG_FILE, "knowledge", "skills", "worktrees", ADHOC_FILE, SUB_FILE, COORD_LOG)
                      or n.endswith(".lock") or n.endswith(".tmp")}
         if top in KEEP_EMPTY:
             # 只带走 README 和 example，丢掉项目数据
@@ -8840,6 +9229,7 @@ def main():
     p = sub.add_parser("launch", help="按 launchers.json 拉起非交互会话并记账（不能自动拉起的平台提示改用 prompt）")
     p.add_argument("task")
     p.add_argument("agent")
+    p.add_argument("--as", dest="by", metavar="你的ID", help="派活的协调者 ID；换过协调者的项目必填，不在任就拒绝（3.12.0）")
     p.add_argument("--platform", required=True,
                    help="launchers.json 里的平台名，如 codex、opencode、claude、antigravity；也可以写账号组名（accounts），选组里第一个可用账号")
     p.add_argument("--ephemeral", action="store_true",
@@ -9004,6 +9394,10 @@ def main():
     p = sub.add_parser("delegate", help="负责人派子任务（3.11.0）：delegate T-003 --as codex --to claude \"目标\" --brief 说明.md；"
                                         "wait / show / list / done，`delegate -h` 看细节", add_help=False)
     p.add_argument("rest", nargs=argparse.REMAINDER)
+    p = sub.add_parser("coord", help="协调者这个位置（3.12.0）：谁在任；用户委托后 coord take --id <ID> --prompt \"用户原话\"；back 交回；check 核对", add_help=False)
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p = sub.add_parser("task", help="在任的协调者建、改正式任务（3.12.0）：task new \"标题\" --as X --owner Y；task set T-003 --as X --state 待验收", add_help=False)
+    p.add_argument("rest", nargs=argparse.REMAINDER)
     p = sub.add_parser("version", help="打印版本和哈希；--check 核对其他副本（文件或目录，目录会递归找 collab.py）")
     p.add_argument("--check", nargs="*", help="要核对的 collab.py 文件或目录")
     sub.add_parser("presets", help="列出各平台默认的模型和强度，以及能用 --preset 选的成组配置（3.10.0）")
@@ -9024,7 +9418,7 @@ def main():
         if argv[i].startswith("--collab="):
             i += 1
             continue
-        if argv[i] in ("adhoc", "steer", "ask", "discuss", "delegate"):
+        if argv[i] in ("adhoc", "steer", "ask", "discuss", "delegate", "coord", "task"):
             argv, rest = argv[:i + 1], argv[i + 1:]
         break
     args = ap.parse_args(argv)
@@ -9042,7 +9436,7 @@ def main():
     {"status": cmd_status, "prompt": cmd_prompt, "launch": cmd_launch, "runs": cmd_runs, "retry": cmd_retry, "followup": cmd_followup,
      "verify": cmd_verify, "lock": cmd_lock, "unlock": cmd_unlock, "init": cmd_init, "abort": cmd_abort,
      "version": cmd_version, "access": cmd_access, "presets": cmd_presets, "related": cmd_related, "deps": cmd_deps, "dispute": cmd_dispute, "watch": cmd_watch, "adhoc": cmd_adhoc,
-     "steer": cmd_steer, "wake": cmd_wake, "notify": cmd_notify, "ask": cmd_ask, "discuss": cmd_discuss, "delegate": cmd_delegate,
+     "steer": cmd_steer, "wake": cmd_wake, "notify": cmd_notify, "ask": cmd_ask, "discuss": cmd_discuss, "delegate": cmd_delegate, "coord": cmd_coord, "task": cmd_task,
      "_supervise": cmd_supervise}[args.cmd](c, args)
 
 

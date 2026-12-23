@@ -30,6 +30,7 @@ for _s in (sys.stdout, sys.stderr):
 SNIPPET_MARK = ".collab/AGENTS.md"
 ADHOC_MARK = "collab.py adhoc"
 DELEGATE_MARK = "collab.py delegate"
+COORD_MARK = "collab.py coord"
 
 
 def now_str():
@@ -83,11 +84,11 @@ def main():
             report.append("新建 %s" % name)
         else:
             old = target.read_text(encoding="utf-8", errors="replace")
-            lack = [m for m in (ADHOC_MARK, DELEGATE_MARK) if m not in old]
+            lack = [m for m in (ADHOC_MARK, DELEGATE_MARK, COORD_MARK) if m not in old]
             if SNIPPET_MARK in old and not lack:
                 report.append("%s 已含规则指引，未改动" % name)
             elif SNIPPET_MARK in old:
-                # 老项目只缺手动提问登记（3.4.0）或派子任务（3.11.0）那一段，只补缺的段落
+                # 老项目只缺手动提问登记（3.4.0）、派子任务（3.11.0）或当协调者（3.12.0）那一段，只补缺的段落
                 extra = "\n\n".join(p.strip() for p in text.split("\n\n") if any(m in p for m in lack))
                 if extra:
                     with target.open("a", encoding="utf-8") as f:
