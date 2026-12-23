@@ -26,6 +26,7 @@ CFG = {
         "codex": {"exe": [sys.executable], "args": ARGS, "default_effort": "xhigh"},
         "codex-b": {"extends": "codex"},
         "agy": {"exe": [sys.executable], "args": ARGS, "default_model": "neon-xhigh"},
+        "oc": {"exe": [sys.executable], "args": ARGS, "effort_requires_model": True, "default_model": "own", "default_effort": "max"},
         "other": {"exe": [sys.executable], "args": ARGS},
     },
 }
@@ -80,6 +81,13 @@ class Presets(unittest.TestCase):
         with self.assertRaises(SystemExit) as x:
             self.plan("codex", preset="nope")
         self.assertIn("有：strong", str(x.exception))
+
+    def test_effort_follows_model(self):
+        self.assertEqual(self.plan("oc")[:2], ("own", "max"))
+        self.assertEqual(self.plan("oc", effort="low")[:2], ("own", "low"))
+        self.assertEqual(self.plan("oc", model="m")[:2], ("m", ""))
+        self.assertEqual(self.plan("oc", model="m", effort="high")[:2], ("m", "high"))
+        self.assertEqual(self.plan("oc", preset="strong")[:2], ("own", "max"))
 
     def test_bad_key(self):
         self.write(dict(CFG, presets={"strong": {"codex": {"modle": "big"}}}))

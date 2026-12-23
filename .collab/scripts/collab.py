@@ -1556,7 +1556,11 @@ def prepare(c, args, prompt_override=None, suffix="", retry_of="", steer=True, p
     preset = getattr(args, "preset", None) or ""
     pre = preset_values(cfg, preset, args.platform)
     model = args.model or pre.get("model") or spec.get("default_model") or ""
-    effort = args.effort or pre.get("effort") or spec.get("default_effort") or ""
+    if spec.get("effort_requires_model") and (args.model or pre.get("model")):
+        # 强度跟着模型走的平台（opencode）：换了模型就不套别处定的强度，那个模型不一定有这一档
+        effort = args.effort or ("" if args.model else pre.get("effort")) or ""
+    else:
+        effort = args.effort or pre.get("effort") or spec.get("default_effort") or ""
     speed = getattr(args, "speed", None) or pre.get("speed") or spec.get("default_speed") or ""
     notes = pre_notes
     if preset and not pre:
