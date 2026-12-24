@@ -294,7 +294,8 @@ python .collab/scripts/collab.py adhoc archive              # 归档结束超过
 2. **提醒**：能归档的攒到 20 条，`status` 提醒一次；不自动归档。
 3. **会话**：登记和 `adhoc note` 时记下当前窗口的会话 ID 前 8 位（Claude Code 的 `CLAUDE_CODE_SESSION_ID`、Codex 的 `CODEX_THREAD_ID`，也可以自己设 `COLLAB_SESSION_ID`），`status` 和 `adhoc list` 会显示，并标出「本窗口」。客户端没给会话 ID 就不显示。
 4. **看板变短**：`status` 的「各 Agent 进度」里，结束了的临时任务只报条数。
-5. **少读一份**：COORDINATOR.md 只有在任的协调者要读，执行 Agent 开工前不用再读。
+5. **锁不会被改短**：`adhoc note` 顺带续期时，原来的有效期更长就不动，给了 `--hours` 才按给的改。以前记一句进展会把长锁改回 2 小时。
+6. **少读一份**：COORDINATOR.md 只有在任的协调者要读，执行 Agent 开工前不用再读。
 
 ## 平台启动方式参考
 

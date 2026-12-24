@@ -379,6 +379,19 @@ class AdhocTest(unittest.TestCase):
         self.ok("adhoc", "note", t, "没有会话 ID 的客户端来记一句")
         self.assertEqual(self.rows()[t]["会话"], "bbbbbbbb")
 
+    def test_note_extends_lock_but_never_shortens_it(self):
+        def left():
+            fl = collab.fields((self.c / "locks" / "gpu.md").read_text(encoding="utf-8"))
+            return (collab.parse_time(fl["到期"]) - collab.now()).total_seconds() / 3600
+        t = re.search(r"(M-\d{8}-\d{2})", self.ok("adhoc", "长时间占机器", "--id", "manual-claude", "--lock", "gpu", "--hours", "0.5")).group(1)
+        self.ok("adhoc", "note", t, "开始了")
+        self.assertAlmostEqual(left(), 2, delta=0.1)
+        self.ok("lock", "gpu", "--agent", "manual-claude", "--task", t, "--hours", "12")
+        self.ok("adhoc", "note", t, "还在跑")
+        self.assertAlmostEqual(left(), 12, delta=0.1)
+        self.ok("adhoc", "note", t, "快完了", "--hours", "1")
+        self.assertAlmostEqual(left(), 1, delta=0.1)
+
     def test_status_folds_finished_and_reminds_to_archive(self):
         done = [self.new("第 %d 件" % i) for i in range(3)]
         live = self.new("还在做的")

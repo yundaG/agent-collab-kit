@@ -3993,7 +3993,11 @@ def cmd_adhoc_note(c, args):
     adhoc_set(c, args.task, changes)
     progress_update(c, aid, args.task, sets=sets, log=" ".join(args.text) or "更新进度")
     for res in [x for x in (row.get("锁") or "").split("、") if x]:
-        acquire_lock(c, res, aid, args.task, args.hours, "手动提问 %s（续期）" % args.task)
+        fl = fields(read(lock_path(c, res)))
+        exp = parse_time(fl.get("到期", ""))
+        if args.hours is None and fl.get("持有者") == aid and exp and exp > now() + dt.timedelta(hours=2):
+            continue   # 没指定时长就只延长、不缩短：长任务单独拿的长锁，记一句进展不该把它改短（3.14.0）
+        acquire_lock(c, res, aid, args.task, args.hours or 2, "手动提问 %s（续期）" % args.task)
     print("已记下 %s 的进展%s" % (args.task, "，状态改为 " + args.state if args.state else ""))
 
 
@@ -4309,7 +4313,7 @@ def adhoc_parser():
     p.add_argument("--id", help="写谁的进度文件（默认账本里的负责人）")
     p.add_argument("--state", choices=ADHOC_ACTIVE, help="改状态")
     p.add_argument("--set", action="append", help="改进度段落里的字段，如 --set 已完成=xxx --set 踩过的坑=yyy")
-    p.add_argument("--hours", type=float, default=2)
+    p.add_argument("--hours", type=float, help="锁续期到几小时后（不给就保证至少还有 2 小时，原来更长的不动）")
     p = sub.add_parser("done", help="收尾：标记已完成（或 --abandon 放弃），释放 adhoc 拿的锁")
     p.add_argument("task")
     p.add_argument("--summary", help="结果一句话")
