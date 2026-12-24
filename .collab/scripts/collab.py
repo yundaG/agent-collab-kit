@@ -36,6 +36,7 @@
   python .collab/scripts/collab.py adhoc "<描述>" --id manual-codex [--prompt "用户原话" | --prompt-file F] [--scope 范围] [--lock 资源]
                                                           手动提问登记成临时任务 M-YYYYMMDD-NN（加锁写 TASKS-adhoc.md）
   python .collab/scripts/collab.py adhoc note|done|list|promote|setup ...   记进展、收尾、查看、协调者转正、名册加常驻 ID
+  python .collab/scripts/collab.py adhoc archive [--days 3] [--dry-run]   把结束几天的临时任务从总表和进度文件挪到 archive/
   python .collab/scripts/collab.py adhoc handover <编号> --to manual-claude [--note 交接说明]   做到一半换主负责人，进度和子任务一起转
   python .collab/scripts/collab.py discuss new "议题" --members codex@codex,claude@claude [--rounds 3] [--file 背景.md] [--run]
                                                           群聊讨论：第 1 轮背靠背各出方案，之后轮流发言，全员同意收尾，谈不拢交用户拍板
@@ -76,7 +77,7 @@ STALE_HOURS = 4
 ACTIVE_STATES = ("进行中", "阻塞", "有异议")
 LOCK_MARGIN_MIN = 15          # 工作区锁的有效期 = 超时 + 这么多分钟
 DEFAULT_TIMEOUT = 3600
-KIT_VERSION = "3.13.0"      # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
+KIT_VERSION = "3.14.0"      # 改 collab.py 行为时加版本号；version --check 用它和哈希核对各副本
 # Windows：后台监督进程是 DETACHED_PROCESS（没有控制台），它再拉起的控制台程序（agy、codex、git 等）
 # 会各自弹出新的控制台窗口。所有子进程都加 CREATE_NO_WINDOW 静默运行（3.1.1）。
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
@@ -560,6 +561,9 @@ def cmd_status(c, args):
     if recent_done:
         print("（另有 %d 条 24 小时内结束：%s；`adhoc list --all` 查看）" % (
             len(recent_done), "，".join("%s %s" % (r["任务 ID"], r.get("状态")) for r in recent_done[-5:])))
+    done_long = len(adhoc_archivable(c, ADHOC_KEEP_DAYS))
+    if done_long >= ADHOC_ARCHIVE_HINT:
+        warnings.append("有 %d 条临时任务结束超过 %d 天：`adhoc archive` 挪到 archive/，总表和进度文件短一些" % (done_long, ADHOC_KEEP_DAYS))
     for aid in sorted({r.get("负责人", "") for r in live} - roster):
         warnings.append("常驻 ID %s 在登记手动提问，但 PROJECT.md 名册里没有：`collab.py adhoc setup` 加进名册" % aid)
     if subs_left:
@@ -675,8 +679,12 @@ def cmd_status(c, args):
         if f.name.lower() == "readme.md":
             continue
         agent = f.stem
+        closed = 0
         for tid, title, fl in progress_sections(read(f)):
             st = first_state(fl.get("状态", ""))
+            if st in ("已完成", "放弃") and ADHOC_ID_RE.fullmatch(tid):   # 结束了的临时任务只计数（3.14.0）
+                closed += 1
+                continue
             t = parse_time(fl.get("更新时间", ""))
             real = alias.get(tid)
             if real in {s["id"] for s in subs if s["state"] in SUB_CLOSED}:
@@ -700,6 +708,8 @@ def cmd_status(c, args):
                     warnings.append("%s 的 %s 不在 TASKS.md，需协调者登记" % (agent, tid))
                 elif owner_of[real] and owner_of[real] != agent:
                     warnings.append("%s 的 %s（属 %s）仍是「%s」，但负责人已是 %s，应标「已移交」" % (agent, tid, real, st, owner_of[real]))
+        if closed:
+            print("- %s | 另有 %d 条临时任务已结束，不逐条列" % (agent, closed))
     for tid, v in verdicts.items():
         vt = from_iso((v or {}).get("time"))
         if vt and tid in latest_update and latest_update[tid] > vt:
@@ -3583,13 +3593,16 @@ def cmd_watch_adopt(c, args):
 ADHOC_FILE = "TASKS-adhoc.md"
 ADHOC_ID_RE = re.compile(r"M-[0-9]{8}-[0-9]{2,3}")
 ADHOC_COLS = ("任务 ID", "标题", "负责人", "状态", "目标与交付物", "范围与资源", "提示词", "产物", "锁",
-              "登记时间", "最近更新", "备注")
+              "登记时间", "最近更新", "备注", "会话")   # 「会话」3.14.0 加：同一常驻 ID 开几个窗口时，看得出是哪个窗口在做
 ADHOC_ACTIVE = ("进行中", "阻塞")
 ADHOC_FINAL = ("已完成", "放弃", "已转正")
 ADHOC_RESIDENTS = (("manual-codex", "Codex"), ("manual-claude", "Claude Code / Claude 桌面端"),
                    ("manual-opencode", "opencode"), ("manual-agy", "Antigravity"))
 ADHOC_PROMPT_MAX = 20000      # 用户原话超过这么多字只存开头，另注明已截断
 ADHOC_LOCKED_EXIT = 4         # 要用的资源被别人锁着时 adhoc 的退出码
+ADHOC_KEEP_DAYS = 3           # adhoc archive 默认留最近几天结束的
+ADHOC_ARCHIVE_HINT = 20       # 能归档的攒到这么多条，status 才提醒
+SESSION_ENVS = ("COLLAB_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")   # 依次取第一个有值的；都没有就不记
 FILE_LOCK_WAIT_S = 60         # 等账本文件锁最多这么久
 FILE_LOCK_STALE_S = 30        # 文件锁超过这么久没释放就当持有进程已死（正常持有只有几毫秒）
 ADHOC_HEADER = """# 临时任务（手动提问）
@@ -3701,6 +3714,17 @@ def adhoc_save(c, rows):
     for r in rows:
         out.append("| " + " | ".join(_cell(r.get(k, "")) for k in ADHOC_COLS) + " |")
     write_atomic(adhoc_path(c), "\n".join(out) + "\n")
+
+
+def adhoc_archive_rows(c):
+    """归档过的临时任务（archive/TASKS-adhoc-YYYYMM.md），按月份顺序。"""
+    return [r for f in sorted((c / "archive").glob("TASKS-adhoc-*.md")) for r in md_table(read(f))
+            if ADHOC_ID_RE.fullmatch(r.get("任务 ID", ""))]
+
+
+def session_mark():
+    """当前窗口的会话 ID 前 8 位；认不出来返回空串。"""
+    return next((v[:8] for v in (re.sub(r"[^0-9A-Za-z-]", "", os.environ.get(k, "")) for k in SESSION_ENVS) if v), "")
 
 
 def next_adhoc_id(rows, day):
@@ -3850,13 +3874,13 @@ def cmd_adhoc_new(c, args):
     t = now()
     with FileLock(adhoc_path(c)):
         rows = adhoc_rows(c)
-        tid = next_adhoc_id(rows, t.strftime("%Y%m%d"))
+        tid = next_adhoc_id(rows + adhoc_archive_rows(c), t.strftime("%Y%m%d"))   # 归档过的编号不再用
         notes = ["手动提问"] + (["只读"] if args.readonly else []) + \
                 (["用户坚持在锁被占时做：" + "；".join(block)] if block else [])
         row = {"任务 ID": tid, "标题": desc if len(desc) <= 40 else desc[:40] + "…", "负责人": aid, "状态": "进行中",
                "目标与交付物": desc, "范围与资源": args.scope or "未说明",
                "提示词": "dispatch/%s-%s.md" % (tid, aid), "产物": "results/%s/%s/" % (tid, aid),
-               "锁": "、".join(wanted), "登记时间": fmt(t), "最近更新": fmt(t), "备注": "；".join(notes)}
+               "锁": "、".join(wanted), "登记时间": fmt(t), "最近更新": fmt(t), "备注": "；".join(notes), "会话": session_mark()}
         rows.append(row)
         adhoc_save(c, rows)
     taken = []
@@ -3911,8 +3935,8 @@ def cmd_adhoc_new(c, args):
     if info:
         print("当前有这些锁，动到对应资源前先停下问用户：\n" + "\n".join("- " + i for i in info))
     if others:
-        print("别的客户端正在手动做（范围重叠先告诉用户）：\n" + "\n".join(
-            "- %s %s（%s，范围 %s）" % (r["任务 ID"], r.get("标题", ""), r.get("负责人", ""), r.get("范围与资源", ""))
+        print("别的客户端或窗口正在手动做（范围重叠先告诉用户）：\n" + "\n".join(
+            "- %s %s（%s%s，范围 %s）" % (r["任务 ID"], r.get("标题", ""), r.get("负责人", ""), session_text(r), r.get("范围与资源", ""))
             for r in others))
     if rel:
         print("可能相关的正式任务：\n" + "\n".join(rel))
@@ -3934,6 +3958,8 @@ def adhoc_set(c, tid, changes):
 
 def _need_row(c, tid):
     row = adhoc_row(c, tid)
+    if not row and any(r["任务 ID"] == tid for r in adhoc_archive_rows(c)):
+        sys.exit("%s 早就结束，已归档到 archive/；要接着做就重新登记，写明参考 %s" % (tid, tid))
     if not row:
         sys.exit("%s 里没有 %s（`collab.py adhoc list --all` 查看）" % (ADHOC_FILE, tid))
     if row.get("状态") == "已转正":
@@ -3962,6 +3988,8 @@ def cmd_adhoc_note(c, args):
         changes["状态"] = args.state
         sets["状态"] = args.state
     sets["更新时间"] = fmt(now())
+    if session_mark():   # 换了个窗口接着做，就记成新窗口
+        changes["会话"] = session_mark()
     adhoc_set(c, args.task, changes)
     progress_update(c, aid, args.task, sets=sets, log=" ".join(args.text) or "更新进度")
     for res in [x for x in (row.get("锁") or "").split("、") if x]:
@@ -3995,19 +4023,94 @@ def cmd_adhoc_done(c, args):
               % "\n".join(sub_line(s) for s in left))
 
 
+def session_text(r):
+    mark = (r.get("会话") or "").strip()
+    return "" if not mark else " 会话 %s%s" % (mark, "（本窗口）" if mark == session_mark() else "")
+
+
 def adhoc_line(r):
     t = parse_time(r.get("最近更新", ""))
-    return "- %s | %s | %s | %s | 范围 %s | 更新于 %s" % (
-        r["任务 ID"], r.get("标题", ""), r.get("负责人", ""), r.get("状态", ""), r.get("范围与资源", ""), age_text(t))
+    return "- %s | %s | %s%s | %s | 范围 %s | 更新于 %s" % (
+        r["任务 ID"], r.get("标题", ""), r.get("负责人", ""), session_text(r), r.get("状态", ""), r.get("范围与资源", ""), age_text(t))
 
 
 def cmd_adhoc_list(c, args):
-    rows = adhoc_rows(c)
+    rows = (adhoc_archive_rows(c) if args.all else []) + adhoc_rows(c)
     if not args.all:
         rows = [r for r in rows if r.get("状态") in ADHOC_ACTIVE]
     if args.id:
         rows = [r for r in rows if r.get("负责人") == args.id]
     print("\n".join(adhoc_line(r) for r in rows) if rows else "（没有%s临时任务）" % ("" if args.all else "进行中的"))
+
+
+def adhoc_archivable(c, days):
+    """结束超过 days 天、子任务也都收尾了的临时任务。「已转正」的留着：总表里的正式任务还指着它。"""
+    cut = now() - dt.timedelta(days=days)
+    busy = {s["id"].split("-S")[0] for s in all_subs(c) if s["state"] not in SUB_CLOSED}
+    return [r for r in adhoc_rows(c) if r.get("状态") in ("已完成", "放弃") and r["任务 ID"] not in busy
+            and (parse_time(r.get("最近更新", "")) or now()) < cut]
+
+
+def _archive_progress(c, p, ids):
+    """把进度文件里这些任务的段落和日志行挪到 archive/progress-<ID>-YYYYMM.md，返回挪走的段落数。先写归档再改原文件。"""
+    with FileLock(p):
+        text = read(p)
+        moved = {}   # 月份 -> ([段落], [日志行])
+        for tid in ids:
+            span = _section_span(text, tid)
+            if span:
+                moved.setdefault(tid[2:8], ([], []))[0].append(text[span[0]:span[1]].strip("\n"))
+                text = text[:span[0]] + text[span[1]:]
+        m = re.search(r"^## +日志.*$", text, re.M)
+        keep = []
+        for line in text[m.end():].splitlines(True) if m else []:
+            hit = re.match(r"- \d{4}-\d\d-\d\d \d\d:\d\d(?: [+-]\d\d:\d\d)? (M-\d{8}-\d{2,3})(?![\w-])", line)
+            if hit and hit.group(1) in ids:
+                moved.setdefault(hit.group(1)[2:8], ([], []))[1].append(line.rstrip("\r\n"))
+            else:
+                keep.append(line)
+        if not moved:
+            return 0
+        for month, (secs, logs) in sorted(moved.items()):
+            q = c / "archive" / ("progress-%s-%s.md" % (p.stem, month))
+            old = read(q) or "# %s 在 %s 的归档进度\n\n由 `collab.py adhoc archive` 写入，只读。\n\n## 日志\n" % (p.stem, month)
+            at = re.search(r"^## +日志", old, re.M).start()
+            head, tail_ = old[:at], old[at:].rstrip("\n")
+            head += "".join(x + "\n\n" for x in secs if x not in head)   # 上次归档到一半断了再跑，不重复
+            seen = set(tail_.splitlines())
+            write_atomic(q, head + tail_ + "\n" + "".join(x + "\n" for x in logs if x not in seen))
+        write_atomic(p, (text[:m.end()] if m else text) + "".join(keep))
+        return sum(len(x[0]) for x in moved.values())
+
+
+def cmd_adhoc_archive(c, args):
+    """3.14.0：结束几天的临时任务挪到 archive/，总表和进度文件只留最近的。产物、提示词不动，编号不回收。"""
+    if args.days < 0:
+        sys.exit("--days 不能是负数")
+    if args.dry_run:
+        rows = adhoc_archivable(c, args.days)
+        print("\n".join(adhoc_line(r) for r in rows) if rows else "（没有）")
+        print("会归档 %d 条（结束超过 %g 天的），没有改动任何文件" % (len(rows), args.days))
+        return
+    (c / "archive").mkdir(exist_ok=True)
+    with FileLock(adhoc_path(c)):
+        rows = adhoc_archivable(c, args.days)
+        ids = [r["任务 ID"] for r in rows]
+        n = 0
+        for p in sorted((c / "progress").glob("*.md")) if ids else []:
+            if p.name.lower() != "readme.md":
+                n += _archive_progress(c, p, ids)
+        for month in sorted({i[2:8] for i in ids}):
+            q = c / "archive" / ("TASKS-adhoc-%s.md" % month)
+            have = {r["任务 ID"]: r for r in md_table(read(q))}
+            have.update({r["任务 ID"]: r for r in rows if r["任务 ID"][2:8] == month})
+            out = ["# %s 归档的临时任务" % month, "", "由 `collab.py adhoc archive` 写入，只读。进度在同目录 `progress-<常驻ID>-%s.md`，产物和提示词没有移动。" % month, "",
+                   "| " + " | ".join(ADHOC_COLS) + " |", "|" + " --- |" * len(ADHOC_COLS)]
+            out += ["| " + " | ".join(_cell(have[i].get(k, "")) for k in ADHOC_COLS) + " |" for i in sorted(have)]
+            write_atomic(q, "\n".join(out) + "\n")
+        if ids:
+            adhoc_save(c, [r for r in adhoc_rows(c) if r["任务 ID"] not in ids])
+    print("已归档 %d 条临时任务、%d 段进度到 %s；产物和提示词没有移动，`adhoc list --all` 仍能列出" % (len(ids), n, c / "archive"))
 
 
 def next_task_id(c):
@@ -4180,7 +4283,7 @@ def cmd_adhoc_setup(c, args):
     print("已在 PROJECT.md 名册加上：%s" % "、".join(i for i, _ in ids if i not in have))
 
 
-ADHOC_VERBS = ("new", "note", "done", "list", "handover", "promote", "setup")
+ADHOC_VERBS = ("new", "note", "done", "list", "handover", "promote", "setup", "archive")
 
 
 def adhoc_parser():
@@ -4229,6 +4332,9 @@ def adhoc_parser():
     p.add_argument("--note", help="写进 TASKS.md 备注")
     p = sub.add_parser("setup", help="协调者：把常驻 ID manual-codex/claude/opencode/agy 加进 PROJECT.md 名册")
     p.add_argument("--extra", nargs="*", help="再加几个常驻 ID，如 manual-cursor")
+    p = sub.add_parser("archive", help="把结束几天的临时任务从总表和进度文件挪到 archive/（3.14.0）")
+    p.add_argument("--days", type=float, default=ADHOC_KEEP_DAYS, help="结束超过几天的才归档（默认 %d）" % ADHOC_KEEP_DAYS)
+    p.add_argument("--dry-run", action="store_true", help="只列出会归档哪些")
     return ap
 
 
@@ -4238,7 +4344,7 @@ def cmd_adhoc(c, args):
         rest.insert(0, "new")
     a = adhoc_parser().parse_args(rest)
     {"new": cmd_adhoc_new, "note": cmd_adhoc_note, "done": cmd_adhoc_done, "list": cmd_adhoc_list,
-     "handover": cmd_adhoc_handover, "promote": cmd_adhoc_promote, "setup": cmd_adhoc_setup}[a.verb](c, a)
+     "handover": cmd_adhoc_handover, "promote": cmd_adhoc_promote, "setup": cmd_adhoc_setup, "archive": cmd_adhoc_archive}[a.verb](c, a)
 
 
 def adhoc_launch_warning(c, plan):
@@ -9409,7 +9515,7 @@ def cmd_init(c, args):
         top = rel.parts[0] if rel.parts else ""
         skip = {n for n in names if n == "__pycache__"}
         if not rel.parts:
-            skip |= {n for n in names if n in ("launchers.json", WATCHDOG_FILE, "knowledge", "skills", "worktrees", ADHOC_FILE, SUB_FILE, COORD_LOG)
+            skip |= {n for n in names if n in ("launchers.json", WATCHDOG_FILE, "knowledge", "skills", "worktrees", "archive", ADHOC_FILE, SUB_FILE, COORD_LOG)
                      or n.endswith(".lock") or n.endswith(".tmp")}
         if top in KEEP_EMPTY:
             # 只带走 README 和 example，丢掉项目数据

@@ -281,6 +281,21 @@ python .collab/scripts/collab.py wake off
 
 原来写死平台的配置照旧能用，想改成跟着走就 `wake on --follow --prompt "用户原话"`。
 
+### v3.14：临时任务归档，看得出是哪个窗口在做
+
+手动请求登记得多了，`TASKS-adhoc.md` 和常驻 ID 的进度文件只增不减，`status` 也跟着变长，每个 Agent 开工都要读一遍。现在：
+
+```
+python .collab/scripts/collab.py adhoc archive --dry-run    # 看会归档哪些
+python .collab/scripts/collab.py adhoc archive              # 归档结束超过 3 天的，--days 改天数
+```
+
+1. **归档**：结束超过 3 天、子任务也收尾了的临时任务，从总表和进度文件挪到 `archive/TASKS-adhoc-YYYYMM.md`、`archive/progress-<常驻ID>-YYYYMM.md`。产物和提示词不动，编号不回收，`adhoc list --all` 仍能列出。「已转正」的不归档。中途断了再跑一次，不会丢也不会重复。
+2. **提醒**：能归档的攒到 20 条，`status` 提醒一次；不自动归档。
+3. **会话**：登记和 `adhoc note` 时记下当前窗口的会话 ID 前 8 位（Claude Code 的 `CLAUDE_CODE_SESSION_ID`、Codex 的 `CODEX_THREAD_ID`，也可以自己设 `COLLAB_SESSION_ID`），`status` 和 `adhoc list` 会显示，并标出「本窗口」。客户端没给会话 ID 就不显示。
+4. **看板变短**：`status` 的「各 Agent 进度」里，结束了的临时任务只报条数。
+5. **少读一份**：COORDINATOR.md 只有在任的协调者要读，执行 Agent 开工前不用再读。
+
 ## 平台启动方式参考
 
 以各自版本的 `--help` 为准，装好后先实测一次。把 `.collab/launchers.example.json` 复制为 `.collab/launchers.json`，改好 exe 路径，然后：

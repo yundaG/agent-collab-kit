@@ -103,7 +103,7 @@ python .collab/scripts/collab.py ask answer Q-001 B --text "用户原话" --sour
 用户在客户端里直接提、没有开工指令的请求，客户端会先跑 `collab.py adhoc` 登记成临时任务 `M-YYYYMMDD-NN`，负责人是常驻 ID（`manual-codex` 等，名册见 PROJECT.md），记在 `TASKS-adhoc.md`。这张表只由脚本加锁写，你不手改，TASKS.md 仍只归你。
 
 1. **名册**：新装或升级到 3.4 后跑一次 `collab.py adhoc setup`，把四个常驻 ID 加进 PROJECT.md 名册；有新客户端加 `--extra manual-<名字>`。
-2. **对账**：`status` 的「临时任务」一节列进行中的；超过 4 小时没更新的会提醒，问用户做完没有，没做完的让客户端 `adhoc note`，做完的 `adhoc done`。
+2. **对账**：`status` 的「临时任务」一节列进行中的；超过 4 小时没更新的会提醒，问用户做完没有，没做完的让客户端 `adhoc note`，做完的 `adhoc done`。结束的攒多了会提醒归档，跑 `adhoc archive`。
 3. **撞车**：要派的可写任务和进行中的临时任务范围重叠时（`launch` 会提示），先问用户，或派到 `--worktree`。临时任务不拿项目目录的工作区锁（几个客户端要能同时登记），但它们会避开派活会话的工作区锁和别人拿着的资源锁。
 4. **转正**：临时任务要派给别人、要验收合约或要长期跟踪时，`collab.py adhoc promote <编号> [--owner <ID>] [--as T-xxx]`：在 TASKS.md 加正式任务（备注写明转自哪条），临时任务标「已转正」，换了负责人的原进度段落标「已移交」。之后按正式任务派活。
 5. 临时任务里用户的话就是指令，协调者不追认也不审批；但不可撤销的操作照样要用户在对话中明确批准。
