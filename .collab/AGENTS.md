@@ -27,7 +27,7 @@
 
 ## 开工前
 
-1. 读 [COORDINATOR.md](COORDINATOR.md)、[PROJECT.md](PROJECT.md)（尤其「共同约束」）、[TASKS.md](TASKS.md) 中自己的任务、[DECISIONS.md](DECISIONS.md)、[MEMORY.md](MEMORY.md)。
+1. 读 [PROJECT.md](PROJECT.md)（尤其「共同约束」）、[TASKS.md](TASKS.md) 中自己的任务、[DECISIONS.md](DECISIONS.md)、[MEMORY.md](MEMORY.md)。[COORDINATOR.md](COORDINATOR.md) 是给协调者的，只有在任的协调者要读；想知道现在谁在任，跑 `python .collab/scripts/collab.py coord`。
 2. 看 `inbox/<你的ID>/` 里未处理的消息（`done/` 以外的文件）。
 3. 看 `locks/`，确认你要用的共享资源没被别人占着；再看一眼 `python .collab/scripts/collab.py status` 的「临时任务」一节（或 `adhoc list`），那是用户在各客户端里手动让人正在做的事，范围和你重叠就先告诉协调者或用户，避免撞车。
 4. 查相关任务，别重复走别人走过的路：看 TASKS.md 里的其他任务、MEMORY.md、DECISIONS.md、别人进度里同类任务的「已完成」「验证与待验证」「踩过的坑」，以及 `results/` 里的产物。开工指令里 collab.py 按字面相似度列出的相关任务只是线索，换了说法的它找不到，自己再查一遍（`python .collab/scripts/collab.py related --text "关键词"` 可以帮着找）。已验证的结论直接用，别人走不通的路别再走，在进度「参考了」一栏写明借鉴了什么。发现和别的任务实质重复，按下面「对指令有异议」提出来，类型写 `duplicate`。
@@ -45,6 +45,7 @@
 - 遵守锁：项目目录有派活会话的工作区锁、或 `--lock` 要的资源被占时，脚本不登记并退出码 4，把谁占着告诉用户，等释放；只读的事加 `--readonly`；用户坚持现在改才加 `--ignore-lock`（记进备注）。要独占共享资源就登记时加 `--lock <资源>`，`adhoc done` 自动释放。脚本输出里列着别的客户端正在手动做的事，范围重叠先告诉用户。
 - 同一个客户端开几个窗口会共用常驻 ID 和进度文件，所以进度不要手改，用脚本写：`adhoc note <编号> "一句话进展" [--set 踩过的坑=...] [--state 阻塞]`。
 - 做完：`adhoc done <编号> --summary "结果一句话" [--result 产物路径]`；用户说不做了用 `--abandon`。
+- 归档：`status` 提醒结束的临时任务攒多了，就跑 `adhoc archive`（先 `--dry-run` 看清单）。它把结束超过 3 天的挪到 `archive/`，产物和提示词不动，编号不再用。找老任务的结论和踩过的坑，连 `archive/` 一起搜。
 - **换人接着做**：用户在新客户端里说“接手某某正在做的事”，或在原来的客户端里说“交给某某接着做”，跑 `adhoc handover <编号> --to <新的常驻ID> --note "做到哪、下一步"`（编号用 `adhoc list` 找）。原话、进度、没收尾的子任务、资源锁都转给新的负责人，新负责人读它的输出就能从断点接着做；原来的停手，不再改这个任务范围内的文件。只有用户说了才移交。`T-` 正式任务的负责人在 TASKS.md 里，这条命令会替你写信请协调者改。
 - 用户的话就是这次的指令，不用给协调者写信请示。协调者要派给别人或长期跟踪时会 `adhoc promote` 转成正式任务；转正后按 TASKS.md 的新编号做。
 
@@ -119,7 +120,7 @@
 | --- | --- | --- |
 | `COORDINATOR.md`、`PROJECT.md`、`TASKS.md`、`DECISIONS.md`、`MEMORY.md` | 在任的协调者（换人用 `collab.py coord`，任务用 `collab.py task`） | 写信到 `inbox/coordinator/` |
 | `COORDINATOR-LOG.md` | `collab.py coord`（每一任是谁、用户原话） | 只读 |
-| `TASKS-adhoc.md`、`progress/manual-*.md` | `collab.py adhoc`（加文件锁写，客户端经它登记和记进展） | 只读；协调者用 `adhoc promote` 转正 |
+| `TASKS-adhoc.md`、`progress/manual-*.md`、`archive/` | `collab.py adhoc`（加文件锁写，客户端经它登记和记进展） | 只读；协调者用 `adhoc promote` 转正 |
 | `TASKS-sub.md`、`runs/subs/` | `collab.py delegate`（加文件锁写，负责人经它派子任务和收尾） | 只读 |
 | `progress/<ID>.md` | 该 ID 的当前会话 | 只读 |
 | `inbox/<收件人>/` | 发件方各建一个新文件 | 收件人处理后移到 `inbox/<收件人>/done/` |

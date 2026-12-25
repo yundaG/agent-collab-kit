@@ -57,7 +57,8 @@ class AdhocTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def cli(self, *a, env_extra=None, stdin=None):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("COLLAB_") and k != "CLAUDECODE"}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("COLLAB_")
+               and k not in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")}
         env["PYTHONIOENCODING"] = "utf-8"
         env.update(env_extra or {})
         r = subprocess.run([sys.executable, str(SCRIPT), "--collab", str(self.c)] + list(a),
@@ -285,6 +286,140 @@ class AdhocTest(unittest.TestCase):
         rc, out = self.cli("prompt", re.search(r"(M-\d{8}-\d{2})", self.ok("adhoc", "list")).group(1), "codex")
         self.assertNotEqual(rc, 0)
         self.assertIn("promote", out)
+
+    # ---- 3.14.0：归档和会话 ----
+    def new(self, desc, aid="manual-codex", **kw):
+        return re.search(r"(M-\d{8}-\d{2})", self.ok("adhoc", desc, "--id", aid, **kw)).group(1)
+
+    def age(self, tid, days):
+        """把一条的「最近更新」改成 days 天前。"""
+        rows = collab.adhoc_rows(self.c)
+        for r in rows:
+            if r["任务 ID"] == tid:
+                r["最近更新"] = collab.fmt(collab.now() - collab.dt.timedelta(days=days))
+        collab.adhoc_save(self.c, rows)
+
+    def test_archive_moves_old_finished_tasks_and_keeps_the_rest(self):
+        old, fresh, live, other = self.new("老的"), self.new("刚做完的"), self.new("还在做的"), self.new("别人的老任务", "manual-claude")
+        self.ok("adhoc", "note", old, "老任务的进展", "--set", "踩过的坑=路径里有空格")
+        for t in (old, fresh, other):
+            self.ok("adhoc", "done", t, "--summary", "%s 的结论" % t)
+        self.ok("adhoc", "note", live, "提到 %s 但不是它的日志" % old)
+        self.age(old, 5), self.age(other, 5), self.age(live, 9)
+        before = {f: f.read_bytes() for f in self.c.rglob("*") if f.is_file()}
+        out = self.ok("adhoc", "archive", "--dry-run")
+        self.assertIn(old, out)
+        self.assertNotIn(fresh, out)
+        self.assertEqual(before, {f: f.read_bytes() for f in self.c.rglob("*") if f.is_file()})
+        self.assertIn("已归档 2 条临时任务、2 段进度", self.ok("adhoc", "archive"))
+        self.assertEqual(set(self.rows()), {fresh, live})
+        month = old[2:8]
+        gone = (self.c / "archive" / ("progress-manual-codex-%s.md" % month)).read_text(encoding="utf-8")
+        for x in ("踩过的坑：路径里有空格", "老任务的进展", "%s 的结论" % old):
+            self.assertIn(x, gone)
+            self.assertNotIn(x, self.progress("manual-codex"))
+        self.assertIn("提到 %s 但不是它的日志" % old, self.progress("manual-codex"))
+        self.assertEqual(self.section_state("manual-codex", fresh), "已完成")
+        self.assertEqual(self.section_state("manual-codex", live), "进行中")
+        self.assertTrue((self.c / "dispatch" / ("%s-manual-codex.md" % old)).exists())
+        self.assertTrue((self.c / "results" / old / "manual-codex").is_dir())
+        listed = self.ok("adhoc", "list", "--all")
+        for t in (old, fresh, live, other):
+            self.assertEqual(listed.count("- %s " % t), 1)
+        rc, out = self.cli("adhoc", "note", old, "再写一句")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("归档", out)
+
+    def test_archive_never_reuses_ids_and_can_be_repeated(self):
+        a = self.new("一")
+        self.ok("adhoc", "done", a)
+        self.age(a, 1)
+        self.ok("adhoc", "archive", "--days", "0")
+        b = self.new("二")
+        self.assertEqual(int(b[-2:]), int(a[-2:]) + 1)
+        # 模拟归档写完、原表还没改就断了：同一条在两边都有，再跑一次不重复
+        row = next(r for r in collab.adhoc_archive_rows(self.c) if r["任务 ID"] == a)
+        collab.adhoc_save(self.c, [row] + collab.adhoc_rows(self.c))
+        self.ok("adhoc", "archive", "--days", "0")
+        self.assertEqual([r["任务 ID"] for r in collab.adhoc_archive_rows(self.c)], [a])
+        self.assertEqual(set(self.rows()), {b})
+        self.assertIn("已归档 0 条", self.ok("adhoc", "archive"))
+
+    def test_archive_skips_promoted_and_tasks_with_open_subtasks(self):
+        a, b = self.new("转正的"), self.new("子任务没收尾的")
+        self.ok("adhoc", "promote", a)
+        self.ok("adhoc", "done", b)
+        self.age(a, 9), self.age(b, 9)
+        real = collab.all_subs
+        collab.all_subs = lambda c, parent=None: [{"id": b + "-S1", "state": "进行中"}]
+        try:
+            self.assertEqual(collab.adhoc_archivable(self.c, 3), [])
+        finally:
+            collab.all_subs = real
+        self.assertEqual([r["任务 ID"] for r in collab.adhoc_archivable(self.c, 3)], [b])
+
+    def test_archive_reads_ledger_without_session_column(self):
+        a = self.new("旧格式")
+        p = self.c / collab.ADHOC_FILE
+        lines = [re.sub(r" [^|]*\|$", "", l) if l.startswith("|") else l for l in p.read_text(encoding="utf-8").splitlines()]
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.assertNotIn("会话", self.rows()[a])
+        self.ok("adhoc", "done", a)
+        self.assertEqual(self.rows()[a]["会话"], "")
+
+    def test_session_mark_tells_windows_apart(self):
+        one, two = {"CLAUDE_CODE_SESSION_ID": "aaaaaaaa-1111"}, {"CLAUDE_CODE_SESSION_ID": "bbbbbbbb-2222"}
+        t = self.new("甲窗口的事", "manual-claude", env_extra=one)
+        self.assertEqual(self.rows()[t]["会话"], "aaaaaaaa")
+        self.assertIn("会话 aaaaaaaa（本窗口）", self.ok("adhoc", "list", env_extra=one))
+        out = self.ok("adhoc", "乙窗口的事", "--id", "manual-claude", env_extra=two)
+        self.assertIn("会话 aaaaaaaa，范围", out)
+        self.ok("adhoc", "note", t, "换到乙窗口接着做", env_extra=two)
+        self.assertEqual(self.rows()[t]["会话"], "bbbbbbbb")
+        self.ok("adhoc", "note", t, "没有会话 ID 的客户端来记一句")
+        self.assertEqual(self.rows()[t]["会话"], "bbbbbbbb")
+
+    def test_note_extends_lock_but_never_shortens_it(self):
+        def left():
+            fl = collab.fields((self.c / "locks" / "gpu.md").read_text(encoding="utf-8"))
+            return (collab.parse_time(fl["到期"]) - collab.now()).total_seconds() / 3600
+        t = re.search(r"(M-\d{8}-\d{2})", self.ok("adhoc", "长时间占机器", "--id", "manual-claude", "--lock", "gpu", "--hours", "0.5")).group(1)
+        self.ok("adhoc", "note", t, "开始了")
+        self.assertAlmostEqual(left(), 2, delta=0.1)
+        self.ok("lock", "gpu", "--agent", "manual-claude", "--task", t, "--hours", "12")
+        self.ok("adhoc", "note", t, "还在跑")
+        self.assertAlmostEqual(left(), 12, delta=0.1)
+        self.ok("adhoc", "note", t, "快完了", "--hours", "1")
+        self.assertAlmostEqual(left(), 1, delta=0.1)
+
+    def test_status_folds_finished_and_reminds_to_archive(self):
+        done = [self.new("第 %d 件" % i) for i in range(3)]
+        live = self.new("还在做的")
+        for t in done:
+            self.ok("adhoc", "done", t)
+        board = self.ok("status").split("## 各 Agent 进度")[1]
+        self.assertIn("manual-codex | 另有 3 条临时任务已结束", board)
+        self.assertIn(live, board)
+        self.assertNotIn("manual-codex | %s" % done[0], board)
+        self.assertNotIn("adhoc archive", board)
+        for t in done:
+            self.age(t, 8)
+        old, collab.ADHOC_ARCHIVE_HINT = collab.ADHOC_ARCHIVE_HINT, 3
+        try:
+            buf = collab.io.StringIO()
+            with collab.redirect_stdout(buf):
+                collab.cmd_status(self.c, None)
+        finally:
+            collab.ADHOC_ARCHIVE_HINT = old
+        self.assertIn("有 3 条临时任务结束超过 3 天", buf.getvalue())
+
+    def test_init_does_not_copy_archive(self):
+        (self.c / "archive").mkdir()
+        (self.c / "archive" / "TASKS-adhoc-202601.md").write_text("x", encoding="utf-8")
+        other = Path(self.tmp.name) / "third"
+        other.mkdir()
+        self.ok("init", str(other))
+        self.assertFalse((other / ".collab" / "archive").exists())
 
 
 if __name__ == "__main__":

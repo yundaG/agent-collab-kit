@@ -10,6 +10,7 @@
 | [PROJECT.md](PROJECT.md) | 目标、共同约束、Agent 名册 | 协调者 |
 | [TASKS.md](TASKS.md) | 任务总表 | 协调者 |
 | `TASKS-adhoc.md` | 用户在客户端里手动提的临时任务（`M-YYYYMMDD-NN`），第一次 `collab.py adhoc` 时生成 | collab.py（加锁） |
+| `archive/` | 结束几天的临时任务和它们的进度，按月存；第一次 `collab.py adhoc archive` 时生成 | collab.py（加锁） |
 | `TASKS-sub.md` | 负责人派出的子任务（`<任务ID>-S<序号>`），第一次 `collab.py delegate` 时生成 | collab.py（加锁） |
 | [DECISIONS.md](DECISIONS.md) | 用户已确认的决定 | 协调者 |
 | [MEMORY.md](MEMORY.md) | 稳定、可复用的已验证事实 | 协调者 |
